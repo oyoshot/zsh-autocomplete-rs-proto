@@ -1463,7 +1463,7 @@ impl DaemonServer {
             return Response::Empty;
         }
 
-        let rows = app.shown_rows();
+        let rows = app.rows_to_reserve();
         let (scroll_bytes, _) = ui::render::scroll_for_popup(&mut app, rows);
 
         if let Some(idx) = selected {
@@ -1645,7 +1645,7 @@ impl DaemonServer {
             return;
         }
 
-        let rows = app.session_rows();
+        let rows = app.rows_to_reserve();
         let (scroll_bytes, scrolled) = ui::render::scroll_for_popup(&mut app, rows);
         let reuse_fast_path = reuse_popup && scrolled == 0;
         if self
@@ -1880,7 +1880,7 @@ impl DaemonServer {
                         );
                         break;
                     }
-                    let rows = app.session_rows();
+                    let rows = app.rows_to_reserve();
                     let (scroll_bytes, scrolled) = ui::render::scroll_for_popup(&mut app, rows);
                     // The new popup's rows erase whole lines, so clearing the
                     // rest of the previous popup also covers a move or resize.
@@ -3294,6 +3294,83 @@ mod tests {
         }
         // One row first, three after Backspace, both right below the cursor.
         assert_eq!(frames, [(18, 19, 3), (18, 19, 5)]);
+    }
+
+    /// Candidates for `gi` near the bottom of a 24-row terminal: the first
+    /// `matching` of them match, the rest never can.
+    fn gi_candidates(matching: usize, total: usize) -> String {
+        (0..total)
+            .map(|i| {
+                let name = if i < matching { "gi" } else { "x" };
+                format!("{name}{i:03}\tcommand\tcommand\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tab_over_the_popup_shown_while_typing_does_not_scroll_again() {
+        let mut server = test_server();
+        let tsv = gi_candidates(2, 22);
+        let response = server.handle_render(
+            RenderParams {
+                filesystem: Arc::default(),
+                prefix: "gi".to_string(),
+                cursor_row: 20,
+                cursor_col: 2,
+                term_cols: 80,
+                term_rows: 24,
+                selected: None,
+                command_position: false,
+                command_context: None,
+            },
+            tsv.as_bytes(),
+        );
+        let crate::protocol::Response::Success { metadata, .. } = response else {
+            panic!("expected Success, got {response:?}");
+        };
+        assert!(metadata.unwrap().contains(" cursor_row=19 "));
+
+        // Tab on the same line, over the popup at the scrolled cursor row.
+        let mut reader = run_complete_session(
+            &mut server,
+            CompleteParams {
+                prefix: "gi".to_string(),
+                cursor_row: 19,
+                cursor_col: 2,
+                reuse_popup: true,
+                ..complete_params_for_terminal(80, 24, false)
+            },
+            &tsv,
+            &[],
+        );
+        let (header, _) = read_frame(&mut reader);
+        let frame = TextFrameHeader::parse(header.trim_end()).unwrap();
+        assert_eq!((frame.cursor_row, frame.popup_row), (19, 20));
+    }
+
+    #[test]
+    fn tab_makes_no_room_for_candidates_no_filter_can_reach() {
+        let mut server = {
+            let mut server = test_server();
+            server.config.max_rows = 20;
+            server
+        };
+        // One of 200 candidates matches `gi`; the popup needs three rows and
+        // finds them below row 20 without scrolling for the limit of 20.
+        let mut reader = run_complete_session(
+            &mut server,
+            CompleteParams {
+                prefix: "gi".to_string(),
+                cursor_row: 20,
+                cursor_col: 2,
+                ..complete_params_for_terminal(80, 24, false)
+            },
+            &gi_candidates(1, 200),
+            &[],
+        );
+        let (header, _) = read_frame(&mut reader);
+        let frame = TextFrameHeader::parse(header.trim_end()).unwrap();
+        assert_eq!((frame.cursor_row, frame.popup_height), (20, 3));
     }
 
     #[test]

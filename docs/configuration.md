@@ -40,11 +40,12 @@ max_rows = 20
 
 `max_rows` must be a positive integer; other values make the configuration
 invalid. A terminal too short for the limit shows as many candidates as fit
-below the cursor line. The popup shown while typing makes room only for the
-candidates it shows. A popup opened with Tab makes room for every candidate
-it holds, up to the limit, even those the current filter hides, so filtering
-never moves it; opening it can scroll the screen further. Changes apply to
-popups opened after the configuration is reloaded.
+below the cursor line. The screen scrolls only to make room for the candidates
+that match what you typed, up to the limit, so a high limit does not move it
+for a few candidates. Erasing back to what you typed can only bring those
+candidates back, so filtering in a popup opened with Tab never moves it, and
+Tab over the popup shown while typing does not either. Changes apply to popups
+opened after the configuration is reloaded.
 
 ![Popup with cyan matches, selection marker, and visible candidate range](images/popup-ui.png)
 

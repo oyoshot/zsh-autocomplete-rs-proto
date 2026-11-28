@@ -565,19 +565,27 @@ impl App {
         self.clamp_viewport();
     }
 
-    /// Candidate rows the popup shows, from which `Popup::compute` takes its
-    /// height: `max_visible`, or fewer when fewer candidates match. A popup
-    /// drawn once makes room below the cursor for these rows.
-    pub fn shown_rows(&self) -> usize {
-        self.visible_candidate_indices().len()
-    }
-
-    /// Candidate rows the popup can show while it stays open: every
-    /// candidate it holds, up to `max_visible`. Editing the filter can match
-    /// more candidates than the first frame did, so an open popup makes room
-    /// for these rows and stays below the cursor.
-    pub fn session_rows(&self) -> usize {
-        self.all_candidates.len().clamp(1, self.max_visible)
+    /// Candidate rows to make room for below the cursor, so that the popup
+    /// stays below it while it is open: the candidates that match the
+    /// shortest filter it can reach, up to `max_visible`. Backspace stops at
+    /// the typed prefix's length, so that filter is the current one cut to
+    /// that length; it can match more than the current filter when the filter
+    /// started at the candidates' common prefix. Candidates no reachable
+    /// filter matches take no room. The popup drawn while typing and the one
+    /// Tab opens on the same line make room for the same rows.
+    pub fn rows_to_reserve(&mut self) -> usize {
+        let cut = self.prefix.len().min(self.filter_text.len());
+        let matches = match self.filter_text.get(..cut) {
+            Some(shortest) if shortest != self.filter_text => {
+                let shortest = shortest.to_string();
+                self.fuzzy
+                    .filter_with_mode(&self.all_candidates, &shortest, None)
+                    .matches
+                    .len()
+            }
+            _ => self.filtered_indices.len(),
+        };
+        matches.clamp(1, self.max_visible)
     }
 
     /// Shows at most `max_rows` candidate rows, never fewer than one.

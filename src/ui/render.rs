@@ -56,10 +56,10 @@ pub fn scroll_for_popup(app: &mut App, rows: usize) -> (Vec<u8>, u16) {
     (scroll_bytes, scroll_amount)
 }
 
-/// Scrolls the terminal so that the popup drawn once fits below the cursor,
+/// Scrolls the terminal so that the popup fits below the cursor,
 /// and updates `app.cursor_row` to match.
 pub fn ensure_space(tty: &mut std::fs::File, app: &mut App) -> std::io::Result<()> {
-    let rows = app.shown_rows();
+    let rows = app.rows_to_reserve();
     let (bytes, _) = scroll_for_popup(app, rows);
     tty.write_all(&bytes)?;
     tty.flush()
@@ -519,7 +519,7 @@ mod tests {
 
     #[test]
     fn ensure_space_makes_room_for_the_rows_shown() {
-        // Two of the 40 candidates match, so the popup drawn once needs four
+        // Two of the 40 candidates match, so the popup needs four
         // rows with the frame and nine are free: nothing scrolls.
         let mut app = app_near_the_bottom(2);
         let mut tty = tempfile::tempfile().unwrap();
