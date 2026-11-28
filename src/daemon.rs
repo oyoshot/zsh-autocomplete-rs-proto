@@ -711,7 +711,7 @@ impl DaemonServer {
                 command_context,
                 candidates_present,
             }) => {
-                let (mut prefix, tsv_opt) =
+                let (prefix, tsv_opt) =
                     match read_prefix_and_candidates(reader, &mut writer, "render") {
                         Ok(v) => v,
                         Err(()) => return false,
@@ -763,64 +763,7 @@ impl DaemonServer {
 
                 // Cache-only request: TSV absent, context_key present.
                 if tsv_opt.is_none() {
-                    let active_popup = if context_key.is_none() {
-                        popup_key
-                            .as_deref()
-                            .and_then(|key| self.get_active_popup(key))
-                    } else {
-                        None
-                    };
-                    if let Some(active_popup) = active_popup {
-                        prefix = active_popup.prefix;
-                        let cached_tsv = active_popup.tsv;
-                        let _span = info_span!(
-                            "render",
-                            protocol = "text",
-                            prefix_len = prefix.len(),
-                            cursor_row,
-                            cursor_col,
-                            term_cols,
-                            term_rows,
-                            ?selected,
-                            cache = "popup",
-                            payload_bytes = cached_tsv.len()
-                        )
-                        .entered();
-                        let response = self.handle_render(
-                            RenderParams {
-                                prefix: prefix.clone(),
-                                cursor_row,
-                                cursor_col,
-                                term_cols,
-                                term_rows,
-                                selected,
-                                command_position,
-                                command_context: command_context.clone(),
-                            },
-                            cached_tsv.as_bytes(),
-                        );
-                        match response {
-                            Response::Success {
-                                tty_bytes,
-                                metadata,
-                            } => {
-                                if let Some(ref key) = popup_key {
-                                    self.store_active_popup(key, prefix, cached_tsv.clone());
-                                }
-                                let meta = metadata.unwrap_or_default();
-                                let _ =
-                                    protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
-                                let _ = writer.write_all(&tty_bytes);
-                                let _ = writer.flush();
-                            }
-                            Response::Empty => {
-                                let _ = writeln!(writer, "EMPTY");
-                            }
-                            Response::Error(msg) => {
-                                let _ = writeln!(writer, "ERROR {}", msg);
-                            }
-                        }
-                    } else if let Some(ref key) = context_key {
+                    if let Some(ref key) = context_key {
                         if let Some(cached_tsv) = self.get_cached_tsv(key, &prefix) {
                             let _span = info_span!(
                                 "render",

@@ -74,6 +74,14 @@ wait_reply() {
     done
     fail 'waiting for the plugin to ask for the cursor position'
 }
+# Give output that must not appear a moment to arrive.
+settle() {
+    local attempt
+    for attempt in {1..20}; do
+        drain_pty
+        sleep 0.01
+    done
+}
 assert_no_popup() {
     drain_pty
     [[ "$pty_output" != *'┌'* && "$pty_output" != *'└'* ]] || fail "drew a popup frame $1"

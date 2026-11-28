@@ -408,10 +408,10 @@ fn zsh_popup_sessions_redraw_the_word_where_it_is_on_screen() {
 }
 
 #[test]
-fn zsh_resize_leaves_the_popup_to_the_next_redraw() {
-    for case in ["grow", "narrow", "moved", "shrink"] {
+fn zsh_resize_leaves_the_popup_to_the_next_key() {
+    for case in ["unchanged", "narrow", "moved", "shrink"] {
         run_popup_script(
-            include_str!("support/popup_resize_redraw.zsh"),
+            include_str!("support/popup_resize_forget.zsh"),
             &[("ZACRS_TEST_CASE", case)],
         );
     }
