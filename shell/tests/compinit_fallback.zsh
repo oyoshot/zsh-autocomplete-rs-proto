@@ -35,6 +35,10 @@ source "$ZACRS_FALLBACK_UTIL"
 source "$ZACRS_FALLBACK_COMPSYS"
 # TEMPORARY: macOS CI diagnosis.
 ZACRS_DEBUG=1 ZACRS_LOG="$ZACRS_FALLBACK_MARKER.debug"
+TRAPUSR1() {
+    print -rl -- "funcstack: ${funcstack[*]}" "functrace: ${functrace[*]}" \
+        "funcfiletrace: ${funcfiletrace[*]}" >> "$ZACRS_FALLBACK_MARKER.trace"
+}
 
 # Collect the way the adapter does: from an ordinary widget, stderr discarded.
 # A changed $fpath shows up in the result.
@@ -87,12 +91,36 @@ run_session() {
     while zpty -r -t zacrs_compinit_fallback chunk 2>/dev/null; do
         output+="$chunk"
     done
+    if [[ "$actual" != "$expected" ]]; then
+        # zpty lists its forked helper; the child zsh runs under it.
+        local pid=${${(M)"$(zpty)"#\(<->\)}//[()]/} child
+        if [[ -n $pid ]]; then
+            print -u2 -r -- "--- processes under $pid:"
+            ps -ax -o pid,ppid,stat,command 2>/dev/null | awk -v root="$pid" '
+                NR > 1 { parent[$1] = $2; line[$1] = $0 }
+                END {
+                    for (p in line) {
+                        q = p
+                        while (q != root && q in parent) q = parent[q]
+                        if (q == root) print line[p]
+                    }
+                }' >&2
+            child=$(ps -ax -o pid=,ppid= | awk -v p="$pid" '$2 == p {print $1}')
+            if [[ -n $child ]]; then
+                kill -USR1 $child 2>/dev/null || true
+                sleep 1
+                # A trap waits for a blocked command; end it so the trap runs.
+                pkill -TERM -P $child 2>/dev/null || true
+                sleep 1
+            fi
+        fi
+    fi
     zpty -d zacrs_compinit_fallback 2>/dev/null || true
     if [[ "$actual" != "$expected" ]]; then
         print -u2 -r -- "not ok: $description (expected=${(qqq)expected}, actual=${(qqq)actual})"
         print -u2 -r -- "pty: ${(qqq)output}"
         local f
-        for f in "$ZACRS_FALLBACK_MARKER".{diag,err,debug}; do
+        for f in "$ZACRS_FALLBACK_MARKER".{diag,err,debug,trace}; do
             print -u2 -r -- "--- ${f:e}:"
             [[ -f $f ]] && head -c 4000 "$f" >&2
         done
