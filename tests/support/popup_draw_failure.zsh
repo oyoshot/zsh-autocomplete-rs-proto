@@ -42,39 +42,15 @@ typeset -r last_popup_row=$'\e[14;1H\e[2K'
 start_shell
 send_keys l
 wait_output 'the first popup' '┌' ' 1–10 / 13 ' '┘'
-[[ "$ZACRS_TEST_CASE" == shrink ]] || : > "$HOME/fail"
+# The next frame would be 3 rows. Its header arrives, then the read fails:
+# the 12 rows on screen must still be cleared.
+: > "$HOME/fail"
 pty_output=''
-
-case "$ZACRS_TEST_CASE" in
-    shrink)
-        # In 13 rows the popup's old row 14 no longer exists, and a terminal
-        # would apply a clear of it to row 13, which may hold the edit line.
-        # Row 13 itself is still cleared before the redraw.
-        stty rows 13 < "$(<"$HOME/tty")"
-        wait_output 'the redrawn popup' '┌' '┘' $'\e[13;1H\e[2K'
-        [[ "$pty_output" != *$'\e[14;1H'* ]] || fail 'cleared a row below the terminal'
-        print -r -- "ok: a resize redraw clears no row below the terminal"
-        exit 0
-        ;;
-    render)
-        # The next frame would be 3 rows. Its header arrives, then the read
-        # fails: the 12 rows on screen must still be cleared.
-        send_keys b
-        wait_output 'the old popup rows to be cleared' "$last_popup_row"
-        : > "$HOME/probe"
-        send_keys $'\x19'
-        wait_file probe 'lb:0:0'
-        ;;
-    resize)
-        # A resize redraw that fails clears the popup and stops using the
-        # daemon, as a failed render does.
-        stty rows 30 < "$(<"$HOME/tty")"
-        wait_output 'the old popup rows to be cleared' "$last_popup_row"
-        : > "$HOME/probe"
-        send_keys $'\x19'
-        wait_file probe 'l:0:0'
-        ;;
-esac
+send_keys b
+wait_output 'the old popup rows to be cleared' "$last_popup_row"
+: > "$HOME/probe"
+send_keys $'\x19'
+wait_file probe 'lb:0:0'
 assert_no_popup 'after the failed read'
 
-print -r -- "ok: a failed frame read clears the popup on screen ($ZACRS_TEST_CASE)"
+print -r -- "ok: a failed frame read clears the popup on screen"

@@ -392,12 +392,7 @@ fn zsh_popup_frames_larger_than_one_read_are_drawn_whole() {
 
 #[test]
 fn zsh_failed_frame_reads_clear_the_popup_on_screen() {
-    for case in ["render", "resize", "shrink"] {
-        run_popup_script(
-            include_str!("support/popup_draw_failure.zsh"),
-            &[("ZACRS_TEST_CASE", case)],
-        );
-    }
+    run_popup_script(include_str!("support/popup_draw_failure.zsh"), &[]);
 }
 
 #[test]
@@ -413,8 +408,8 @@ fn zsh_popup_sessions_redraw_the_word_where_it_is_on_screen() {
 }
 
 #[test]
-fn zsh_resize_redraws_keep_the_cursor_where_zsh_left_it() {
-    for case in ["grow", "shrink"] {
+fn zsh_resize_leaves_the_popup_to_the_next_redraw() {
+    for case in ["grow", "narrow", "moved", "shrink"] {
         run_popup_script(
             include_str!("support/popup_resize_redraw.zsh"),
             &[("ZACRS_TEST_CASE", case)],

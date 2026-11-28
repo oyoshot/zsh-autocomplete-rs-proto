@@ -21,21 +21,6 @@ ZSH
 
 start_shell
 case "$ZACRS_TEST_CASE" in
-    grow)
-        # The automatic popup recorded the column before Zsh drew "s", one
-        # column left of where the cursor is once the line is drawn. A taller
-        # terminal redraws the popup in place, and the redraw must return the
-        # cursor to where Zsh left it, not to the recorded column, or Zsh
-        # draws the next key over the "s".
-        send_keys ls
-        wait_output 'the automatic popup' '┌' '┘'
-        pty_output=''
-        stty rows 30 < "$(<"$HOME/tty")"
-        wait_output 'the redrawn popup' '┌' '┘'
-        wait_output 'the cursor restored after the redraw' $'\e8'
-        [[ "${pty_output##*'┘'}" == *$'\e8'* ]] ||
-            fail 'the redraw left the cursor at the recorded column'
-        ;;
     shrink)
         # The cursor is on row 20. The popup leaves room for max_visible = 10
         # rows below it, so it scrolls the screen by 8 rows and the cursor
@@ -43,16 +28,56 @@ case "$ZACRS_TEST_CASE" in
         dsr_row=20
         send_keys ls
         wait_output 'the automatic popup' '┌' '┘' $'\e8\e[8A'
-        # In 10 rows the cursor stays on the last row, 10, and the redraw
-        # scrolls by 9 rows to leave room for max_visible = 7 rows: the
-        # cursor goes up by 9. It must not also go up by the 2 rows that row
-        # 12 lies past the new last row.
-        pty_output=''
-        stty rows 10 < "$(<"$HOME/tty")"
+        ;;
+    *)
+        send_keys ls
+        wait_output 'the automatic popup' '┌' '┘'
+        ;;
+esac
+
+# On a resize, Zsh redraws the line and erases from its prompt to the bottom
+# of the screen, the popup with it. The plugin then draws nothing: no popup,
+# and no clears of the popup's old rows, which may now show other lines.
+pty_output=''
+case "$ZACRS_TEST_CASE" in
+    grow|moved) stty rows 30 < "$(<"$HOME/tty")" ;;
+    narrow) stty cols 80 < "$(<"$HOME/tty")" ;;
+    shrink) stty rows 10 < "$(<"$HOME/tty")" ;;
+esac
+wait_output 'the line redrawn by Zsh' $'\e[J> ls'
+# Give a redraw by the plugin time to arrive.
+for attempt in {1..30}; do
+    drain_pty
+    sleep 0.01
+done
+[[ "$pty_output" != *'┌'* ]] || fail 'drew the popup in the resize trap'
+[[ "$pty_output" != *$';1H\e[2K'* ]] || fail 'cleared rows in the resize trap'
+
+# The next key draws the popup again where the terminal reports the cursor.
+pty_output=''
+case "$ZACRS_TEST_CASE" in
+    grow|narrow)
+        send_keys b
+        wait_output 'the popup redrawn by the next key' $'\e[3;' '┌' '┘'
+        ;;
+    moved)
+        # The taller terminal pulled 4 lines of scrollback in above the line:
+        # the cursor is now on row 6, and rows 3 to 7 show other lines.
+        dsr_row=6
+        send_keys b
+        wait_output 'the popup redrawn below the moved cursor' $'\e[7;' '┌' '┘'
+        [[ "$pty_output" != *$'\e[3;'* ]] || fail 'drew on the rows the popup left'
+        ;;
+    shrink)
+        # In 10 rows the cursor is on the last row, 10. The redraw scrolls by
+        # 9 rows to leave room for max_visible = 7 rows: the cursor goes up
+        # by 9.
+        dsr_row=10
+        send_keys b
         wait_output 'the end of the redraw' '┌' '┘' $'\e[?2026l'
         [[ "${pty_output##*'┘'}" == *$'\e8\e[9A'* ]] ||
             fail "the redraw moved the cursor to the wrong row: ${(qqq)${pty_output##*'┘'}}"
         ;;
 esac
 
-print -r -- "ok: a resize redraw keeps the cursor where Zsh left it ($ZACRS_TEST_CASE)"
+print -r -- "ok: a resize leaves the popup to the next redraw ($ZACRS_TEST_CASE)"

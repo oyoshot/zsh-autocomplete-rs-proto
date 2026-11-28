@@ -315,7 +315,7 @@ _zacrs_commit_render_header() {
 # Connect to daemon, send a render request, and parse the response header.
 # Args: $1=cursor_row $2=cursor_col $3=prefix $4=candidates $5=selected (optional) $6=context_key (optional) $7=command-position (0|1) $8=candidates-present (0|1) $9=command-context (optional)
 # When candidates are empty, $8 distinguishes an explicit empty candidate set
-# from a cache-only request. Cache-first and resize callers leave $8 unset.
+# from a cache-only request. Cache-first callers leave $8 unset.
 # On OK        (return 0): _zacrs_send_render_fd holds open fd; caller must sysread + close.
 # On EMPTY     (return 1): fd already closed.
 # On CACHE_MISS (return 3): fd already closed; caller should collect candidates and retry.
@@ -373,7 +373,7 @@ _zacrs_daemon_draw_atomic() {
     # Synchronized Output markers (\e[?2026h/l) are embedded inside the
     # same write to avoid nesting conflicts with ZSH's own sync regions.
     # Save the cursor here and restore it after the frame rather than use
-    # the frame's final move: a resize redraw renders for a column queried
+    # the frame's final move: a redraw can render for a column queried
     # before Zsh drew the last key. Clearing and the frame move absolutely,
     # and the frame must not save the cursor itself.
     local _da_buf=$'\e[?2026h\e[?25l\e7'
@@ -1092,40 +1092,12 @@ TRAPWINCH() {
         _zacrs_ignore_next_winch=0
         return 0
     fi
-    # Only attempt a reuse-based redraw when the terminal width is unchanged.
-    # A width change reflows the prompt and input line, making the cached
-    # cursor_row/cursor_col stale; in that case fall through to clear+reset
-    # and let the next ZLE event render a fresh popup with correct geometry.
-    if (( _zacrs_popup_visible && _zacrs_daemon_available )) \
-        && [[ "$_zacrs_popup_snapshot_lbuffer" == "$LBUFFER" ]] \
-        && (( _zacrs_popup_snapshot_columns == COLUMNS )); then
-        local _resize_cmd_pos=0 _resize_context=""
-        if _zacrs_command_context "$LBUFFER"; then
-            _resize_context="$REPLY"
-            _resize_cmd_pos=$_zacrs_command_context_is_command
-        fi
-        # A shorter terminal keeps the cursor on its last row. The renderer
-        # clamps the row the same way, and the draw must start from it to
-        # tell scrolled rows apart.
-        local _resize_row=$_zacrs_popup_cursor_row
-        (( _resize_row > LINES - 1 )) && _resize_row=$(( LINES - 1 ))
-        _zacrs_daemon_send_render "$_resize_row" "$_zacrs_last_render_cursor_col" "" "" "" "" "$_resize_cmd_pos" 0 "$_resize_context"
-        if (( $? == 0 )); then
-            local fd=$_zacrs_send_render_fd
-            local tty_len=$_zacrs_parsed_tty_len
-            local tty_ok=1
-            _zacrs_daemon_draw_atomic $fd $tty_len $_resize_row || tty_ok=0
-            exec {fd}<&-
-            if (( tty_ok )); then
-                _zacrs_popup_snapshot_columns=$COLUMNS
-                _zacrs_popup_snapshot_lines=$LINES
-                zle -R
-                return 0
-            fi
-            _zacrs_mark_daemon_unavailable
-        fi
-    fi
-    _zacrs_clear_popup
+    # Before this trap runs, Zsh redraws the line and erases everything from
+    # its prompt to the bottom of the screen, the popup with it. The popup's
+    # old rows may now show other lines: a terminal can move its content on
+    # resize. So erase nothing and draw nothing here; forget the popup, and
+    # the next redraw asks where the cursor is before drawing it again.
+    _zacrs_finish_popup_session
     _zacrs_reset_cache
 }
 
