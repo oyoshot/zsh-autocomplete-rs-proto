@@ -42,11 +42,11 @@ pub fn layout_candidate(text: &str, description: &str, inner: usize) -> Candidat
     }
 }
 
-/// Computes the scroll-up bytes that make room for a popup of `rows`
-/// candidate rows below the cursor, and moves `app.cursor_row` up to match.
-/// Returns the bytes and the rows scrolled. Callers check `App::popup_fits`
-/// first.
-pub fn scroll_for_popup(app: &mut App, rows: usize) -> (Vec<u8>, u16) {
+/// Computes the scroll-up bytes that make room below the cursor for the
+/// rows the popup shows now, and moves `app.cursor_row` up to match. Returns
+/// the bytes and the rows scrolled. Callers check `App::popup_fits` first.
+pub fn scroll_for_popup(app: &mut App) -> (Vec<u8>, u16) {
+    let rows = app.visible_candidate_indices().len();
     let mut scroll_bytes = Vec::new();
     let scroll_amount = Popup::scroll_to_fit(app.cursor_row, app.term_rows, rows);
     if scroll_amount > 0 {
@@ -59,8 +59,7 @@ pub fn scroll_for_popup(app: &mut App, rows: usize) -> (Vec<u8>, u16) {
 /// Scrolls the terminal so that the popup fits below the cursor,
 /// and updates `app.cursor_row` to match.
 pub fn ensure_space(tty: &mut std::fs::File, app: &mut App) -> std::io::Result<()> {
-    let rows = app.rows_to_reserve();
-    let (bytes, _) = scroll_for_popup(app, rows);
+    let (bytes, _) = scroll_for_popup(app);
     tty.write_all(&bytes)?;
     tty.flush()
 }
@@ -504,28 +503,17 @@ mod tests {
     }
 
     #[test]
-    fn scroll_for_popup_makes_room_for_the_given_rows() {
+    fn scroll_for_popup_makes_room_for_the_rows_shown() {
         // Two rows fit in the nine rows below the cursor.
-        let mut few = app_near_the_bottom(40);
-        let (bytes, scrolled) = scroll_for_popup(&mut few, 2);
+        let mut few = app_near_the_bottom(2);
+        let (bytes, scrolled) = scroll_for_popup(&mut few);
         assert!(bytes.is_empty());
         assert_eq!((scrolled, few.cursor_row), (0, 50));
 
         // Forty need 42 rows with the frame, so the terminal scrolls by 33.
         let mut many = app_near_the_bottom(40);
-        let (_, scrolled) = scroll_for_popup(&mut many, 40);
+        let (_, scrolled) = scroll_for_popup(&mut many);
         assert_eq!((scrolled, many.cursor_row), (33, 17));
-    }
-
-    #[test]
-    fn ensure_space_makes_room_for_the_rows_shown() {
-        // Two of the 40 candidates match, so the popup needs four
-        // rows with the frame and nine are free: nothing scrolls.
-        let mut app = app_near_the_bottom(2);
-        let mut tty = tempfile::tempfile().unwrap();
-        ensure_space(&mut tty, &mut app).unwrap();
-        assert_eq!(app.cursor_row, 50);
-        assert_eq!(tty.metadata().unwrap().len(), 0);
     }
 
     // --- truncate_to_width ---

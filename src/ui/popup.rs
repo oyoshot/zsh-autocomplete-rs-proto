@@ -426,8 +426,8 @@ mod tests {
     /// In any terminal a popup fits, scrolling by `scroll_to_fit` for at
     /// least the rows the popup shows (`max_visible` here) leaves room to
     /// place it directly below the cursor and inside the terminal, so it never
-    /// covers the cursor line. Callers pass `App::rows_to_reserve`, the most
-    /// rows the popup can show while it is open. Runs as a randomized test
+    /// covers the cursor line. `ui::render::scroll_for_popup` scrolls for the
+    /// rows of each frame before drawing it. Runs as a randomized test
     /// under `cargo test` and as a proof over every input under
     /// `cargo kani --tests`.
     #[test]

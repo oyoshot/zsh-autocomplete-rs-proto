@@ -1414,6 +1414,21 @@ impl DaemonServer {
         writer.flush()
     }
 
+    /// Sends the frame for an edited filter after `clear_bytes`, which clear
+    /// the previous frame. A filter that matches more candidates can need
+    /// more rows than the screen has below the cursor; the terminal then
+    /// scrolls so that the popup stays below it.
+    fn send_filtered_frame<W: Write>(
+        &self,
+        writer: &mut W,
+        app: &mut App,
+        mut clear_bytes: Vec<u8>,
+    ) -> io::Result<()> {
+        let (scroll_bytes, _) = ui::render::scroll_for_popup(app);
+        clear_bytes.extend_from_slice(&scroll_bytes);
+        self.send_frame(writer, app, FramePrefix::Clear(&clear_bytes), false, None)
+    }
+
     fn handle_render(&mut self, params: RenderParams, candidates_tsv: &[u8]) -> Response {
         let RenderParams {
             filesystem,
@@ -1463,8 +1478,7 @@ impl DaemonServer {
             return Response::Empty;
         }
 
-        let rows = app.rows_to_reserve();
-        let (scroll_bytes, _) = ui::render::scroll_for_popup(&mut app, rows);
+        let (scroll_bytes, _) = ui::render::scroll_for_popup(&mut app);
 
         if let Some(idx) = selected {
             app.set_selected(idx);
@@ -1645,8 +1659,7 @@ impl DaemonServer {
             return;
         }
 
-        let rows = app.rows_to_reserve();
-        let (scroll_bytes, scrolled) = ui::render::scroll_for_popup(&mut app, rows);
+        let (scroll_bytes, scrolled) = ui::render::scroll_for_popup(&mut app);
         let reuse_fast_path = reuse_popup && scrolled == 0;
         if self
             .send_frame(
@@ -1738,13 +1751,7 @@ impl DaemonServer {
                                 break;
                             }
                             if self
-                                .send_frame(
-                                    writer,
-                                    &app,
-                                    FramePrefix::Clear(&clear_bytes),
-                                    false,
-                                    None,
-                                )
+                                .send_filtered_frame(writer, &mut app, clear_bytes)
                                 .is_err()
                             {
                                 break;
@@ -1767,13 +1774,7 @@ impl DaemonServer {
                                 break;
                             }
                             if self
-                                .send_frame(
-                                    writer,
-                                    &app,
-                                    FramePrefix::Clear(&clear_bytes),
-                                    false,
-                                    None,
-                                )
+                                .send_filtered_frame(writer, &mut app, clear_bytes)
                                 .is_err()
                             {
                                 break;
@@ -1880,8 +1881,7 @@ impl DaemonServer {
                         );
                         break;
                     }
-                    let rows = app.rows_to_reserve();
-                    let (scroll_bytes, scrolled) = ui::render::scroll_for_popup(&mut app, rows);
+                    let (scroll_bytes, scrolled) = ui::render::scroll_for_popup(&mut app);
                     // The new popup's rows erase whole lines, so clearing the
                     // rest of the previous popup also covers a move or resize.
                     let before = FramePrefix::Scroll {
@@ -3235,8 +3235,8 @@ mod tests {
         let mut server = test_server();
         // The common prefix keeps the first candidate's case, so the filter
         // starts as `doC` and matches one candidate; Backspace to `do`
-        // matches all three. Near the bottom of the terminal, the session
-        // makes room for all three rows up front.
+        // matches all three, which need two more rows than the screen has
+        // below the cursor.
         let mut reader = run_complete_session(
             &mut server,
             CompleteParams {
@@ -3249,13 +3249,20 @@ mod tests {
             &[SessionMessage::Key(b"\x7f")],
         );
         let mut frames = Vec::new();
+        let mut last_tty = String::new();
         for _ in 0..2 {
-            let (header, _) = read_frame(&mut reader);
+            let (header, tty) = read_frame(&mut reader);
             let frame = TextFrameHeader::parse(header.trim_end()).unwrap();
             frames.push((frame.cursor_row, frame.popup_row, frame.popup_height));
+            last_tty = tty;
         }
-        // One row first, three after Backspace, both right below the cursor.
-        assert_eq!(frames, [(18, 19, 3), (18, 19, 5)]);
+        // One row fits without scrolling. For three, the screen scrolls two
+        // lines, and the popup stays right below the cursor.
+        assert_eq!(frames, [(20, 21, 3), (18, 19, 5)]);
+        // The previous popup is cleared where it was, before the scroll.
+        let scroll = last_tty.find("\u{1b}[2S").expect("scroll up by two");
+        let clear = last_tty.find("\u{1b}[22;3H").expect("clear of row 21");
+        assert!(clear < scroll);
     }
 
     /// Candidates for `gi` near the bottom of a 24-row terminal: the first
@@ -3313,7 +3320,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_makes_no_room_for_candidates_no_filter_can_reach() {
+    fn tab_scrolls_only_for_the_rows_it_shows() {
         let mut server = test_server();
         server.config.max_rows = 20;
         // One of 200 candidates matches `gi`; the popup needs three rows and

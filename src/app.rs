@@ -565,39 +565,6 @@ impl App {
         self.clamp_viewport();
     }
 
-    /// Candidate rows to make room for below the cursor, so that the popup
-    /// stays below it while it is open: the candidates matching the shortest
-    /// filter it can reach (the current one cut to the typed prefix's length,
-    /// where Backspace stops), up to `max_visible`.
-    pub fn rows_to_reserve(&mut self) -> usize {
-        let cut = self.prefix.len().min(self.filter_text.len());
-        let matches = match self.filter_text.get(..cut) {
-            Some(shortest) if shortest != self.filter_text => {
-                if let Some(cached) = self.cached_filters.get(shortest) {
-                    cached.indices.len()
-                } else {
-                    let result = self
-                        .fuzzy
-                        .filter_with_mode(&self.all_candidates, shortest, None);
-                    let indices: Vec<usize> =
-                        result.matches.iter().map(|m| m.candidate_idx).collect();
-                    let matches = indices.len();
-                    // Backspace to this filter reuses the result.
-                    self.cached_filters.insert(
-                        shortest.to_string(),
-                        CachedFilter {
-                            indices,
-                            mode: result.mode,
-                        },
-                    );
-                    matches
-                }
-            }
-            _ => self.filtered_indices.len(),
-        };
-        matches.clamp(1, self.max_visible)
-    }
-
     /// Shows at most `max_rows` candidate rows, never fewer than one.
     pub fn with_max_rows(mut self, max_rows: usize) -> Self {
         self.max_rows = max_rows.max(1);
