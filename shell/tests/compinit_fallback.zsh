@@ -33,14 +33,21 @@ fpath=("$ZACRS_FALLBACK_UNSAFE" "$ZACRS_FALLBACK_FUNCTIONS" $fpath)
 typeset -g fallback_fpath="${(j.:.)fpath}"
 source "$ZACRS_FALLBACK_UTIL"
 source "$ZACRS_FALLBACK_COMPSYS"
+# TEMPORARY: macOS CI diagnosis.
+ZACRS_DEBUG=1 ZACRS_LOG="$ZACRS_FALLBACK_MARKER.debug"
 
 # Collect the way the adapter does: from an ordinary widget, stderr discarded.
 # A changed $fpath shows up in the result.
 _zacrs_fallback_capture() {
-    local fd tab=$'\t'
+    local fd tab=$'\t' zle_status=0
+    print -r -- started > "$ZACRS_FALLBACK_MARKER"
     exec {fd}>&2
-    zle _zacrs_compsys 2>/dev/null
+    zle _zacrs_compsys 2>"$ZACRS_FALLBACK_MARKER.err" || zle_status=$?
     exec 2>&$fd {fd}>&-
+    print -rl -- "zle status: $zle_status" "zsh: $ZSH_VERSION ${ZSH_PATCHLEVEL-} $ZSH_ARGZERO" \
+        "main_complete: $+functions[_main_complete] comp_setup: ${+_comp_setup}" \
+        "comps: ${#_comps} zacrsold: ${_comps[zacrsold]-unset} dumpfile: ${_comp_dumpfile-unset}" \
+        "fpath: $fpath" "keymap: $KEYMAP widget: $WIDGET" > "$ZACRS_FALLBACK_MARKER.diag"
     local -a result=("${_zacrs_captured[@]%%$tab*}")
     [[ "${(j.:.)fpath}" == "$fallback_fpath" ]] || result+=("fpath changed: ${(j.:.)fpath}")
     print -rl -- "${result[@]}" > "$ZACRS_FALLBACK_MARKER"
@@ -84,6 +91,13 @@ run_session() {
     if [[ "$actual" != "$expected" ]]; then
         print -u2 -r -- "not ok: $description (expected=${(qqq)expected}, actual=${(qqq)actual})"
         print -u2 -r -- "pty: ${(qqq)output}"
+        local f
+        for f in "$ZACRS_FALLBACK_MARKER".{diag,err,debug}; do
+            print -u2 -r -- "--- ${f:e}:"
+            [[ -f $f ]] && head -c 4000 "$f" >&2
+        done
+        print -u2 -r -- "--- dump dir:"
+        ls -la "$XDG_CACHE_HOME/zsh" >&2 2>/dev/null || true
         return 1
     fi
     print -r -- "ok: $description"
