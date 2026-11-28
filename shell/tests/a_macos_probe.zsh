@@ -13,17 +13,22 @@ mkdir -p "$tmp_dir/zdotdir"
 
 cat > "$tmp_dir/zdotdir/.zshrc" <<'EOF'
 probe_log() { print -r -- "$*" >> "$PROBE_MARKER" }
-pipeline_step() {
+pipeline_loop_step() {
+    [[ -n $PROBE_NOMONITOR ]] && setopt localoptions nomonitor
     local -a opt
-    bindkey '^A' | IFS=$' \t' read -A opt
-    probe_log "pipeline ok: $opt"
+    local i
+    for i in {1..50}; do
+        bindkey '^X~' | IFS=$' \t' read -A opt
+    done
+    probe_log "pipelines ok: $opt monitor=$options[monitor]"
 }
 compinit_step() {
+    [[ -n $PROBE_NOMONITOR ]] && setopt localoptions nomonitor
     autoload -Uz compinit
     setopt localoptions xtrace
     PS4='+%N:%i> '
     compinit -u -d "$PROBE_DUMP" 2>>"$PROBE_XTRACE"
-    probe_log "compinit ok: $+functions[_main_complete]"
+    probe_log "compinit ok: $+functions[_main_complete] monitor=$options[monitor]"
 }
 _probe_complete() { $PROBE_STEP }
 zle -C _probe_cw complete-word _probe_complete
@@ -43,7 +48,7 @@ RPROMPT=""
 EOF
 
 probe() {
-    export PROBE_STEP=$1 PROBE_CONTEXT=$2
+    export PROBE_STEP=$1 PROBE_CONTEXT=$2 PROBE_NOMONITOR=${3-}
     rm -f -- "$PROBE_MARKER" "$PROBE_XTRACE" "$PROBE_DUMP"
     ZDOTDIR="$tmp_dir/zdotdir" zpty -b probe zsh -d
     local output="" chunk=""
@@ -61,7 +66,7 @@ probe() {
         [[ "$result" == *finished ]] && break
         sleep 0.05
     done
-    printf 'probe %s in %s widget: %.2fs\n' $1 $2 $(( EPOCHREALTIME - start ))
+    printf 'probe %s in %s widget%s: %.2fs\n' $1 $2 "${3:+ ($3)}" $(( EPOCHREALTIME - start ))
     print -r -- "${result:-<no marker>}" | sed 's/^/    /'
     if [[ "$result" != *finished ]]; then
         local pid=${${(M)"$(zpty)"#\(<->\)}//[()]/}
@@ -81,8 +86,8 @@ probe() {
     zpty -d probe 2>/dev/null
 }
 
-probe pipeline_step normal
-probe pipeline_step completion
-probe compinit_step normal
-probe compinit_step completion
+probe pipeline_loop_step normal
+probe pipeline_loop_step normal nomonitor
+probe compinit_step normal nomonitor
+probe compinit_step completion nomonitor
 exit 0
