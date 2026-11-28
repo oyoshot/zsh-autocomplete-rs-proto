@@ -42,12 +42,14 @@ if [[ "$ZACRS_TEST_CASE" == unchanged ]]; then
     # A SIGWINCH without a new size (a multiplexer attaching, for one) makes
     # Zsh redraw nothing, so the popup stays on screen, and the plugin still
     # knows its rows: the next frame clears the ones it no longer covers.
+    # The signal arrives while the next frame waits for the cursor position,
+    # after the edit has made the popup's recorded line stale.
     pty_output=''
-    kill -WINCH "$(<"$HOME/pid")"
-    settle
-    [[ "$pty_output" != *$'\e[J'* ]] || fail 'Zsh redrew the line without a resize'
+    dsr_winch="$(<"$HOME/pid")"
     send_keys b
     wait_output 'the old popup rows cleared by the next frame' $'\e[7;1H\e[2K' '┌'
+    [[ "$pty_output" != *$'\e[J'* ]] || fail 'Zsh redrew the line without a resize'
+    [[ -z "$dsr_winch" ]] || fail 'sent no SIGWINCH'
     print -r -- 'ok: a SIGWINCH without a resize keeps the popup'
     exit 0
 fi

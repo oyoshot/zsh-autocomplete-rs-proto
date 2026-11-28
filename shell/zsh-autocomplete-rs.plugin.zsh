@@ -49,6 +49,8 @@ typeset -g _zacrs_popup_visible=0
 typeset -g _zacrs_popup_row=0
 typeset -g _zacrs_popup_height=0
 typeset -g _zacrs_popup_cursor_row=0
+# The terminal size the popup on screen was drawn for.
+typeset -gi _zacrs_popup_lines=0 _zacrs_popup_columns=0
 typeset -gi _zacrs_last_render_cursor_col=0
 typeset -gi _zacrs_chain_retry=0
 typeset -g _zacrs_daemon_available=0
@@ -308,6 +310,8 @@ _zacrs_commit_render_header() {
     _zacrs_popup_row=$_zacrs_parsed_popup_row
     _zacrs_popup_height=$_zacrs_parsed_popup_height
     _zacrs_popup_cursor_row=$_zacrs_parsed_cursor_row
+    _zacrs_popup_lines=$LINES
+    _zacrs_popup_columns=$COLUMNS
 }
 
 # Connect to daemon, send a render request, and parse the response header.
@@ -1087,8 +1091,7 @@ TRAPWINCH() {
     (( _zacrs_popup_session_active || ! _zacrs_popup_visible )) && return 0
     # A SIGWINCH without a new size (a multiplexer attaching, for one) makes
     # Zsh redraw nothing, and the popup is still where it was recorded.
-    (( LINES == _zacrs_popup_snapshot_lines && COLUMNS == _zacrs_popup_snapshot_columns )) &&
-        return 0
+    (( LINES == _zacrs_popup_lines && COLUMNS == _zacrs_popup_columns )) && return 0
     # Before this trap runs, Zsh redraws the line and erases everything from
     # its prompt to the bottom of the screen, the popup with it. The popup's
     # old rows may now show other lines: a terminal can move its content on

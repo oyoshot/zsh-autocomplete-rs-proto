@@ -31,7 +31,6 @@ PROMPT='> '
 RPROMPT=''
 ZSH
 
-
 start_shell
 send_keys ls
 wait_output 'the automatic popup' '┌' '└'

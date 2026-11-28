@@ -16,6 +16,9 @@ typeset dsr_typeahead=''
 # The 1-based row and column the terminal reports for the cursor, and
 # whether it leaves cursor position queries unanswered.
 typeset -i dsr_row=2 dsr_col=5 dsr_silent=0
+# A process to send SIGWINCH just before the next reply, like a terminal
+# resized while the shell waits for it.
+typeset dsr_winch=''
 # Collect terminal output and answer each cursor position query.
 drain_pty() {
     local chunk=''
@@ -23,6 +26,7 @@ drain_pty() {
         pty_output+="$chunk"
         dsr_pending+="$chunk"
         while [[ "$dsr_pending" == *$'\e[6n'* ]]; do
+            [[ -z "$dsr_winch" ]] || { kill -WINCH "$dsr_winch"; dsr_winch=''; sleep 0.1; }
             (( dsr_silent )) ||
                 zpty -w -n zacrs_popup "$dsr_typeahead"$'\e['"$dsr_row;$dsr_col"'R'
             dsr_typeahead=''
