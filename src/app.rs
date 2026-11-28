@@ -566,22 +566,32 @@ impl App {
     }
 
     /// Candidate rows to make room for below the cursor, so that the popup
-    /// stays below it while it is open: the candidates that match the
-    /// shortest filter it can reach, up to `max_visible`. Backspace stops at
-    /// the typed prefix's length, so that filter is the current one cut to
-    /// that length; it can match more than the current filter when the filter
-    /// started at the candidates' common prefix. Candidates no reachable
-    /// filter matches take no room. The popup drawn while typing and the one
-    /// Tab opens on the same line make room for the same rows.
+    /// stays below it while it is open: the candidates matching the shortest
+    /// filter it can reach (the current one cut to the typed prefix's length,
+    /// where Backspace stops), up to `max_visible`.
     pub fn rows_to_reserve(&mut self) -> usize {
         let cut = self.prefix.len().min(self.filter_text.len());
         let matches = match self.filter_text.get(..cut) {
             Some(shortest) if shortest != self.filter_text => {
-                let shortest = shortest.to_string();
-                self.fuzzy
-                    .filter_with_mode(&self.all_candidates, &shortest, None)
-                    .matches
-                    .len()
+                if let Some(cached) = self.cached_filters.get(shortest) {
+                    cached.indices.len()
+                } else {
+                    let result = self
+                        .fuzzy
+                        .filter_with_mode(&self.all_candidates, shortest, None);
+                    let indices: Vec<usize> =
+                        result.matches.iter().map(|m| m.candidate_idx).collect();
+                    let matches = indices.len();
+                    // Backspace to this filter reuses the result.
+                    self.cached_filters.insert(
+                        shortest.to_string(),
+                        CachedFilter {
+                            indices,
+                            mode: result.mode,
+                        },
+                    );
+                    matches
+                }
             }
             _ => self.filtered_indices.len(),
         };

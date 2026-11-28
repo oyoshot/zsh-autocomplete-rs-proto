@@ -2960,44 +2960,6 @@ mod tests {
     }
 
     #[test]
-    fn handle_render_makes_room_for_the_rows_it_shows() {
-        let mut server = test_server();
-        // Two of 22 candidates match `gi`. On row 20 of 24, the popup drawn
-        // while typing scrolls one line for its two rows, not nine for ten.
-        let tsv: String = ["git", "gizmo"]
-            .into_iter()
-            .map(str::to_string)
-            .chain((1..=20).map(|i| format!("x{i:02}")))
-            .map(|name| format!("{name}\tcommand\tcommand\n"))
-            .collect();
-        let response = server.handle_render(
-            RenderParams {
-                filesystem: Arc::default(),
-                prefix: "gi".to_string(),
-                cursor_row: 20,
-                cursor_col: 2,
-                term_cols: 80,
-                term_rows: 24,
-                selected: None,
-                command_position: false,
-                command_context: None,
-            },
-            tsv.as_bytes(),
-        );
-
-        match response {
-            crate::protocol::Response::Success { metadata, .. } => {
-                let metadata = metadata.expect("render metadata");
-                assert!(
-                    metadata.contains(" cursor_row=19 "),
-                    "unexpected metadata: {metadata}"
-                );
-            }
-            other => panic!("expected Success, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn handle_render_includes_reuse_token_metadata() {
         let mut server = test_server();
         let response = server.handle_render(
@@ -3309,6 +3271,8 @@ mod tests {
 
     #[test]
     fn tab_over_the_popup_shown_while_typing_does_not_scroll_again() {
+        // Two of 22 candidates match `gi`. On row 20 of 24, the popup drawn
+        // while typing scrolls one line for its two rows, not nine for ten.
         let mut server = test_server();
         let tsv = gi_candidates(2, 22);
         let response = server.handle_render(
@@ -3350,11 +3314,8 @@ mod tests {
 
     #[test]
     fn tab_makes_no_room_for_candidates_no_filter_can_reach() {
-        let mut server = {
-            let mut server = test_server();
-            server.config.max_rows = 20;
-            server
-        };
+        let mut server = test_server();
+        server.config.max_rows = 20;
         // One of 200 candidates matches `gi`; the popup needs three rows and
         // finds them below row 20 without scrolling for the limit of 20.
         let mut reader = run_complete_session(
