@@ -1,8 +1,7 @@
 #!/usr/bin/env zsh
 # A configuration that never runs compinit leaves compsys to the adapter. Later
 # shells must find completion functions added to $fpath after the first dump,
-# and the adapter must leave the user's $fpath and job control as they are. On
-# macOS, regenerating the dump in ZLE with job control on never returns.
+# and the adapter must leave the user's $fpath and job control as they are.
 
 set -eu
 
@@ -31,20 +30,19 @@ add_completion() {
 
 cat > "$tmp_dir/zdotdir/.zshrc" <<'EOF'
 fpath=("$ZACRS_FALLBACK_UNSAFE" "$ZACRS_FALLBACK_FUNCTIONS" $fpath)
-typeset -g fallback_state="${(j.:.)fpath} monitor=$options[monitor]"
+typeset -g fallback_fpath="${(j.:.)fpath}"
 source "$ZACRS_FALLBACK_UTIL"
 source "$ZACRS_FALLBACK_COMPSYS"
 
 # Collect the way the adapter does: from an ordinary widget, stderr discarded.
-# A changed $fpath or job control setting shows up in the result.
 _zacrs_fallback_capture() {
     local fd tab=$'\t'
     exec {fd}>&2
     zle _zacrs_compsys 2>/dev/null
     exec 2>&$fd {fd}>&-
     local -a result=("${_zacrs_captured[@]%%$tab*}")
-    local state="${(j.:.)fpath} monitor=$options[monitor]"
-    [[ "$state" == "$fallback_state" ]] || result+=("state changed: $state")
+    [[ "${(j.:.)fpath}" == "$fallback_fpath" ]] || result+=("fpath changed: ${(j.:.)fpath}")
+    [[ -o monitor ]] || result+=("job control turned off")
     print -rl -- "${result[@]}" > "$ZACRS_FALLBACK_MARKER"
 }
 zle -N _zacrs_fallback_capture

@@ -30,8 +30,9 @@ _zacrs_ensure_compinit() {
     # version changes. -u turns off compaudit's checks, which would prompt or
     # remove insecure directories from the user's $fpath; users who want the
     # audit run compinit themselves.
-    # Regenerating runs `bindkey ... | read` pipelines. Inside ZLE with job
-    # control on, Zsh on macOS can wait for them forever.
+    # compinit runs `bindkey ... | read` pipelines, many more when it
+    # regenerates the dump. Inside ZLE with job control on, Zsh on macOS can
+    # wait for them forever.
     setopt localoptions nomonitor
     _zacrs_dbg "compinit: initializing (was not called yet)"
     autoload -Uz compinit 2>/dev/null && compinit -u -d "${ZSH_COMPDUMP:-${XDG_CACHE_HOME:-$HOME/.cache}/zsh/compdump}" 2>/dev/null
