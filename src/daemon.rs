@@ -2037,7 +2037,9 @@ fn apply_navigation(app: &mut App, action: Action) {
 
 /// What a frame writes before it draws.
 enum FramePrefix<'a> {
-    /// Bytes written as they are, such as clearing the previous popup.
+    /// Bytes written as they are, such as clearing the previous popup. A
+    /// filter edit appends a scroll, because its clear also covers the
+    /// filter text on the edit line and must run before the scroll.
     Clear(&'a [u8]),
     /// Scroll bytes for `rows` rows, then a clear of what the previous popup
     /// `(row, height)`, given in rows before the scroll, leaves outside the
@@ -3265,8 +3267,8 @@ mod tests {
         assert!(clear < scroll);
     }
 
-    /// Candidates for `gi` near the bottom of a 24-row terminal: the first
-    /// `matching` of them match, the rest never can.
+    /// Candidate lines for `gi`: the first `matching` of them match, the
+    /// rest never can.
     fn gi_candidates(matching: usize, total: usize) -> String {
         (0..total)
             .map(|i| {
