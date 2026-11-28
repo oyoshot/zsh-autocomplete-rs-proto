@@ -35,11 +35,11 @@ _zacrs_restore_self_insert() {
     local -a references
     references=( ${(k)widgets[(R)user:_zacrs_insert]} )
     if (( ${#references} != 1 )); then
-        _zacrs_insert_shared=1
+        typeset -gi _zacrs_insert_shared=1
         return 0
     fi
     zle -A ._zacrs_insert_delegate self-insert || return
-    _zacrs_insert_restored=${widgets[self-insert]}
+    typeset -g _zacrs_insert_restored=${widgets[self-insert]}
     _zacrs_self_insert_wrapped=0
 }
 
@@ -60,6 +60,11 @@ typeset -gi _zacrs_daemon_filesystem=0
 typeset -g _zacrs_daemon_started=0
 typeset -g _zacrs_daemon_next_retry=0
 typeset -g _zacrs_socket_path=""
+# Helpers return through REPLY, and candidates are collected in
+# _zacrs_captured. Both exist from here on, so the first key does not create
+# them from inside a function. A value REPLY already has is kept.
+typeset -g REPLY
+typeset -ga _zacrs_captured=()
 typeset -g _zacrs_popup_snapshot_lbuffer="" _zacrs_popup_snapshot_buffer=""
 typeset -g _zacrs_popup_snapshot_cwd="" _zacrs_popup_snapshot_home=""
 typeset -g _zacrs_popup_snapshot_file_options=""
@@ -165,7 +170,7 @@ _zacrs_wrap_self_insert() {
     fi
     # Dot names are internal delegates, not new canonical builtin operations.
     # Preserve native aliases as well as user/completion widgets via ZLE.
-    _zacrs_insert_shared=0
+    typeset -gi _zacrs_insert_shared=0
     zle -A self-insert ._zacrs_insert_delegate || return
     zle -N self-insert _zacrs_insert || return
     _zacrs_self_insert_wrapped=1

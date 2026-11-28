@@ -5,6 +5,9 @@
 # Returns 1 if the terminal did not reply; the position is then a fallback.
 _zacrs_get_cursor_pos() {
     local _buf="" _byte="" _found=0
+    # The match below would otherwise leave these behind as globals.
+    local MATCH MBEGIN MEND
+    local -a match mbegin mend
     typeset -g _zacrs_cursor_stale=""
     echo -ne '\e[6n' > /dev/tty
     # Read byte-by-byte until the full DSR pattern \e[row;colR is found.
