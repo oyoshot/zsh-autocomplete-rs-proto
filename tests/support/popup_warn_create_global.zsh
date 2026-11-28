@@ -17,7 +17,10 @@ cd "$HOME/project"
 # A user with this option set sees a warning on the edit line for every
 # parameter a function creates without declaring it.
 setopt warn_create_global
-source "$ZACRS_PLUGIN"
+# Plugin managers source from inside a function, where an undeclared
+# assignment at the top of a file warns as well.
+_test_load() { source "$ZACRS_PLUGIN"; }
+_test_load
 _test_ready() { print -r -- ready > "$HOME/ready"; }
 add-zle-hook-widget line-init _test_ready
 _test_probe() { print -r -- "$(( ++_test_probes )):$BUFFER" > "$HOME/probe"; }
@@ -28,7 +31,14 @@ PROMPT='> '
 RPROMPT=''
 ZSH
 
+check_warnings() {
+    drain_pty
+    [[ "$pty_output" != *'created globally'* ]] \
+        || fail "an undeclared global was created $1: ${(M)${(f)pty_output}:#*created globally*}"
+}
+
 start_shell
+check_warnings 'while loading'
 # The automatic popup: a gather, the cursor query and a render.
 send_keys 'ls R'
 wait_output 'the popup for the file' 'README.md'
@@ -36,12 +46,14 @@ wait_output 'the popup for the file' 'README.md'
 send_keys $'\t'
 send_keys $'\x19'
 wait_file probe '1:ls README.md '
-# A command position and a second word, so each context helper has run.
+check_warnings 'by the popup and Tab'
+# A command position and a second word, so each context helper has run. The
+# title is the query, so it shows that this render has finished.
+pty_output=''
 send_keys $'\x15'
 send_keys 'echo a; l'
+wait_output 'the popup at command position' ' l '
 send_keys $'\x19'
 wait_file probe '2:echo a; l'
-drain_pty
-[[ "$pty_output" != *'created globally in function _zacrs'* ]] \
-    || fail "the adapter created an undeclared global: ${(M)${(f)pty_output}:#*created globally*}"
+check_warnings 'at command position'
 print -r -- 'ok: the adapter creates no undeclared globals under WARN_CREATE_GLOBAL'

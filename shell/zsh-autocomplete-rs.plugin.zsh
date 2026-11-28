@@ -13,11 +13,11 @@ if (( ! ${+_zacrs_integration_version} && ${+_zacrs_self_insert_wrapped} )); the
 fi
 typeset -g _zacrs_integration_version=1
 
-ZACRS_BIN="${ZACRS_BIN:-zsh-autocomplete-rs}"
+typeset -g ZACRS_BIN="${ZACRS_BIN:-zsh-autocomplete-rs}"
 
 # Packages keep the helpers beside this entry point, with optional adjacent .zwc
 # files. Zsh selects compiled code when sourcing each file.
-_zacrs_dir="${0:A:h}"
+typeset -g _zacrs_dir="${0:A:h}"
 source "${_zacrs_dir}/_zacrs_util.zsh"
 source "${_zacrs_dir}/_zacrs_gather.zsh"
 source "${_zacrs_dir}/_zacrs_compsys.zsh"
@@ -35,7 +35,7 @@ _zacrs_restore_self_insert() {
     local -a references
     references=( ${(k)widgets[(R)user:_zacrs_insert]} )
     if (( ${#references} != 1 )); then
-        typeset -gi _zacrs_insert_shared=1
+        _zacrs_insert_shared=1
         return 0
     fi
     zle -A ._zacrs_insert_delegate self-insert || return
@@ -60,11 +60,9 @@ typeset -gi _zacrs_daemon_filesystem=0
 typeset -g _zacrs_daemon_started=0
 typeset -g _zacrs_daemon_next_retry=0
 typeset -g _zacrs_socket_path=""
-# Helpers return through REPLY, and candidates are collected in
-# _zacrs_captured. Both exist from here on, so the first key does not create
-# them from inside a function. A value REPLY already has is kept.
+# Helpers return through REPLY. It exists from here on, so the first key does
+# not create it from inside a function. A value it already has is kept.
 typeset -g REPLY
-typeset -ga _zacrs_captured=()
 typeset -g _zacrs_popup_snapshot_lbuffer="" _zacrs_popup_snapshot_buffer=""
 typeset -g _zacrs_popup_snapshot_cwd="" _zacrs_popup_snapshot_home=""
 typeset -g _zacrs_popup_snapshot_file_options=""
@@ -77,6 +75,7 @@ typeset -gi _zacrs_popup_session_active=0
 typeset -gi _zacrs_ignore_next_winch=0
 typeset -gi _zacrs_redraw_deferred=0
 typeset -gi _zacrs_self_insert_wrapped=${_zacrs_self_insert_wrapped:-0}
+typeset -gi _zacrs_insert_shared=${_zacrs_insert_shared:-0}
 # Preserve initialization across reloads so a selected command stays protected.
 # Older adapters lack this flag but declare _zacrs_enter_enabled. Its presence
 # identifies a reload with a potentially protected session, even when disabled
@@ -170,7 +169,7 @@ _zacrs_wrap_self_insert() {
     fi
     # Dot names are internal delegates, not new canonical builtin operations.
     # Preserve native aliases as well as user/completion widgets via ZLE.
-    typeset -gi _zacrs_insert_shared=0
+    _zacrs_insert_shared=0
     zle -A self-insert ._zacrs_insert_delegate || return
     zle -N self-insert _zacrs_insert || return
     _zacrs_self_insert_wrapped=1
@@ -1120,7 +1119,7 @@ _zacrs_auto_popup() {
     _zacrs_remember_redraw_state
 
     # 空 or 空白のみ → コマンド未入力なのでスキップ
-    [[ ! "$LBUFFER" =~ [^[:space:]] ]] && { _zacrs_reset_cache; _zacrs_clear_popup; return }
+    [[ "$LBUFFER" != *[^[:space:]]* ]] && { _zacrs_reset_cache; _zacrs_clear_popup; return }
 
     # DismissWithSpace 後の抑制: 非空 prefix 入力で解除 (naive prefix で十分)
     local naive_prefix="${LBUFFER##* }"
