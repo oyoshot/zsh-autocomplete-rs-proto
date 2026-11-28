@@ -25,9 +25,17 @@ _zacrs_ensure_compinit() {
         (( $+functions[_main_complete] )) && return 0
     fi
 
-    # compinit hasn't run at all — initialize it
+    # compinit hasn't run at all — initialize it. Without -C, compinit
+    # regenerates the dump when the number of files in $fpath or the Zsh
+    # version changes. -u turns off compaudit's checks, which would prompt or
+    # remove insecure directories from the user's $fpath; users who want the
+    # audit run compinit themselves.
+    # compinit runs `bindkey ... | read` pipelines, many more when it
+    # regenerates the dump. Inside ZLE with job control on, Zsh on macOS can
+    # wait for them forever.
+    setopt localoptions nomonitor
     _zacrs_dbg "compinit: initializing (was not called yet)"
-    autoload -Uz compinit 2>/dev/null && compinit -C -i -d "${ZSH_COMPDUMP:-${XDG_CACHE_HOME:-$HOME/.cache}/zsh/compdump}" 2>/dev/null
+    autoload -Uz compinit 2>/dev/null && compinit -u -d "${ZSH_COMPDUMP:-${XDG_CACHE_HOME:-$HOME/.cache}/zsh/compdump}" 2>/dev/null
 
     (( $+functions[_main_complete] ))
 }
@@ -205,6 +213,23 @@ _zacrs_compsys_func() {
     if (( ${_zacrs_abbr_context_only:-0} )); then
         _zacrs_abbreviation_context_func
         return 0
+    fi
+    # Save native facts before compset can change them. The lexer check only
+    # runs if the native providers leave us without candidates.
+    local -i _zacrs_file_current=0
+    local -a _zacrs_file_words
+    local _zacrs_file_literal _zacrs_file_buffer _zacrs_file_cursor
+    _zacrs_filesystem_valid=0
+    if [[ ${compstate[context]} == command && -z "$SUFFIX$QIPREFIX$QISUFFIX" ]] && _zacrs_filesystem_editor; then
+        _zacrs_file_current=$CURRENT
+        _zacrs_file_words=( "${words[@]}" )
+        _zacrs_file_literal="$IPREFIX$PREFIX"
+        _zacrs_file_buffer="$BUFFER"
+        _zacrs_file_cursor=$CURSOR
+        typeset -g _zacrs_filesystem_home="${HOME:-}" _zacrs_filesystem_cwd="$PWD"
+        local _zacrs_file_option_key
+        _zacrs_file_options
+        typeset -g _zacrs_filesystem_file_options="$_zacrs_file_option_key"
     fi
     # Source groups for captured matches, numbered in order of creation.
     local -A _zacrs_group_index=()
@@ -405,6 +430,10 @@ _zacrs_compsys_func() {
     _zacrs_dbg "result: compadd_calls=$_zacrs_compadd_calls captured=${#_zacrs_captured}"
 
     unfunction compadd 2>/dev/null
+    if (( _zacrs_file_current && ! ${#_zacrs_captured} )) &&
+        [[ "$BUFFER" == "$_zacrs_file_buffer" && "$CURSOR" == "$_zacrs_file_cursor" ]]; then
+        _zacrs_filesystem_context "$_zacrs_file_current" "$_zacrs_file_literal" "${_zacrs_file_words[@]}" || :
+    fi
 
     # Suppress actual insertion and menu display
     compstate[insert]=
