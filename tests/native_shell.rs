@@ -500,7 +500,7 @@ fn zsh_adapter_creates_no_undeclared_globals_and_leaves_reply_alone() {
 }
 
 #[test]
-fn zsh_daemon_started_for_an_older_cli_keeps_its_capabilities() {
+fn zsh_daemon_found_for_an_older_cli_keeps_its_capabilities() {
     run_popup_script(include_str!("support/popup_old_cli_handshake.zsh"), &[]);
 }
 
