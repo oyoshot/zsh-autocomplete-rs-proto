@@ -17,6 +17,9 @@ cd "$HOME/project"
 # A user with this option set sees a warning on the edit line for every
 # parameter a function creates without declaring it.
 setopt warn_create_global
+# Helpers return through REPLY, and zsocket writes it. Read-only, any write
+# that is not to a function's own local is an error on the edit line.
+typeset -gr REPLY=user-value
 # Plugin managers source from inside a function, where an undeclared
 # assignment at the top of a file warns as well.
 _test_load() { source "$ZACRS_PLUGIN"; }
@@ -35,6 +38,8 @@ check_warnings() {
     drain_pty
     [[ "$pty_output" != *'created globally'* ]] \
         || fail "an undeclared global was created $1: ${(M)${(f)pty_output}:#*created globally*}"
+    [[ "$pty_output" != *'read-only variable'* ]] \
+        || fail "the user's REPLY was written $1: ${(M)${(f)pty_output}:#*read-only variable*}"
 }
 
 start_shell
@@ -56,4 +61,4 @@ wait_output 'the popup at command position' ' l '
 send_keys $'\x19'
 wait_file probe '2:echo a; l'
 check_warnings 'at command position'
-print -r -- 'ok: the adapter creates no undeclared globals under WARN_CREATE_GLOBAL'
+print -r -- 'ok: the adapter creates no undeclared globals and leaves REPLY alone'

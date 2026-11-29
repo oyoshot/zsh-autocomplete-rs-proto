@@ -179,6 +179,7 @@ _zacrs_write_framed_fields() {
 }
 
 _zacrs_abbreviation_request() {
+    local REPLY
     local operation="$1" fd
     shift
     (( _zacrs_edit_transport_state > 0 )) || return 1
