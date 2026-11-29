@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795922229722,
+  "lastUpdate": 1795946981392,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -29735,6 +29735,282 @@ window.BENCHMARK_DATA = {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 487,
             "range": "± 8",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d7e34da8af635fe1adef8069e478e5a1f1b82bd7",
+          "message": "fix(shell): keep helper results out of the user's REPLY (#227)\n\n* fix(shell): keep helper results out of the user's REPLY\n\nHelpers return through REPLY and zsocket writes it, so every key\noverwrote the user's global: a value left by read was gone after the\nnext key. Each function that reads such a result now declares its own\nREPLY, and the load-time declaration added in #223 goes away with the\nwarning it worked around, also when a plugin manager sources the file\nfrom a function that has its own local REPLY.\n\nThe regression makes the user's REPLY read-only, so a write that is not\nto a function's local is an error on the edit line.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(shell): let the daemon's handshake reach the function that reads it\n\n_zacrs_ensure_daemon returns the handshake through REPLY, so with a\nREPLY of its own the caller read nothing: a daemon started for a CLI\nwithout `daemon ensure` lost the capabilities it had just reported.\nFound in review of the previous commit.\n\nThe regression for the user's REPLY now reads the value back after each\nstep rather than relying on a read-only error, which zsocket's\nredirected stderr hides, and it drives Space and Enter expansion, a\nresize and a reload as well. Each declaration at an entry point makes it\nfail when removed.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* test(shell): find a running daemon in the older-CLI regression\n\nThe test let the adapter start the daemon and so depended on the\n200 ms the adapter waits for its socket: under load 3 of 16 runs\nfailed. The fake CLI now has a daemon running before it rejects\n`daemon ensure`, and the adapter finds it with a ping. The handshake\nstill has to travel the same way, and the test still fails with the\ndefect put back.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T19:00:27+09:00",
+          "tree_id": "16e25285ebe4af374924829f74a60c7b6fa0c03c",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/d7e34da8af635fe1adef8069e478e5a1f1b82bd7"
+        },
+        "date": 1795946980863,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 8342,
+            "range": "± 76",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 79780,
+            "range": "± 298",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 1002426,
+            "range": "± 23358",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 258659,
+            "range": "± 4372",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 111633,
+            "range": "± 7500",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 80384,
+            "range": "± 1215",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 29604,
+            "range": "± 285",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 29686,
+            "range": "± 933",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 35509,
+            "range": "± 389",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 247366,
+            "range": "± 29763",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 246645,
+            "range": "± 1631",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 249091,
+            "range": "± 2749",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 260441,
+            "range": "± 15221",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 23080,
+            "range": "± 1003",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 244545,
+            "range": "± 2567",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 2589272,
+            "range": "± 35904",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 190065,
+            "range": "± 2322",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 144840,
+            "range": "± 1835",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 793450,
+            "range": "± 19246",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 282142,
+            "range": "± 10183",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 309627,
+            "range": "± 4606",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 77952,
+            "range": "± 380055",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 143610,
+            "range": "± 1527",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 714161,
+            "range": "± 7547",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 503146,
+            "range": "± 4339",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 629,
+            "range": "± 26",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 122,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 107,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 34,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 103,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 40,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 62,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 62,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 371149,
+            "range": "± 2304",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 256503,
+            "range": "± 2819",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 133,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 861,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 8244,
+            "range": "± 66",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 811,
+            "range": "± 21",
             "unit": "ns/iter"
           }
         ]
