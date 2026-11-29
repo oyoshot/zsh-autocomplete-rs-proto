@@ -118,7 +118,9 @@ input, for example with a fixed-size array, names the limit in the test.
 `kani::unwind` bounds loop iterations, not input, and has to grow with the
 input. Prefer inputs wider than the callers can produce over assumptions that
 exclude real ones. Keep harnesses on small pure functions; code that reaches
-formatting, Unicode tables or the matcher is usually too large to check.
+formatting, Unicode tables or the matcher is usually too large to check. So
+are string loops inside another loop: the numeric text order runs out of
+memory even for strings of two bytes.
 
 `dev/shell` exercises one Linux/glibc userland.
 Containers share the host kernel and relay the terminal through a PTY, so macOS,
