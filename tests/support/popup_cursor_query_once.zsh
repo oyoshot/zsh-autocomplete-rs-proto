@@ -11,19 +11,18 @@ cd "$HOME/project"
 source "$ZACRS_PLUGIN"
 _test_ready() { print -r -- ready > "$HOME/ready"; }
 add-zle-hook-widget line-init _test_ready
-_test_probe() { print -r -- "$(( ++_test_probes )):$BUFFER:$_zacrs_daemon_available" > "$HOME/probe"; }
-zle -N _test_probe
-bindkey '^Y' _test_probe
-typeset -gi _test_probes=0
+# Runs after the plugin's hook on every redraw and reports the buffer that
+# hook has finished with. A probe key would itself be type-ahead and make the
+# plugin defer.
+_test_seen() { print -r -- "$BUFFER:$_zacrs_prev_lbuffer:$_zacrs_daemon_available" > "$HOME/seen"; }
+add-zle-hook-widget line-pre-redraw _test_seen
 PROMPT='> '
 RPROMPT=''
 ZSH
 
-typeset -i probes=0
 # settle <buffer>: the redraw hook has finished with this buffer, on a daemon.
 settle() {
-    send_keys $'\x19'
-    wait_file probe "$(( ++probes )):${1}:1"
+    wait_file seen "${1}:${1}:1"
     drain_pty
 }
 queries() {
@@ -39,9 +38,6 @@ start_shell
 wait_file ready ready
 
 send_keys ls
-# The first probe may arrive as type-ahead, which defers the redraw hook. The
-# second one runs only after the hook has seen the final buffer.
-settle ls
 settle ls
 queries
 typeset -i before=$REPLY

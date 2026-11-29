@@ -1173,8 +1173,11 @@ _zacrs_auto_popup() {
     # Cache-first: デーモンにキャッシュのみで render を試みる（引数位置のみ）。
     # 非空 prefix の再利用可否は daemon 側の prefix-aware cache が判定する。
     # The position the cache probe asked for also serves the render after a
-    # gather: nothing moves the cursor in between unless the terminal is
-    # resized, and keys typed meanwhile show up in PENDING.
+    # gather: nothing in between moves the cursor, and keys typed meanwhile
+    # show up in PENDING. A resize Zsh has noticed by then asks again. It
+    # notices only when the gather forks or blocks; otherwise it handles the
+    # resize after this widget, erasing below the prompt, and TRAPWINCH
+    # forgets the popup.
     local known_row="" known_col="" known_lines=$LINES known_columns=$COLUMNS
     if (( _zacrs_daemon_available )) && [[ -n "$context_key" ]]; then
         local cursor_row=0 cursor_col=0
