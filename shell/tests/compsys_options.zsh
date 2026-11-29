@@ -148,6 +148,7 @@ _zacrs_command_context 'echo ok |& cargo'
 
 typeset -gi _zacrs_daemon_snapshot=1
 typeset -ga _zacrs_snapshot=()
+typeset -g _zacrs_snapshot_frame=""
 assert_snapshot() {
     local expected=$1 buffer=$2 description=$3 HOME=/test/home RBUFFER=''
     LBUFFER="$buffer"

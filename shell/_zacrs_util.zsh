@@ -63,7 +63,8 @@ _zacrs_pwd_matches_cwd() {
 }
 
 # Record the snapshot that names the current word position for the daemon's
-# candidate cache, in _zacrs_snapshot, in protocol order: shell, editing
+# candidate cache, in _zacrs_snapshot and, framed for the socket, in
+# _zacrs_snapshot_frame. The fields are in protocol order: shell, editing
 # session, working directory, home, lookup options, text before the cursor,
 # text after it. The daemon builds its own key from these values.
 # The session is advanced from preexec, so every accepting ZLE widget follows
@@ -85,6 +86,14 @@ _zacrs_current_context_key() {
         "$$" "${_zacrs_candidate_cache_generation:-0}" "$PWD" "${HOME:-}"
         "$_zacrs_file_option_key" "$LBUFFER" "${RBUFFER:-}"
     )
+    # A key that gathers sends the fields twice. Frame them once, each as its
+    # length in bytes and then its bytes, so each request is a single write.
+    setopt local_options no_multibyte
+    local field
+    _zacrs_snapshot_frame=""
+    for field in "${_zacrs_snapshot[@]}"; do
+        _zacrs_snapshot_frame+="${#field}"$'\n'"$field"$'\n'
+    done
     REPLY=1
 }
 

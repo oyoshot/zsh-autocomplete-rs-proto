@@ -62,6 +62,7 @@ typeset -gi _zacrs_daemon_filesystem=0
 typeset -gi _zacrs_daemon_snapshot=0
 # The fields _zacrs_current_context_key last recorded.
 typeset -ga _zacrs_snapshot=()
+typeset -g _zacrs_snapshot_frame=""
 typeset -g _zacrs_daemon_started=0
 typeset -g _zacrs_daemon_next_retry=0
 typeset -g _zacrs_socket_path=""
@@ -382,8 +383,7 @@ _zacrs_commit_render_header() {
 # so and the recorded fields follow it, before any other body.
 _zacrs_send_render_header() {
     if [[ -n "$3" ]]; then
-        print -r -u $1 -- "${2%% *}+snapshot ${2#* }"
-        _zacrs_write_framed_fields $1 "${_zacrs_snapshot[@]}"
+        print -rn -u $1 -- "${2%% *}+snapshot ${2#* }"$'\n'"$_zacrs_snapshot_frame"
     else
         print -r -u $1 -- "$2"
     fi
