@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795918930538,
+  "lastUpdate": 1795919800514,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -28631,6 +28631,282 @@ window.BENCHMARK_DATA = {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 726,
             "range": "± 15",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "21f5fe5d02a2deaa8c2a00eb439bce021ae3b5ca",
+          "message": "fix(shell): leave the popup to the next key after a resize (#222)\n\n* fix(shell): leave the popup to the next redraw after a resize\n\nBefore TRAPWINCH runs, Zsh redraws the line and erases everything from\nits prompt to the bottom of the screen, the popup with it, wherever the\nterminal moved it. The trap then cleared the popup's old rows and drew it\nagain below the cursor row it had recorded. On a terminal that moves its\ncontent on resize, those rows show other lines by then: the trap erased\nthem and drew over them, and the next redraw erased them again.\n\nThe trap now only forgets the popup. The next redraw asks the terminal\nwhere the cursor is and draws the popup there. The trap no longer talks\nto the daemon or writes to the terminal.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(shell): drop what only the resize redraw used\n\n- TRAPWINCH returns when the size did not change: Zsh then redraws\n  nothing and the popup is still where it was recorded. It no longer\n  resets the type-ahead state, and clears the previous buffer so the\n  next key draws the popup again even if it does not edit the line.\n- Remove _zacrs_ignore_next_winch, which was only ever set while a popup\n  session made the trap return anyway.\n- The daemon no longer serves a render request from the active popup by\n  popup_key; only the resize redraw sent one.\n- Share the popup's row clears between drawing and clearing.\n- Tests: share settle(), rename the resize test after what it checks,\n  and cover a SIGWINCH without a resize.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(shell): compare a SIGWINCH with the size the popup was drawn for\n\nAn edit resets the Tab reuse snapshot before the next frame replaces the\npopup, so a same-size SIGWINCH in between made the trap forget a popup\nstill on screen. Record the size with the popup's rows instead. The PTY\ndriver can now send SIGWINCH just before a cursor position reply.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T11:27:17+09:00",
+          "tree_id": "b1af0ef23b04385ba7340741d3f3f83ba848dd5e",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/21f5fe5d02a2deaa8c2a00eb439bce021ae3b5ca"
+        },
+        "date": 1795919799408,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 7558,
+            "range": "± 32",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 84437,
+            "range": "± 503",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 1292601,
+            "range": "± 72795",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 278581,
+            "range": "± 7321",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 125953,
+            "range": "± 3938",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 84244,
+            "range": "± 1068",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 28945,
+            "range": "± 186",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 30763,
+            "range": "± 1047",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 33562,
+            "range": "± 722",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 234568,
+            "range": "± 1578",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 234931,
+            "range": "± 2571",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 238286,
+            "range": "± 944",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 243382,
+            "range": "± 1056",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 21750,
+            "range": "± 153",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 235554,
+            "range": "± 683",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 2594427,
+            "range": "± 17745",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 177258,
+            "range": "± 1571",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 134233,
+            "range": "± 789",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 853202,
+            "range": "± 22165",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 310412,
+            "range": "± 5169",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 321593,
+            "range": "± 1799",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 100675,
+            "range": "± 156158",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 174218,
+            "range": "± 8993",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 934304,
+            "range": "± 21062",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 459399,
+            "range": "± 3597",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 571,
+            "range": "± 27",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 32,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 103,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 78,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 74,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 37,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 53,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 54,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 405885,
+            "range": "± 2025",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 280838,
+            "range": "± 4036",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 118,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 821,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 7455,
+            "range": "± 36",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 714,
+            "range": "± 2",
             "unit": "ns/iter"
           }
         ]
