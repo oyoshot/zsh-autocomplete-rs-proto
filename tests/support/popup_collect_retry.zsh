@@ -19,7 +19,7 @@ _test_collect() {
     BUFFER="$1"; CURSOR=${#BUFFER}
     _zacrs_chain_retry=${2:-0}
     _test_runs=0
-    _zacrs_collect_candidates
+    _zacrs_collect_candidates ${4:-}
     found=( ${${(f)candidates_str}%%$'\t'*} )
     print -r -- "$3:$_test_runs:${(j:,:)found}:$_zacrs_chain_retry" >> "$HOME/collected"
 }
@@ -27,6 +27,7 @@ _test_cases() {
     _test_collect 'lazy ' 0 empty-word
     _test_collect 'lazy a' 0 typed-word
     _test_collect 'lazy a' 1 after-chain
+    _test_collect 'lazy ' 0 collected-before 0
     BUFFER=''
     _test_runs=0
     print -r -- done > "$HOME/done"
@@ -47,7 +48,8 @@ wait_file done done
 # label:native runs:candidates:retry flag afterwards
 expected='empty-word:2:alpha,beta:0
 typed-word:1::0
-after-chain:2:alpha:0'
+after-chain:2:alpha:0
+collected-before:1::0'
 [[ "$(<"$HOME/collected")" == "$expected" ]] ||
     fail "collection ran native completion differently: ${(qqq)$(<"$HOME/collected")}"
 

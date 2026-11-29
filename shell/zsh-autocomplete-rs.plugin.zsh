@@ -954,23 +954,29 @@ _zacrs_fallback_candidates() {
 
 # Collect candidates for the word at the cursor, for the automatic popup and
 # for Tab alike: native completion, then the fallback sources.
+# Args: $1=0 to run native completion once only (optional)
 # Caller must declare: local prefix prefix_len candidates_str
-# (zsh dynamic scoping lets us write to these from here)
+# (zsh dynamic scoping lets us write to these from here, and lets a completer
+# see this function's locals, hence their names)
 _zacrs_collect_candidates() {
     candidates_str=""
     _zacrs_filesystem_requested=0
     _zacrs_filesystem_valid=0
-    local naive_prefix="${LBUFFER##* }"
-    prefix="$naive_prefix"
-    prefix_len=${#naive_prefix}
+    local _zacrs_naive="${LBUFFER##* }"
+    prefix="$_zacrs_naive"
+    prefix_len=${#_zacrs_naive}
     # A completer that is still being loaded returns nothing the first time.
-    # Run native completion once more where that is likely: right after a
-    # chained selection, and where nothing is typed of the word.
-    local -i attempts=1 attempt
-    (( _zacrs_chain_retry )) || [[ -z "$naive_prefix" ]] && attempts=2
+    # When the first run returns nothing, run native completion once more
+    # where that is likely: right after a chained selection, and where
+    # nothing follows the last space. A caller that collects again for the
+    # same key passes 0: the second run has been spent.
+    local -i _zacrs_attempts=1 _zacrs_attempt
+    if (( ${1:-1} )); then
+        (( _zacrs_chain_retry )) || [[ -z "$_zacrs_naive" ]] && _zacrs_attempts=2
+    fi
     _zacrs_chain_retry=0
     local _zacrs_fd2
-    for (( attempt = 1; attempt <= attempts; attempt++ )); do
+    for (( _zacrs_attempt = 1; _zacrs_attempt <= _zacrs_attempts; _zacrs_attempt++ )); do
         _zacrs_captured=()
         exec {_zacrs_fd2}>&2
         zle _zacrs_compsys 2>/dev/null
@@ -1028,8 +1034,12 @@ _zacrs_complete_with_popup() {
         prefix_len=$_zacrs_popup_snapshot_prefix_len
     fi
 
+    # Whether this Tab has _zacrs_collected yet: only its first collection may run
+    # native completion a second time.
+    local -i _zacrs_collected=0
     if (( ! reuse_visible )); then
         _zacrs_collect_candidates
+        _zacrs_collected=1
     fi
 
     # Ask once per Tab, also over a visible popup: the automatic popup
@@ -1063,7 +1073,8 @@ _zacrs_complete_with_popup() {
             return
         elif (( daemon_rc == 2 )); then
             reuse_visible=0
-            _zacrs_collect_candidates
+            _zacrs_collect_candidates $(( ! _zacrs_collected ))
+            _zacrs_collected=1
             if (( !_zacrs_filesystem_requested || _zacrs_daemon_filesystem )) && _zacrs_daemon_filter "$prefix"; then
                 _zacrs_current_context_key
                 context_key="$REPLY"
@@ -1080,7 +1091,8 @@ _zacrs_complete_with_popup() {
     fi
     if [[ -z "$candidates_str" ]] && (( ! _zacrs_filesystem_requested )); then
         reuse_visible=0
-        _zacrs_collect_candidates
+        _zacrs_collect_candidates $(( ! _zacrs_collected ))
+        _zacrs_collected=1
     fi
     if (( ! popup_in_place )); then
         _zacrs_clear_popup
