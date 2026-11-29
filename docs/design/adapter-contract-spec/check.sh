@@ -53,5 +53,10 @@ WireVersions WireTokens NoMisread
 WireVersions WireTokensUpgrades holds
 WireVersions WireDowngradeTab ClientAccepts
 WireVersions WireAsksClient holds
+Sources SourcesEngine holds
+Sources SourcesEngineUncached holds
+Sources SourcesTodayCommands CommandsOnlyWhenBare
+Sources SourcesTodaySource RightSource
+Sources SourcesTodayRest holds
 CONFIGS
 exit $status

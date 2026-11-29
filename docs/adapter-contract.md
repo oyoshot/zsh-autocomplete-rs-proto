@@ -245,6 +245,44 @@ requests; replies and which of them a sender has opted into; and whether every
 path in the daemon sends a reply (rule 5), which is a property of the code. No
 liveness is checked.
 
+### Who chooses the source
+
+[`design/adapter-contract-spec/Sources.tla`](design/adapter-contract-spec/Sources.tla)
+is the target for the "Roles" rows below, not the code as it is. It follows one
+request for a snapshot that does not change.
+
+The adapter runs native completion and sends the result with two facts that
+native completion establishes: whether a file query is valid at the position,
+and whether the word is a bare command word. The engine draws from that, lists
+files itself, or replies with one more "Gather": native completion again, where
+a completer still being loaded is likely (nothing is typed of the word), or the
+shell's command tables. For the tables the adapter sends the names that share
+the word's first character, and the engine picks those with the typed prefix or,
+for a word that is long enough, the near ones. The order stays as it is today:
+native, then files, then command names, then near command names.
+
+TLC checks every combination of what the shell could report (51 of them, on
+both the automatic popup and Tab) against that order:
+
+| Configuration | Result |
+|---|---|
+| `SourcesEngine`, `SourcesEngineUncached` | Hold (374 states each): the popup comes from the source the order calls for on both paths; the command tables are read only for a bare command word; native completion runs at most twice and the tables are read at most once; each gather costs one exchange; the request ends |
+| `SourcesTodayCommands` | Violated by the code's order: with no native result and no file query, the adapter reads the command tables at an argument too |
+| `SourcesTodaySource` | Violated by the code's order: Tab does not run a lazy completer a second time, so it shows nothing where the automatic popup shows candidates |
+| `SourcesTodayRest` | Holds (367 states): the code's order is bounded and ends as well |
+
+The two violations are rows of "Where the code differs today". The cost of the
+target is one more exchange where native completion returns nothing for a bare
+command word, and one more where it is run again. Today those cases cost a
+subshell and a second native run in the adapter, and no exchange.
+
+The model takes as given that a file query and a bare command word exclude
+each other, which holds when both come from native completion; the code's
+handwritten command-position check can disagree with it (rule 1 row). It does
+not model a snapshot that changes between two gathers, which rule 8 covers, a
+daemon that does not know the new reply, or the subprocess path, where a reply
+that asks for a gather means starting the process again.
+
 ## Other shells
 
 The two tables above name no Zsh syntax. Six throwaway adapters each drove the
