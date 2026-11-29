@@ -1034,7 +1034,7 @@ _zacrs_complete_with_popup() {
         prefix_len=$_zacrs_popup_snapshot_prefix_len
     fi
 
-    # Whether this Tab has _zacrs_collected yet: only its first collection may run
+    # Whether this Tab has collected yet: only its first collection may run
     # native completion a second time.
     local -i _zacrs_collected=0
     if (( ! reuse_visible )); then
