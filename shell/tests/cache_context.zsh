@@ -81,13 +81,15 @@ check_snapshot_request() {
     done
     expected+=$'x\nEND\n'
     [[ "$(<"$capture")"$'\n' == "$expected" ]] || return 1
-    # A daemon that does not read snapshots gets none, and no key in its place.
+    # The daemon was replaced by one that does not read snapshots after this
+    # one was recorded: the request already decided on goes out without it.
     _zacrs_daemon_snapshot=0
+    : > "$capture"
+    _zacrs_daemon_send_render 2 1 x '' '' 1 0 0 || code=$?
+    [[ "$(<"$capture")" == "render 2 1 80 24 popup_key=$$"$'\nx\nEND' ]] || return 1
+    # And none is recorded for such a daemon, nor a key in its place.
     _zacrs_current_context_key
     [[ -z "$REPLY" ]] || return 1
-    : > "$capture"
-    _zacrs_daemon_send_render 2 1 x '' '' "$REPLY" 0 0 || code=$?
-    [[ "$(<"$capture")" == "render 2 1 80 24 popup_key=$$"$'\nx\nEND' ]] || return 1
 }
 for context_locale in C C.UTF-8; do
     if ! LC_ALL="$context_locale" check_snapshot_request; then

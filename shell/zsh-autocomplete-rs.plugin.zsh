@@ -380,9 +380,11 @@ _zacrs_commit_render_header() {
 }
 
 # Write a render header to fd $1. With a snapshot ($3 not empty) the verb says
-# so and the recorded fields follow it, before any other body.
+# so and the recorded fields follow it, before any other body. The daemon may
+# have been replaced since the snapshot was recorded: a failed request forgets
+# what it understands, and the next one asks again. So look once more here.
 _zacrs_send_render_header() {
-    if [[ -n "$3" ]]; then
+    if [[ -n "$3" ]] && (( _zacrs_daemon_snapshot )); then
         print -rn -u $1 -- "${2%% *}+snapshot ${2#* }"$'\n'"$_zacrs_snapshot_frame"
     else
         print -r -u $1 -- "$2"
@@ -790,7 +792,9 @@ _zacrs_invoke_daemon() {
     [[ -n "$stale_hex" ]] && complete_args+=(--stale-hex "$stale_hex")
     (( _zacrs_popup_visible )) && complete_args+=(--prev-popup-row "$_zacrs_popup_row" --prev-popup-height "$_zacrs_popup_height")
     (( reuse_visible )) && complete_args+=(--reuse-token 1)
-    [[ -n "$context_key" ]] && complete_args+=(--snapshot "${_zacrs_snapshot[@]}")
+    # As in _zacrs_send_render_header: only to a daemon that still reads one.
+    [[ -n "$context_key" ]] && (( _zacrs_daemon_snapshot )) &&
+        complete_args+=(--snapshot "${_zacrs_snapshot[@]}")
 
     local -a reply
     reply=()
