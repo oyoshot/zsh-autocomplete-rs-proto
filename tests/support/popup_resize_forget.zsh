@@ -7,8 +7,7 @@ source "$ZACRS_PLUGIN"
 # Keep candidate generation deterministic; rendering and ZLE are real.
 _zacrs_compsys() {
     _zacrs_ctx_valid=0
-    # Ten candidates fill a popup of max_visible = 10 rows; a shorter
-    # terminal limits how many it shows.
+    # Ten candidates fill a popup of max_visible = 10 rows.
     _zacrs_captured=($'ls\tcommand' $'lsblk\tcommand' $'lscpu\tcommand'
         $'lsattr\tcommand' $'lsfd\tcommand' $'lsipc\tcommand' $'lslocks\tcommand'
         $'lslogins\tcommand' $'lsmem\tcommand' $'lsns\tcommand')
@@ -51,7 +50,7 @@ if [[ "$ZACRS_TEST_CASE" == unchanged ]]; then
     pty_output=''
     dsr_winch="$(<"$HOME/pid")"
     send_keys b
-    wait_output 'the old popup rows cleared by the next frame' $'\e[7;1H\e[2K' '┌'
+    wait_output 'the old popup rows cleared by the next frame' $'\e[14;1H\e[2K' '┌'
     [[ "$pty_output" != *$'\e[J'* ]] || fail 'Zsh redrew the line without a resize'
     [[ -z "$dsr_winch" ]] || fail 'sent no SIGWINCH'
     print -r -- 'ok: a SIGWINCH without a resize keeps the popup'
@@ -82,7 +81,7 @@ case "$ZACRS_TEST_CASE" in
         ;;
     moved)
         # The taller terminal pulled 4 lines of scrollback in above the line:
-        # the cursor is now on row 6, and rows 3 to 7 show other lines.
+        # the cursor is now on row 6, and rows 3 to 14 show other lines.
         dsr_row=6
         send_keys $'\x19'
         wait_output 'the popup redrawn below the moved cursor' $'\e[7;' '┌' '┘'
@@ -90,8 +89,8 @@ case "$ZACRS_TEST_CASE" in
         ;;
     shrink)
         # In 10 rows the cursor is on the last row, 10. The redraw shows
-        # max_visible = 7 of the 10 candidates and scrolls by 9 rows for
-        # them: the cursor goes up by 9.
+        # max_visible = 7 of the 10 candidates, 9 rows with the border, so
+        # the cursor goes up by 9.
         dsr_row=10
         send_keys $'\x19'
         wait_output 'the end of the redraw' '┌' '┘' $'\e[?2026l'
