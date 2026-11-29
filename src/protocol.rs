@@ -1871,6 +1871,83 @@ mod tests {
         assert!(err.to_string().contains("payload too large"));
     }
 
+    type SnapshotFields = [Vec<u8>; Snapshot::FIELDS];
+
+    /// Randomized only: the fields are heap bytes of arbitrary length.
+    #[test]
+    fn snapshot_fields_survive_the_frame_for_any_bytes() {
+        bolero::check!()
+            .with_type::<(SnapshotFields, Vec<u8>)>()
+            .cloned()
+            .for_each(|(fields, rest)| {
+                let sent = Snapshot::from_fields(fields);
+                let mut bytes = Vec::new();
+                sent.write_to(&mut bytes).unwrap();
+                bytes.extend_from_slice(&rest);
+                let mut reader = bytes.as_slice();
+                // The frame says where it ends: what follows is left unread,
+                // whatever the fields and the following bytes hold.
+                assert_eq!(Snapshot::read_from(&mut reader).unwrap(), sent);
+                assert_eq!(reader, rest.as_slice());
+            });
+    }
+
+    /// Randomized only. Whatever bytes arrive, the reader returns; what it
+    /// accepts is a snapshot that frames back to itself.
+    #[test]
+    fn snapshot_reader_accepts_only_what_frames_back_to_itself() {
+        bolero::check!().with_type::<Vec<u8>>().for_each(|input| {
+            if let Ok(read) = Snapshot::read_from(&mut input.as_slice()) {
+                let mut bytes = Vec::new();
+                read.write_to(&mut bytes).unwrap();
+                assert_eq!(Snapshot::read_from(&mut bytes.as_slice()).unwrap(), read);
+            }
+        });
+    }
+
+    /// Randomized only. Two snapshots share a cache entry exactly when they
+    /// agree on everything but how much of the last word is typed. The bytes
+    /// come from the few that the key's own layout uses, so that a field
+    /// reading as a boundary of another would show.
+    #[test]
+    fn snapshot_cache_keys_are_equal_exactly_for_the_same_word_position() {
+        fn squeeze(fields: SnapshotFields) -> Snapshot {
+            Snapshot::from_fields(fields.map(|field| {
+                field
+                    .into_iter()
+                    .take(3)
+                    .map(|byte| b"1: a\xff"[usize::from(byte) % 5])
+                    .collect()
+            }))
+        }
+        fn position(snapshot: &Snapshot) -> Option<[&[u8]; 7]> {
+            let space = snapshot.before_cursor.iter().rposition(|&b| b == b' ')?;
+            Some([
+                &snapshot.shell,
+                &snapshot.session,
+                &snapshot.cwd,
+                &snapshot.home,
+                &snapshot.options,
+                &snapshot.before_cursor[..=space],
+                &snapshot.after_cursor,
+            ])
+        }
+        bolero::check!()
+            .with_type::<(SnapshotFields, SnapshotFields)>()
+            .cloned()
+            .for_each(|(left, right)| {
+                let (left, right) = (squeeze(left), squeeze(right));
+                assert_eq!(left.cache_key().is_some(), position(&left).is_some());
+                if let (Some(left_key), Some(right_key)) = (left.cache_key(), right.cache_key()) {
+                    assert_eq!(
+                        left_key == right_key,
+                        position(&left) == position(&right),
+                        "{left:?} {right:?}"
+                    );
+                }
+            });
+    }
+
     /// Randomized only: the fields are heap strings of arbitrary length.
     #[test]
     fn filesystem_query_fields_survive_the_frame_for_any_text() {
