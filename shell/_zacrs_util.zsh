@@ -83,7 +83,7 @@ _zacrs_current_context_key() {
     # which end at a NUL and are refused above 128 KiB each. The engine gives
     # a snapshot with a field over 64 KiB no cache entry in any case.
     (( ${#LBUFFER} + ${#${RBUFFER:-}} + ${#PWD} + ${#${HOME:-}} <= 16384 )) || return 0
-    [[ "$LBUFFER${RBUFFER:-}" != *$'\0'* ]] || return 0
+    [[ "$LBUFFER${RBUFFER:-}$PWD${HOME:-}" != *$'\0'* ]] || return 0
     _zacrs_pwd_matches_cwd || return 0
     local _zacrs_file_option_key
     _zacrs_file_options
