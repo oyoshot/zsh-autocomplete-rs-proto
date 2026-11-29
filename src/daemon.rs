@@ -806,7 +806,7 @@ impl DaemonServer {
                 } else {
                     None
                 };
-                let (mut prefix, mut tsv_opt) =
+                let (prefix, mut tsv_opt) =
                     match read_prefix_and_candidates(reader, &mut writer, "render") {
                         Ok(v) => v,
                         Err(()) => return false,
@@ -879,71 +879,7 @@ impl DaemonServer {
 
                 // Cache-only request: TSV absent, context_key present.
                 if tsv_opt.is_none() {
-                    let active_popup = if context_key.is_none() {
-                        popup_key
-                            .as_deref()
-                            .and_then(|key| self.get_active_popup(key))
-                    } else {
-                        None
-                    };
-                    if let Some(active_popup) = active_popup {
-                        file_candidates = active_popup.filesystem;
-                        prefix = active_popup.prefix;
-                        let cached_tsv = active_popup.tsv;
-                        let _span = info_span!(
-                            "render",
-                            protocol = "text",
-                            prefix_len = prefix.len(),
-                            cursor_row,
-                            cursor_col,
-                            term_cols,
-                            term_rows,
-                            ?selected,
-                            cache = "popup",
-                            payload_bytes = cached_tsv.len()
-                        )
-                        .entered();
-                        let response = self.handle_render(
-                            RenderParams {
-                                filesystem: file_candidates.clone(),
-                                prefix: prefix.clone(),
-                                cursor_row,
-                                cursor_col,
-                                term_cols,
-                                term_rows,
-                                selected,
-                                command_position,
-                                command_context: command_context.clone(),
-                            },
-                            cached_tsv.as_bytes(),
-                        );
-                        match response {
-                            Response::Success {
-                                tty_bytes,
-                                metadata,
-                            } => {
-                                if let Some(ref key) = popup_key {
-                                    self.store_active_popup(
-                                        key,
-                                        prefix,
-                                        cached_tsv.clone(),
-                                        file_candidates.clone(),
-                                    );
-                                }
-                                let meta = metadata.unwrap_or_default();
-                                let _ =
-                                    protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
-                                let _ = writer.write_all(&tty_bytes);
-                                let _ = writer.flush();
-                            }
-                            Response::Empty => {
-                                let _ = writeln!(writer, "EMPTY");
-                            }
-                            Response::Error(msg) => {
-                                let _ = writeln!(writer, "ERROR {}", msg);
-                            }
-                        }
-                    } else if let Some(ref key) = context_key {
+                    if let Some(ref key) = context_key {
                         if let Some(cached_tsv) = self.get_cached_tsv(key, &prefix) {
                             file_candidates = self.candidate_cache[key].filesystem.clone();
                             let _span = info_span!(
@@ -1414,6 +1350,21 @@ impl DaemonServer {
         writer.flush()
     }
 
+    /// Sends the frame for an edited filter after `clear_bytes`, which clear
+    /// the previous frame. A filter that matches more candidates can need
+    /// more rows than the screen has below the cursor; the terminal then
+    /// scrolls so that the popup stays below it.
+    fn send_filtered_frame<W: Write>(
+        &self,
+        writer: &mut W,
+        app: &mut App,
+        mut clear_bytes: Vec<u8>,
+    ) -> io::Result<()> {
+        let (scroll_bytes, _) = ui::render::scroll_for_popup(app);
+        clear_bytes.extend_from_slice(&scroll_bytes);
+        self.send_frame(writer, app, FramePrefix::Clear(&clear_bytes), false, None)
+    }
+
     fn handle_render(&mut self, params: RenderParams, candidates_tsv: &[u8]) -> Response {
         let RenderParams {
             filesystem,
@@ -1463,7 +1414,7 @@ impl DaemonServer {
             return Response::Empty;
         }
 
-        let (scroll_bytes, _) = scroll_for_popup(&mut app);
+        let (scroll_bytes, _) = ui::render::scroll_for_popup(&mut app);
 
         if let Some(idx) = selected {
             app.set_selected(idx);
@@ -1610,7 +1561,10 @@ impl DaemonServer {
         };
 
         let initial_common_prefix = (self.config.auto_insert_unambiguous
-            && !app.all_candidates.iter().any(|c| c.literal_path.is_some()))
+            && !app
+                .all_candidates()
+                .iter()
+                .any(|c| c.literal_path.is_some()))
         .then(|| app.unambiguous_prefix().map(str::to_string))
         .flatten();
 
@@ -1644,7 +1598,7 @@ impl DaemonServer {
             return;
         }
 
-        let (scroll_bytes, scrolled) = scroll_for_popup(&mut app);
+        let (scroll_bytes, scrolled) = ui::render::scroll_for_popup(&mut app);
         let reuse_fast_path = reuse_popup && scrolled == 0;
         if self
             .send_frame(
@@ -1691,7 +1645,7 @@ impl DaemonServer {
                                 chain: false,
                                 execute: false,
                                 selection_applied: false,
-                                restore_text: app.filter_text.clone(),
+                                restore_text: app.filter_text().to_owned(),
                                 cursor_offset: None,
                                 literal_path: None,
                                 literal_suffix: String::new(),
@@ -1731,18 +1685,12 @@ impl DaemonServer {
                             {
                                 let _ = write_apply_result(
                                     writer,
-                                    &ApplyResult::cancel(app.filter_text.clone()),
+                                    &ApplyResult::cancel(app.filter_text().to_owned()),
                                 );
                                 break;
                             }
                             if self
-                                .send_frame(
-                                    writer,
-                                    &app,
-                                    FramePrefix::Clear(&clear_bytes),
-                                    false,
-                                    None,
-                                )
+                                .send_filtered_frame(writer, &mut app, clear_bytes)
                                 .is_err()
                             {
                                 break;
@@ -1756,22 +1704,16 @@ impl DaemonServer {
                                 break;
                             }
                             if app.filtered_indices().is_empty()
-                                || app.filter_text.len() < app.prefix.len()
+                                || app.filter_text().len() < app.prefix.len()
                             {
                                 let _ = write_apply_result(
                                     writer,
-                                    &ApplyResult::cancel(app.filter_text.clone()),
+                                    &ApplyResult::cancel(app.filter_text().to_owned()),
                                 );
                                 break;
                             }
                             if self
-                                .send_frame(
-                                    writer,
-                                    &app,
-                                    FramePrefix::Clear(&clear_bytes),
-                                    false,
-                                    None,
-                                )
+                                .send_filtered_frame(writer, &mut app, clear_bytes)
                                 .is_err()
                             {
                                 break;
@@ -1794,7 +1736,7 @@ impl DaemonServer {
                                 None => {
                                     let _ = write_apply_result(
                                         writer,
-                                        &ApplyResult::cancel(app.filter_text.clone()),
+                                        &ApplyResult::cancel(app.filter_text().to_owned()),
                                     );
                                 }
                             }
@@ -1822,7 +1764,7 @@ impl DaemonServer {
                                         writer,
                                         &ApplyResult::dismiss_with_space(format!(
                                             "{} ",
-                                            app.filter_text
+                                            app.filter_text()
                                         )),
                                     );
                                 }
@@ -1849,7 +1791,7 @@ impl DaemonServer {
                                     chain: false,
                                     execute: false,
                                     selection_applied: false,
-                                    restore_text: app.filter_text.clone(),
+                                    restore_text: app.filter_text().to_owned(),
                                     cursor_offset: None,
                                     literal_path: None,
                                     literal_suffix: String::new(),
@@ -1878,7 +1820,7 @@ impl DaemonServer {
                         );
                         break;
                     }
-                    let (scroll_bytes, scrolled) = scroll_for_popup(&mut app);
+                    let (scroll_bytes, scrolled) = ui::render::scroll_for_popup(&mut app);
                     // The new popup's rows erase whole lines, so clearing the
                     // rest of the previous popup also covers a move or resize.
                     let before = FramePrefix::Scroll {
@@ -2034,7 +1976,9 @@ fn apply_navigation(app: &mut App, action: Action) {
 
 /// What a frame writes before it draws.
 enum FramePrefix<'a> {
-    /// Bytes written as they are, such as clearing the previous popup.
+    /// Bytes written as they are, such as clearing the previous popup. A
+    /// filter edit appends a scroll, because its clear also covers the
+    /// filter text on the edit line and must run before the scroll.
     Clear(&'a [u8]),
     /// Scroll bytes for `rows` rows, then a clear of what the previous popup
     /// `(row, height)`, given in rows before the scroll, leaves outside the
@@ -2049,28 +1993,11 @@ enum FramePrefix<'a> {
 /// Text a cancelled session leaves in the buffer: the filter the user
 /// extended, or nothing when it still equals the typed prefix.
 fn cancel_text(app: &App) -> &str {
-    if app.filter_text != app.prefix {
-        &app.filter_text
+    if app.filter_text() != app.prefix {
+        app.filter_text()
     } else {
         ""
     }
-}
-
-/// Compute scroll-up bytes needed to make room for the popup below the
-/// cursor, and move `app.cursor_row` up to match. Returns the bytes and the
-/// rows scrolled. Callers check `App::popup_fits` first.
-fn scroll_for_popup(app: &mut App) -> (Vec<u8>, u16) {
-    let mut scroll_bytes = Vec::new();
-    let scroll_amount =
-        ui::popup::Popup::scroll_to_fit(app.cursor_row, app.term_rows, app.max_visible());
-    if scroll_amount > 0 {
-        let _ = crossterm::queue!(
-            &mut scroll_bytes,
-            crossterm::terminal::ScrollUp(scroll_amount)
-        );
-        app.cursor_row -= scroll_amount;
-    }
-    (scroll_bytes, scroll_amount)
 }
 
 fn init_tracing() {
@@ -3245,10 +3172,123 @@ mod tests {
     }
 
     #[test]
+    fn open_popup_stays_below_the_cursor_when_editing_matches_more() {
+        let mut server = test_server();
+        // The common prefix keeps the first candidate's case, so the filter
+        // starts as `doC` and matches one candidate; Backspace to `do`
+        // matches all three, which need two more rows than the screen has
+        // below the cursor.
+        let mut reader = run_complete_session(
+            &mut server,
+            CompleteParams {
+                prefix: "do".to_string(),
+                cursor_row: 20,
+                cursor_col: 2,
+                ..complete_params_for_terminal(80, 24, false)
+            },
+            "doCa\t\t\ndoca\t\t\ndocb\t\t\n",
+            &[SessionMessage::Key(b"\x7f")],
+        );
+        let mut frames = Vec::new();
+        let mut last_tty = String::new();
+        for _ in 0..2 {
+            let (header, tty) = read_frame(&mut reader);
+            let frame = TextFrameHeader::parse(header.trim_end()).unwrap();
+            frames.push((frame.cursor_row, frame.popup_row, frame.popup_height));
+            last_tty = tty;
+        }
+        // One row fits without scrolling. For three, the screen scrolls two
+        // lines, and the popup stays right below the cursor.
+        assert_eq!(frames, [(20, 21, 3), (18, 19, 5)]);
+        // The previous popup is cleared where it was, before the scroll.
+        let scroll = last_tty.find("\u{1b}[2S").expect("scroll up by two");
+        let clear = last_tty.find("\u{1b}[22;3H").expect("clear of row 21");
+        assert!(clear < scroll);
+    }
+
+    /// Candidate lines for `gi`: the first `matching` of them match, the
+    /// rest never can.
+    fn gi_candidates(matching: usize, total: usize) -> String {
+        (0..total)
+            .map(|i| {
+                let name = if i < matching { "gi" } else { "x" };
+                format!("{name}{i:03}\tcommand\tcommand\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tab_over_the_popup_shown_while_typing_does_not_scroll_again() {
+        // Two of 22 candidates match `gi`. On row 20 of 24, the popup drawn
+        // while typing scrolls one line for its two rows, not nine for ten.
+        let mut server = test_server();
+        let tsv = gi_candidates(2, 22);
+        let response = server.handle_render(
+            RenderParams {
+                filesystem: Arc::default(),
+                prefix: "gi".to_string(),
+                cursor_row: 20,
+                cursor_col: 2,
+                term_cols: 80,
+                term_rows: 24,
+                selected: None,
+                command_position: false,
+                command_context: None,
+            },
+            tsv.as_bytes(),
+        );
+        let crate::protocol::Response::Success { metadata, .. } = response else {
+            panic!("expected Success, got {response:?}");
+        };
+        assert!(metadata.unwrap().contains(" cursor_row=19 "));
+
+        // Tab on the same line, over the popup at the scrolled cursor row.
+        let mut reader = run_complete_session(
+            &mut server,
+            CompleteParams {
+                prefix: "gi".to_string(),
+                cursor_row: 19,
+                cursor_col: 2,
+                reuse_popup: true,
+                ..complete_params_for_terminal(80, 24, false)
+            },
+            &tsv,
+            &[],
+        );
+        let (header, _) = read_frame(&mut reader);
+        let frame = TextFrameHeader::parse(header.trim_end()).unwrap();
+        assert_eq!((frame.cursor_row, frame.popup_row), (19, 20));
+    }
+
+    #[test]
+    fn tab_scrolls_only_for_the_rows_it_shows() {
+        let mut server = test_server();
+        server.config.max_rows = 20;
+        // One of 200 candidates matches `gi`; the popup needs three rows and
+        // finds them below row 20 without scrolling for the limit of 20.
+        let mut reader = run_complete_session(
+            &mut server,
+            CompleteParams {
+                prefix: "gi".to_string(),
+                cursor_row: 20,
+                cursor_col: 2,
+                ..complete_params_for_terminal(80, 24, false)
+            },
+            &gi_candidates(1, 200),
+            &[],
+        );
+        let (header, _) = read_frame(&mut reader);
+        let frame = TextFrameHeader::parse(header.trim_end()).unwrap();
+        assert_eq!((frame.cursor_row, frame.popup_height), (20, 3));
+    }
+
+    #[test]
     fn handle_complete_clears_a_previous_popup_where_the_scroll_moved_it() {
         let mut server = test_server();
-        // Two candidates near the bottom of a 24-row terminal: the session
-        // scrolls 9 rows and draws the popup on rows 12..16 (0-based).
+        // Ten candidates near the bottom of a 24-row terminal: the session
+        // scrolls 9 rows to fit them and draws the popup on rows 12..23
+        // (0-based). The terminal scrolls only for the rows shown, so fewer
+        // candidates would scroll less.
         let mut reader = run_complete_session(
             &mut server,
             CompleteParams {
@@ -3268,7 +3308,11 @@ mod tests {
                 shift_tab_sequence: None,
                 filesystem: Arc::default(),
             },
-            "git\tcommand\tcommand\ngizmo\tcommand\tcommand\n",
+            &[
+                "git", "gizmo", "gcc", "gdb", "gem", "gh", "gio", "go", "gpg", "grep",
+            ]
+            .map(|name| format!("{name}\tcommand\tcommand\n"))
+            .concat(),
             &[],
         );
         let (header, tty) = read_frame(&mut reader);

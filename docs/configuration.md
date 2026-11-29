@@ -30,6 +30,22 @@ candidate if there is exactly one, or otherwise runs Zsh's own completion.
 Shrinking the terminal below that size while a popup is open closes it, as
 cancelling does.
 
+The popup shows at most 10 candidates at a time, and Page Up and Page Down move
+by one page of shown rows. Change the limit in the `[popup]` table:
+
+```toml
+[popup]
+max_rows = 20
+```
+
+`max_rows` must be a positive integer; other values make the configuration
+invalid. A terminal too short for the limit shows as many candidates as fit
+below the cursor line. The screen scrolls only to make room for the rows the
+popup shows, so a high limit does not move it for a few candidates. When
+filtering in a popup opened with Tab matches more candidates than fit below the
+cursor, the screen scrolls then. Changes apply to popups opened after the
+configuration is reloaded.
+
 ![Popup with cyan matches, selection marker, and visible candidate range](images/popup-ui.png)
 
 Override colors in the `[theme]` table:

@@ -29,7 +29,7 @@ pub fn compute_reuse_token(prefix: &str, candidates_tsv: &str, app: &App, popup:
         popup.col,
         popup.width,
         popup.height,
-        app.filter_text,
+        app.filter_text(),
         app.kind_order(),
     );
     // Avoid 0 so the shell can distinguish "has token" from "no token"

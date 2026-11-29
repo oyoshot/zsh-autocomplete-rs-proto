@@ -8,7 +8,7 @@ use crossterm::style::{
 };
 use crossterm::terminal;
 use std::io::Write;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub struct CandidateLayout {
     pub text: String,
@@ -30,6 +30,8 @@ pub fn layout_candidate(text: &str, description: &str, inner: usize) -> Candidat
         };
     }
 
+    // The early return leaves `desc_max` columns, and `truncate_to_width`
+    // keeps the description within them, so the gap cannot underflow.
     let desc_max = inner - text_w - 2;
     let desc = truncate_to_width(description, desc_max);
     let desc_w = UnicodeWidthStr::width(desc.as_str());
@@ -42,19 +44,26 @@ pub fn layout_candidate(text: &str, description: &str, inner: usize) -> Candidat
     }
 }
 
-/// Scroll the terminal to ensure enough blank space below the cursor for the popup.
-/// Updates `app.cursor_row` and `app.max_visible` to reflect the new state.
-pub fn ensure_space(tty: &mut std::fs::File, app: &mut App) -> std::io::Result<()> {
-    app.sync_max_visible();
-
-    let scroll_amount = Popup::scroll_to_fit(app.cursor_row, app.term_rows, app.max_visible());
+/// Computes the scroll-up bytes that make room below the cursor for the
+/// rows the popup shows now, and moves `app.cursor_row` up to match. Returns
+/// the bytes and the rows scrolled. Callers check `App::popup_fits` first.
+pub fn scroll_for_popup(app: &mut App) -> (Vec<u8>, u16) {
+    let rows = app.visible_candidate_indices().len();
+    let mut scroll_bytes = Vec::new();
+    let scroll_amount = Popup::scroll_to_fit(app.cursor_row, app.term_rows, rows);
     if scroll_amount > 0 {
-        // Scroll terminal content up without moving cursor position
-        crossterm::execute!(tty, terminal::ScrollUp(scroll_amount))?;
+        let _ = crossterm::queue!(&mut scroll_bytes, terminal::ScrollUp(scroll_amount));
         app.cursor_row -= scroll_amount;
     }
+    (scroll_bytes, scroll_amount)
+}
 
-    Ok(())
+/// Scrolls the terminal so that the popup fits below the cursor,
+/// and updates `app.cursor_row` to match.
+pub fn ensure_space(tty: &mut std::fs::File, app: &mut App) -> std::io::Result<()> {
+    let (bytes, _) = scroll_for_popup(app);
+    tty.write_all(&bytes)?;
+    tty.flush()
 }
 
 #[inline]
@@ -148,7 +157,7 @@ fn render_popup(buf: &mut impl Write, app: &App, theme: &Theme) -> std::io::Resu
     crossterm::queue!(buf, cursor::Hide)?;
 
     // Top border with filter text
-    let filter_label = truncate_to_width(&format!(" {} ", app.filter_text), inner);
+    let filter_label = truncate_to_width(&format!(" {} ", app.filter_text()), inner);
     let filter_w = UnicodeWidthStr::width(filter_label.as_str());
     let remaining = inner.saturating_sub(filter_w);
 
@@ -169,13 +178,13 @@ fn render_popup(buf: &mut impl Write, app: &App, theme: &Theme) -> std::io::Resu
     let content_width = inner.saturating_sub(gutter + padding);
     let mut matcher = FuzzyMatcher::new();
     for (i, &candidate_idx) in visible.iter().enumerate() {
-        let candidate = &app.all_candidates[candidate_idx];
+        let candidate = &app.all_candidates()[candidate_idx];
         let hidden = app.hidden_len(candidate);
         let shown = &candidate.text[hidden..];
         let layout = layout_candidate(shown, &candidate.description, content_width);
         // Matches are found in the full text; keep their shown parts.
         let ranges: Vec<_> = matcher
-            .highlight_ranges(candidate, &app.filter_text, app.match_mode())
+            .highlight_ranges(candidate, app.filter_text(), app.match_mode())
             .into_iter()
             .filter(|r| r.end > hidden)
             .map(|r| r.start.max(hidden) - hidden..r.end - hidden)
@@ -260,8 +269,8 @@ fn render_popup(buf: &mut impl Write, app: &App, theme: &Theme) -> std::io::Resu
 fn queue_filter_line(buf: &mut impl Write, app: &App) -> std::io::Result<()> {
     let prefix_w = UnicodeWidthStr::width(app.prefix.as_str()) as u16;
     let prefix_start_col = app.cursor_col.saturating_sub(prefix_w);
-    let filter_display = &app.filter_text;
-    let filter_w = UnicodeWidthStr::width(filter_display.as_str()) as u16;
+    let filter_display = app.filter_text();
+    let filter_w = UnicodeWidthStr::width(filter_display) as u16;
 
     crossterm::queue!(
         buf,
@@ -370,7 +379,7 @@ pub fn clear_to_bytes(app: &App) -> std::io::Result<Vec<u8>> {
     }
 
     let prefix_w = UnicodeWidthStr::width(app.prefix.as_str()) as u16;
-    let filter_w = UnicodeWidthStr::width(app.filter_text.as_str()) as u16;
+    let filter_w = UnicodeWidthStr::width(app.filter_text()) as u16;
     let prefix_start_col = app.cursor_col.saturating_sub(prefix_w);
     let max_w = prefix_w.max(filter_w);
 
@@ -455,33 +464,92 @@ pub fn clear_stale_rows_to_bytes(
     Ok(buf)
 }
 
+/// Shortens `s` to at most `max_width` columns, as `UnicodeWidthStr::width`
+/// measures them, ending it in `…` when it cuts. Layout relies on the bound.
 #[inline]
 pub fn truncate_to_width(s: &str, max_width: usize) -> String {
     // Fast path: most candidates fit without truncation
     if UnicodeWidthStr::width(s) <= max_width {
         return s.to_string();
     }
+    shorten_to_width(s, max_width)
+}
+
+/// Kept out of line: inlined, it slowed text that fits by up to 11% in
+/// `text_processing_bench`.
+#[inline(never)]
+fn shorten_to_width(s: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
     let mut width = 0;
     let mut result = String::with_capacity(s.len());
     for c in s.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        // In a string, a control character takes one column. Counted as
+        // zero, every one would be kept, then dropped one at a time below.
+        let cw = UnicodeWidthChar::width(c).unwrap_or(1);
         if width + cw > max_width - 1 {
-            result.push('…');
             break;
         }
         width += cw;
         result.push(c);
     }
+    push_ellipsis(&mut result);
+    // A string can be wider than its characters: an emoji presentation
+    // sequence (`❤` and U+FE0F) takes two columns. Drop characters until the
+    // result fits, each with the zero-width characters after it, such as
+    // combining marks and variation selectors.
+    while UnicodeWidthStr::width(result.as_str()) > max_width {
+        result.pop();
+        while let Some(c) = result.pop() {
+            if UnicodeWidthChar::width(c) != Some(0) {
+                break;
+            }
+        }
+        push_ellipsis(&mut result);
+    }
     result
+}
+
+/// Ends shortened text in `…`. A joiner left before it would mean the cut
+/// fell inside an emoji ZWJ sequence, so it goes first.
+fn push_ellipsis(text: &mut String) {
+    while text.ends_with('\u{200d}') {
+        text.pop();
+    }
+    text.push('…');
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::candidate::Candidate;
+
+    /// A 60-row terminal with the cursor on row 50, showing up to 40 rows of
+    /// the first `matching` of 40 candidates.
+    fn app_near_the_bottom(matching: usize) -> App {
+        let candidates = (0..40)
+            .map(|i| {
+                let name = if i < matching { "item" } else { "other" };
+                Candidate::parse_line(&format!("{name}{i:02}"))
+            })
+            .collect();
+        App::new_with_term_size(candidates, "item".into(), 50, 0, 80, 60).with_max_rows(40)
+    }
+
+    #[test]
+    fn scroll_for_popup_makes_room_for_the_rows_shown() {
+        // Two rows fit in the nine rows below the cursor.
+        let mut few = app_near_the_bottom(2);
+        let (bytes, scrolled) = scroll_for_popup(&mut few);
+        assert!(bytes.is_empty());
+        assert_eq!((scrolled, few.cursor_row), (0, 50));
+
+        // Forty need 42 rows with the frame, so the terminal scrolls by 33.
+        let mut many = app_near_the_bottom(40);
+        let (_, scrolled) = scroll_for_popup(&mut many);
+        assert_eq!((scrolled, many.cursor_row), (33, 17));
+    }
 
     // --- truncate_to_width ---
 
@@ -615,31 +683,34 @@ mod tests {
 
     #[test]
     fn popup_rows_fit_width_with_padding_and_truncated_unicode() {
-        for cols in [4, 8, 20, 80] {
-            let candidates = vec![Candidate {
-                literal_path: None,
-                text: "日本語の長いファイル名.txt".into(),
-                description: "長い説明文です".into(),
-                kind: String::new(),
-                insert_text: None,
-                cursor_offset: None,
-                source_group: Default::default(),
-            }];
-            let mut app = App::new_with_term_size(candidates, "日".into(), 1, 0, cols, 24);
-            for selected in [false, true] {
-                if selected {
-                    app.select_first();
+        // Character by character, `❤` and U+FE0F take one column, not two.
+        let hearts = "❤\u{fe0f}".repeat(20);
+        for (prefix, line) in [
+            (
+                "日",
+                "日本語の長いファイル名.txt\t長い説明文です".to_string(),
+            ),
+            ("", format!("deploy\t{hearts}")),
+            ("", format!("{hearts}\t")),
+        ] {
+            for cols in [4, 8, 20, 80] {
+                let candidates = vec![Candidate::parse_line(&line)];
+                let mut app = App::new_with_term_size(candidates, prefix.into(), 1, 0, cols, 24);
+                for selected in [false, true] {
+                    if selected {
+                        app.select_first();
+                    }
+                    let (bytes, popup) = render_popup_to_bytes(&app, &Theme::default()).unwrap();
+                    let text = printed_text(&bytes);
+                    let row = text.split('│').nth(1).unwrap();
+                    assert_eq!(UnicodeWidthStr::width(row), popup.width as usize - 2);
+                    if selected && popup.width >= 6 {
+                        assert!(row.starts_with("▸ "));
+                    } else {
+                        assert!(row.starts_with(' '));
+                    }
+                    assert!(row.ends_with(' '));
                 }
-                let (bytes, popup) = render_popup_to_bytes(&app, &Theme::default()).unwrap();
-                let text = printed_text(&bytes);
-                let row = text.split('│').nth(1).unwrap();
-                assert_eq!(UnicodeWidthStr::width(row), popup.width as usize - 2);
-                if selected && popup.width >= 6 {
-                    assert!(row.starts_with("▸ "));
-                } else {
-                    assert!(row.starts_with(' '));
-                }
-                assert!(row.ends_with(' '));
             }
         }
     }
@@ -658,8 +729,8 @@ mod tests {
                     source_group: Default::default(),
                 })
                 .collect();
-            let mut app = App::new_with_term_size(candidates, "item-".into(), 1, 0, cols, 24);
-            app.cap_max_visible(8);
+            let mut app = App::new_with_term_size(candidates, "item-".into(), 1, 0, cols, 24)
+                .with_max_rows(8);
             for (selected, label) in [(0, " 1–8 / 42 "), (41, " 35–42 / 42 ")] {
                 app.set_selected(selected);
                 let (bytes, popup) = render_popup_to_bytes(&app, &Theme::default()).unwrap();
@@ -669,8 +740,8 @@ mod tests {
                 assert_eq!(footer.contains(label), cols >= 20);
                 assert_eq!(text.matches('▸').count(), 1);
             }
-            app.filter_text = "item-00".into();
-            app.update_filter();
+            app.type_char('0');
+            app.type_char('0');
             let (bytes, _) = render_popup_to_bytes(&app, &Theme::default()).unwrap();
             let text = printed_text(&bytes);
             assert!(!text.rsplit_once('└').unwrap().1.contains('/'));
@@ -835,6 +906,63 @@ mod tests {
         assert_eq!(truncate_to_width("あいう", 3), "あ…");
     }
 
+    #[test]
+    fn truncation_measures_emoji_presentation_sequences_whole() {
+        // `❤` alone takes one column, followed by U+FE0F two.
+        let hearts = |n| "❤\u{fe0f}".repeat(n);
+        assert_eq!(truncate_to_width(&hearts(10), 6), format!("{}…", hearts(2)));
+        // Counted character by character, these take three columns and fit.
+        assert_eq!(truncate_to_width(&hearts(3), 4), format!("{}…", hearts(1)));
+    }
+
+    #[test]
+    fn truncation_inside_an_emoji_zwj_sequence_drops_the_joiner() {
+        let family = "👨\u{200d}👩\u{200d}👦";
+        assert_eq!(truncate_to_width(&family.repeat(2), 3), "👨…");
+    }
+
+    /// Characters that take a different width in a string than alone, and
+    /// ordinary characters of each width. Random strings seldom contain them.
+    const WIDTH_EDGE_CHARS: [char; 12] = [
+        'a', 'あ', '…', '❤', '⌚', '\u{fe0f}', '\u{fe0e}', '\u{301}', '\u{200d}', '\x1b', 'ل', 'ا',
+    ];
+
+    fn width_edge_text(picks: &[u8]) -> String {
+        picks
+            .iter()
+            .map(|&i| WIDTH_EDGE_CHARS[usize::from(i) % WIDTH_EDGE_CHARS.len()])
+            .collect()
+    }
+
+    /// Randomized only: the Unicode width tables are too large for Kani.
+    #[test]
+    fn truncation_stays_within_the_width() {
+        bolero::check!()
+            .with_type::<(Vec<u8>, u8)>()
+            .for_each(|(picks, max_width)| {
+                let s = width_edge_text(picks);
+                let s_width = UnicodeWidthStr::width(s.as_str());
+                // Cover widths on both sides of the text's own width.
+                let max_width = usize::from(*max_width) % (s_width + 2);
+                let out = truncate_to_width(&s, max_width);
+                let why = || format!("{s:?} in {max_width} -> {out:?}");
+                assert!(
+                    UnicodeWidthStr::width(out.as_str()) <= max_width,
+                    "{}",
+                    why()
+                );
+                if s_width <= max_width {
+                    assert_eq!(out, s);
+                } else if max_width == 0 {
+                    assert_eq!(out, "");
+                } else {
+                    let kept = out.strip_suffix('…').unwrap();
+                    assert!(s.starts_with(kept), "{}", why());
+                    assert!(!kept.ends_with('\u{200d}'), "{}", why());
+                }
+            });
+    }
+
     // --- layout_candidate ---
 
     #[test]
@@ -871,6 +999,27 @@ mod tests {
         let text_w = UnicodeWidthStr::width(layout.text.as_str());
         let desc_w = UnicodeWidthStr::width(layout.description.as_str());
         assert_eq!(text_w + layout.gap + desc_w, 20);
+    }
+
+    /// Randomized only, like `truncation_stays_within_the_width`.
+    #[test]
+    fn layout_fills_the_row_exactly() {
+        bolero::check!()
+            .with_type::<(Vec<u8>, Vec<u8>, u8)>()
+            .for_each(|(text, description, inner)| {
+                let (text, description) = (width_edge_text(text), width_edge_text(description));
+                let full = UnicodeWidthStr::width(text.as_str())
+                    + UnicodeWidthStr::width(description.as_str());
+                let inner = usize::from(*inner) % (full + 4);
+                let layout = layout_candidate(&text, &description, inner);
+                let text_w = UnicodeWidthStr::width(layout.text.as_str());
+                let desc_w = UnicodeWidthStr::width(layout.description.as_str());
+                assert_eq!(
+                    text_w + layout.gap + desc_w,
+                    inner,
+                    "{text:?} {description:?} in {inner}"
+                );
+            });
     }
 
     #[test]
@@ -1165,7 +1314,7 @@ mod tests {
             source_group: Default::default(),
         }];
         let app = App::new_with_term_size(candidates, String::new(), 5, 10, 80, 24);
-        assert_eq!(app.filter_text.len(), usize::from(u16::MAX));
+        assert_eq!(app.filter_text().len(), usize::from(u16::MAX));
 
         let (bytes, popup) = render_popup_to_bytes(&app, &Theme::default()).unwrap();
 

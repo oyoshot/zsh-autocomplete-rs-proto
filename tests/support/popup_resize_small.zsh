@@ -31,15 +31,6 @@ PROMPT='> '
 RPROMPT=''
 ZSH
 
-# Give output that must not appear a moment to arrive.
-settle() {
-    local attempt
-    for attempt in {1..20}; do
-        drain_pty
-        sleep 0.01
-    done
-}
-
 start_shell
 send_keys ls
 wait_output 'the automatic popup' '┌' '└'
