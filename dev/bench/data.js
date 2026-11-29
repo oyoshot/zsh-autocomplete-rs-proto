@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795949351515,
+  "lastUpdate": 1795959528811,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -30563,6 +30563,282 @@ window.BENCHMARK_DATA = {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 813,
             "range": "± 9",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6fecea053ca2c60d9333f9b7081eaa03f3e5b9d1",
+          "message": "refactor(protocol): send the snapshot as values and let the engine name the cache entry (#230)\n\n* refactor(protocol): send the snapshot as values and let the engine name the cache entry\n\nThe adapter built the candidate cache key itself: it joined the shell,\nthe editing session, the working directory, the text around the word,\nhome and the lookup options, escaping by hand every character the\ndaemon's header parser splits on, and gave up above 1,024 characters. It\nalso decided whether a gathered set could be stored, because only it\nknew both the native word and the text after the last space.\n\nA daemon that advertises snapshot=1 now gets those seven values as\nlength-prefixed fields after a verb ending in +snapshot, and builds the\nkey. It applies the last-word rule itself, having both words. A field\nover 64 KiB is read and served without a cache entry. An older daemon is\nsent no key, so nothing is cached with it; an older adapter's\ncontext_key is still accepted.\n\nTests that compared or decoded the adapter's key now compare the\nrecorded fields, and the escaping test checks that the fields reach the\nsocket as the bytes they are.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* perf(shell): frame the snapshot once per key and send it in one write\n\nWriting the seven fields one by one cost fourteen writes per request, and\na key that gathers makes two requests. Against main's adapter on the\nsame binary the popup benchmark showed +0.10 ms on a cache hit and\n+0.28 ms on a gather (median paired differences, 200 samples). The\nfields are now framed when they are recorded and sent with the header.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(protocol): keep snapshots within what both transports carry\n\nReview of the snapshot change found that Tab, which passes the fields as\narguments, failed to start the client for a field over 128 KiB and cut a\nfield at a NUL, and that a field over 1 MiB made the daemon refuse every\nkey. The adapter now sends no snapshot above 16,384 characters or with a\nNUL in the buffer; such a line is served without caching, as a line\nover 1,024 characters was before.\n\nA structured body is announced only by the verb: a snapshot=1 or\nfilesystem=1 token on a plain verb no longer makes the daemon read one.\nA field length must be digits. The test for the last-word rule probed\nwith a filter that missed for another reason; it now probes the entry\nthe rule keeps out, and fails without the rule.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* test(protocol): check the snapshot frame and cache key over arbitrary bytes\n\nRandomized properties, in the style of the filesystem frame's: any seven\nbyte fields survive the frame and leave what follows unread; the reader\nreturns on any input and accepts only what frames back to itself; and\ntwo snapshots share a cache key exactly when they agree on everything\nbut how much of the last word is typed.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* test(protocol): pair each snapshot with one whose field boundary moved\n\nIndependent random snapshots almost never share a key, so the property\npassed with a key that left the field lengths out. It now also compares\neach snapshot with the same bytes regrouped across two fields, and fails\nfor that key.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* test(protocol): make the snapshot tests able to fail, and give a frame one spelling\n\nA second review ran mutations against the tests added after the first.\nThe reader property never reached its assertion, because random bytes\ndo not form seven frames; it now changes one byte of a well-formed\nframe and requires the reader to refuse it or to have read exactly the\nbytes that frame what it returns. For that to hold the reader accepts a\nlength only as the writer spells it: digits, no sign, no leading zero,\nno carriage return. The malformed cases are whole frames with a single\ndefect each, so the check they name is what refuses them.\n\nThe key property gains a second byte that is not UTF-8 and compares\neach snapshot with the same position under another typed word. The\nadapter's NUL guard covers the working directory and home as well,\nwhich Tab's arguments would cut short like the buffer.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(shell): send a snapshot only to a daemon that still reads one\n\nA key records its snapshot, probes the cache, gathers, and renders. A\nfailed probe forgets what the daemon understands, and the render asks\nagain; if an older daemon has taken its place by then, the render still\nsent the snapshot the first decision called for, and was turned away by\na daemon that had just said it reads none. Found by a Codex review of\nthe version model, by reading; not reproduced live. The sender and Tab\nnow look at the capability when they send.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T22:29:18+09:00",
+          "tree_id": "df49e73739a0d125278212fb48414cff4a22b542",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/6fecea053ca2c60d9333f9b7081eaa03f3e5b9d1"
+        },
+        "date": 1795959527994,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 7089,
+            "range": "± 61",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 82964,
+            "range": "± 1519",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 1020716,
+            "range": "± 83480",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 289637,
+            "range": "± 2614",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 124953,
+            "range": "± 551",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 83303,
+            "range": "± 460",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 26748,
+            "range": "± 178",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 26246,
+            "range": "± 187",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 31089,
+            "range": "± 223",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 218620,
+            "range": "± 1673",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 219431,
+            "range": "± 1555",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 222729,
+            "range": "± 1555",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 226964,
+            "range": "± 2242",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 20233,
+            "range": "± 145",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 217863,
+            "range": "± 2091",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 2387438,
+            "range": "± 22117",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 167368,
+            "range": "± 1664",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 124461,
+            "range": "± 886",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 794995,
+            "range": "± 7726",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 274115,
+            "range": "± 1679",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 324228,
+            "range": "± 5163",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 102777,
+            "range": "± 152868",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 171283,
+            "range": "± 2264",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 748690,
+            "range": "± 6042",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 433818,
+            "range": "± 5414",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 577,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 29,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 116,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 29,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 100,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 33,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 92,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 26,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 38,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 57,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 62,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 413639,
+            "range": "± 2219",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 286247,
+            "range": "± 3304",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 124,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 860,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 7696,
+            "range": "± 85",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 603,
+            "range": "± 4",
             "unit": "ns/iter"
           }
         ]
