@@ -91,12 +91,12 @@ impl Popup {
         let term_rows = app.term_rows;
 
         let visible = app.visible_candidate_indices();
-        let filter_display = format!(" {} ", app.filter_text);
+        let filter_display = format!(" {} ", app.filter_text());
 
         let max_content_width = visible
             .iter()
             .map(|&candidate_idx| {
-                let c = &app.all_candidates[candidate_idx];
+                let c = &app.all_candidates()[candidate_idx];
                 let text_w = UnicodeWidthStr::width(app.display_text(c));
                 let desc_w = if c.description.is_empty() {
                     0
@@ -400,8 +400,9 @@ mod tests {
     #[test]
     fn popup_width_saturates_for_oversized_candidates() {
         let wide = "a".repeat(usize::from(u16::MAX));
-        let mut app = make_app(&[&wide], "", 5, 0, 80, 24);
-        app.all_candidates[0].description = wide.clone();
+        // A short text, so only the description can push the width past u16::MAX.
+        let candidate = Candidate::parse_line(&format!("a\t{wide}"));
+        let app = App::new_with_term_size(vec![candidate], String::new(), 5, 0, 80, 24);
         let popup = Popup::compute(&app);
         assert_eq!(popup.width, MAX_POPUP_WIDTH);
     }
