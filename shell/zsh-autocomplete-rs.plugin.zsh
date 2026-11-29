@@ -1137,10 +1137,13 @@ _zacrs_auto_popup() {
         _zacrs_clear_popup
         return
     fi
-    # Type-ahead detected: skip heavy work.  Do NOT update
-    # _zacrs_prev_lbuffer so the next redraw retries this buffer.
+    # Type-ahead detected: skip heavy work. The popup is cleared, so forget
+    # the text the last pass was for: a later key may bring the line back to
+    # exactly that text, and the redraw after it must not take the line for
+    # unchanged.
     if (( PENDING > 0 )); then
         _zacrs_clear_popup
+        _zacrs_prev_lbuffer=""
         # ZLE may consume the rest of a type-ahead batch without invoking the
         # redraw hook again. The self-insert wrapper resumes on its final key.
         _zacrs_defer_redraw
