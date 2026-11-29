@@ -235,6 +235,10 @@ fn running_daemons_are_reused_until_explicitly_stopped() {
                     }
                     Err(error) => panic!("{error}"),
                 };
+                // On macOS an accepted socket inherits the listener's
+                // non-blocking mode, and a read before the request arrives
+                // fails at once.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
