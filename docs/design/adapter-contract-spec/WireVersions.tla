@@ -21,15 +21,17 @@
 (* needs Downgrades whichever of the two binaries is the older.               *)
 (*                                                                            *)
 (* The adapter learns what the daemon understands from its handshake. It      *)
-(* forgets after any failed request and asks again. What it knows can be out  *)
-(* of date: the daemon may have been restarted since. It decides what a       *)
-(* request will carry before it sends it, and a failure in between makes it   *)
-(* ask again before the request goes out.                                     *)
+(* forgets when a request fails and asks again. What it knows can be out of   *)
+(* date: the daemon may have been restarted since. It decides what a request  *)
+(* will carry before it sends it, and a failure in between makes it ask       *)
+(* again before the request goes out.                                         *)
 (*                                                                            *)
-(* Not modelled: what a body contains or the order of its parts, refusals     *)
-(* for other reasons (a malformed or oversized body), replies, and whether    *)
-(* every path in the daemon sends a reply (rule 5). No liveness is checked:   *)
-(* the model says what can go wrong once, not how often.                      *)
+(* Not modelled: what a body contains or the order of its parts; a part that  *)
+(* a later version revised under the same verb, which an older daemon reads   *)
+(* by its own revision instead of refusing; refusals for other reasons (a     *)
+(* malformed or oversized body); replies; and whether every path in the       *)
+(* daemon sends a reply (rule 5). No liveness is checked: the model says      *)
+(* what can go wrong once, not how often.                                     *)
 (*                                                                            *)
 (* Ghost values, not visible to either side: `shook` and `seen` are the       *)
 (* daemon's and the client's versions at the last handshake, and three flags  *)
@@ -39,9 +41,9 @@ EXTENDS Integers
 CONSTANTS
     Newest,          \* the newest version explored
     VerbAnnounces,   \* rule 6: a body part is announced by the request's verb
-    AsksCapability,  \* rule 6: the adapter sends only what the daemon named
-    Rechecks,        \* the adapter checks a decided request against what it
-                     \* knows when it sends it
+    Checks,          \* rule 6: when the adapter holds a request to what the
+                     \* daemon named: "send" (as it goes out), "decide" (only
+                     \* when it is decided) or "never"
     AsksClient,      \* not in the code: the adapter also asks the binary on
                      \* disk what it understands
     Downgrades       \* an older binary may take the place of a newer one
@@ -54,7 +56,7 @@ flags    == <<misread, turned, rejected>>
 vars     == <<versions, known, plan, ghosts, flags>>
 
 Versions == 0..Newest
-Caps(v)  == 1..v          \* empty for Unknown
+Caps(v)  == 1..v
 Unknown  == -1            \* `known` before a handshake
 NoPlan   == {0}           \* not a set of capabilities
 
@@ -70,7 +72,7 @@ TypeOK ==
 Init ==
     /\ adapter \in Versions /\ client \in Versions /\ daemon \in Versions
     \* A daemon newer than the binary on disk is what a downgrade leaves.
-    \* Without one, and with AsksCapability, known <= daemon <= client always.
+    \* Without one, known <= daemon <= client always.
     /\ Downgrades \/ client >= daemon
     /\ known = Unknown /\ plan = NoPlan
     /\ shook = daemon /\ seen = client
@@ -96,7 +98,7 @@ Handshake ==
 \* The adapter decides which body parts its next request carries.
 Decide ==
     /\ known # Unknown /\ plan = NoPlan
-    /\ plan' \in SUBSET Caps(IF AsksCapability THEN known ELSE adapter)
+    /\ plan' \in SUBSET Caps(IF Checks = "decide" THEN known ELSE adapter)
     /\ UNCHANGED <<versions, known, ghosts, flags>>
 
 \* A request fails for a reason outside the model, such as a daemon that is
@@ -107,7 +109,7 @@ Fail ==
     /\ UNCHANGED <<versions, plan, ghosts, flags>>
 
 \* What goes out for the decided request.
-Sent == IF Rechecks THEN plan \cap Caps(known) ELSE plan
+Sent == IF Checks = "send" THEN plan \cap Caps(known) ELSE plan
 
 \* The daemon receives a request carrying the parts `sent`.
 \*   With a verb per part, a daemon that lacks one does not know the verb and

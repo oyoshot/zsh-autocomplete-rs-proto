@@ -8,7 +8,7 @@
 # TLC defaults to the `tlc` command.
 set -u
 cd "$(dirname "$0")" || exit 1
-scratch="${TMPDIR:-/tmp}/adapter-contract-$$"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/adapter-contract.XXXXXX") || exit 1
 trap 'rm -rf "$scratch"' EXIT
 trap 'exit 1' HUP INT TERM
 status=0
@@ -17,8 +17,10 @@ status=0
 while read -r spec config expected; do
     [ -n "$config" ] || continue
     # $TLC is split on purpose: it may be a command with arguments.
-    output=$(${TLC:-tlc} -workers auto -metadir "$scratch" \
-        -config "$config.cfg" "$spec.tla" 2>&1)
+    # TLC names its state directory by the second it starts, and must not
+    # read the list of configurations below as its input.
+    output=$(${TLC:-tlc} -workers auto -metadir "$scratch/$config" \
+        -config "$config.cfg" "$spec.tla" 2>&1 </dev/null)
     if printf '%s\n' "$output" | grep -q 'No error has been found'; then
         actual=holds
     else
