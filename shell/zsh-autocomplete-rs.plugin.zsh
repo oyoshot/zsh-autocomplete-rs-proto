@@ -62,9 +62,6 @@ typeset -gi _zacrs_daemon_filesystem=0
 typeset -g _zacrs_daemon_started=0
 typeset -g _zacrs_daemon_next_retry=0
 typeset -g _zacrs_socket_path=""
-# Helpers return through REPLY. It exists from here on, so the first key does
-# not create it from inside a function. A value it already has is kept.
-typeset -g REPLY
 typeset -g _zacrs_popup_snapshot_lbuffer="" _zacrs_popup_snapshot_buffer=""
 typeset -g _zacrs_popup_snapshot_cwd="" _zacrs_popup_snapshot_home=""
 typeset -g _zacrs_popup_snapshot_file_options=""
@@ -263,6 +260,8 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         return 1
     }
 
+    # Leaves the daemon's handshake in the caller's REPLY, so it must not
+    # declare one of its own.
     _zacrs_ensure_daemon() {
         # Already confirmed available this session
         (( _zacrs_daemon_available )) && return 0
@@ -299,6 +298,7 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         _zacrs_ensure_daemon
     }
     _zacrs_initialize_daemon() {
+        local REPLY
         local handshake
         # Startup needs capabilities, not installation identity. Updates stop
         # running daemons explicitly; a compatible running daemon is reused.
@@ -389,6 +389,7 @@ _zacrs_commit_render_header() {
 # On CACHE_MISS (return 3): fd already closed; caller should collect candidates and retry.
 # On transport failure or an unsupported filter (return 2): caller can use the subprocess.
 _zacrs_daemon_send_render() {
+    local REPLY
     local _cr="$1" _cc="$2" _pfx="$3" _cands="$4" _sel="${5:-}" _ctx_key="${6:-}" _cmd_pos="${7:-0}" _cands_present="${8:-0}" _command_context="${9:-}"
     [[ "$_pfx" != *[$'\r\n']* ]] || return 2
     local fd
@@ -493,6 +494,7 @@ _zacrs_daemon_draw_atomic() {
 # === Non-blocking render (auto-trigger) ===
 
 _zacrs_render() {
+    local REPLY
     local prefix="$1" prefix_len="$2" candidates_str="$3" from_gather="${4:-0}" selected="${5:-}" context_key="${6:-}"
     local cursor_row=0 cursor_col=0
     local is_cmd_pos=0
@@ -657,6 +659,7 @@ _zacrs_pin_picker_cwd() {
 }
 
 _zacrs_apply() {
+    local REPLY
     local prefix_len="$1" result_code="$2" result_text="$3" chain="${4:-0}" execute="${5:-0}" restore_text="${6:-}"
     local selection_applied="${7:-0}"
     if [[ "${literal_path_known:-0}" == 1 && "$result_code" == (0|2) ]]; then
@@ -739,6 +742,7 @@ _zacrs_apply() {
 }
 
 _zacrs_invoke_daemon() {
+    local REPLY
     local prefix="$1" prefix_len="$2" candidates_str="$3"
     local cursor_row="$4" cursor_col="$5" reuse_visible="${6:-0}" context_key="${7:-}" accept_single="${8:-0}" candidates_present="${9:-0}"
     local shift_tab_hex=""
@@ -821,6 +825,7 @@ _zacrs_invoke_daemon() {
 # === Core: invoke Rust binary via coproc (blocking, for Tab) ===
 
 _zacrs_invoke() {
+    local REPLY
     local prefix="$1" prefix_len="$2" candidates_str="$3"
     local cursor_row="$4" cursor_col="$5" accept_single="${6:-0}"
     local shift_tab_hex=""
@@ -974,6 +979,7 @@ _zacrs_complete_popup() {
 }
 
 _zacrs_complete_with_popup() {
+    local REPLY
     local prefix="" prefix_len=0 candidates_str=""
     local reuse_visible=0 context_key=""
     local naive_prefix="${LBUFFER##* }"
@@ -1077,6 +1083,7 @@ _zacrs_remember_redraw_state() {
 }
 
 _zacrs_auto_popup() {
+    local REPLY
     # A non-insert widget may drain the type-ahead batch. Restore the original
     # self-insert before any unchanged-buffer early return.
     (( _zacrs_self_insert_wrapped && ! _zacrs_space_enabled && PENDING == 0 )) && _zacrs_restore_self_insert
@@ -1294,6 +1301,7 @@ _zacrs_line_pre_redraw() {
 # === Widget wrappers: Enter/Ctrl-C でポップアップクリア ===
 
 _zacrs_accept_line() {
+    local REPLY
     _zacrs_clear_popup
     local _keep_editing=0
     if (( _zacrs_edit_transport_state > 0 && _zacrs_enter_expansion )) && _zacrs_expand_command_abbreviation; then
@@ -1345,6 +1353,7 @@ TRAPWINCH() {
 # Keep native self-insert bindings so Zsh search readers retain native input.
 # Space expansion and deferred rendering share this wrapper and its lifecycle.
 _zacrs_self_insert() {
+    local REPLY
     if [[ "$KEYS" == ' ' ]] && \
         (( ${NUMERIC:-1} == 1 && ! ${SUFFIX_ACTIVE:-0} && _zacrs_space_enabled && _zacrs_edit_transport_state > 0 )) && \
         _zacrs_expand_command_abbreviation space; then

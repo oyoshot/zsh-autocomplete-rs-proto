@@ -47,6 +47,7 @@ _zacrs_decode_hex_to_REPLY() {
 }
 
 _zacrs_parse_apply_line() {
+    local REPLY
     local apply_line="$1"
     [[ "$apply_line" == 'APPLY '* ]] || return 1
     local metadata="$apply_line"

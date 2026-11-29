@@ -490,13 +490,18 @@ fn zsh_older_binary_rejecting_file_arguments_prints_nothing_on_the_edit_line() {
 }
 
 #[test]
-fn zsh_adapter_creates_no_undeclared_globals_under_warn_create_global() {
+fn zsh_adapter_creates_no_undeclared_globals_and_leaves_reply_alone() {
     for daemon in ["1", "0"] {
         run_popup_script(
-            include_str!("support/popup_warn_create_global.zsh"),
+            include_str!("support/popup_user_globals.zsh"),
             &[("ZACRS_TEST_DAEMON", daemon)],
         );
     }
+}
+
+#[test]
+fn zsh_daemon_found_for_an_older_cli_keeps_its_capabilities() {
+    run_popup_script(include_str!("support/popup_old_cli_handshake.zsh"), &[]);
 }
 
 #[test]
