@@ -769,20 +769,19 @@ impl DaemonServer {
         reader: &mut BufReader<&UnixStream>,
         stream: &UnixStream,
     ) -> bool {
-        let mut header = String::new();
-        if reader.read_line(&mut header).is_err() {
-            warn!("failed to read text request header");
-            return false;
-        }
-        let header = header.trim_end();
         let mut writer = io::BufWriter::new(stream);
-        let Some(request) = TextRequest::parse_header(header) else {
-            warn!(header = header, "unknown text request");
-            // A client that only connected and left sent nothing to answer.
-            if !header.is_empty() {
-                let _ = writeln!(writer, "ERROR unknown request");
-                let _ = writer.flush();
+        let mut header = String::new();
+        let request = match reader.read_line(&mut header) {
+            Ok(_) => TextRequest::parse_header(header.trim_end()),
+            Err(error) => {
+                warn!(%error, "failed to read text request header");
+                None
             }
+        };
+        let Some(request) = request else {
+            warn!(header = header.trim_end(), "unreadable text request");
+            let _ = writeln!(writer, "ERROR unknown request");
+            let _ = writer.flush();
             return false;
         };
 
@@ -1169,6 +1168,8 @@ impl DaemonServer {
                     Ok(stream) => stream,
                     Err(error) => {
                         warn!(%error, "failed to clone complete connection");
+                        let _ = writeln!(writer, "ERROR session unavailable");
+                        let _ = writer.flush();
                         return false;
                     }
                 };
@@ -1214,7 +1215,11 @@ impl DaemonServer {
                         session.handle_complete(&mut reader, &mut writer, params, &tsv);
                     }) {
                     Ok(worker) => self.workers.push(worker),
-                    Err(error) => warn!(%error, "failed to start complete session"),
+                    Err(error) => {
+                        warn!(%error, "failed to start complete session");
+                        let _ = writeln!(writer, "ERROR session unavailable");
+                        let _ = writer.flush();
+                    }
                 }
                 false
             }
@@ -2023,9 +2028,7 @@ fn init_tracing() {
 /// Whether `line` ends a candidate list. A candidate named `END` arrives with
 /// its tab-separated columns, so only the bare word is the terminator.
 fn is_end_line(line: &str) -> bool {
-    line.strip_suffix('\n')
-        .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line))
-        == "END"
+    matches!(line, "END" | "END\n" | "END\r\n")
 }
 
 pub fn read_tsv_payload(reader: &mut impl BufRead) -> Result<String, String> {
@@ -2200,6 +2203,22 @@ mod tests {
     fn unknown_text_request_gets_an_error_line() {
         let output = run_connection(&mut test_server(), b"frobnicate 1 2\n");
         assert_eq!(output, b"ERROR unknown request\n");
+    }
+
+    #[test]
+    fn text_request_that_is_not_utf8_gets_an_error_line() {
+        let output = run_connection(&mut test_server(), b"ping\xff\n");
+        assert_eq!(output, b"ERROR unknown request\n");
+    }
+
+    #[test]
+    fn only_the_bare_word_ends_a_candidate_list() {
+        for end in ["END", "END\n", "END\r\n"] {
+            assert!(super::is_end_line(end), "{end:?}");
+        }
+        for candidate in ["END\t\t\n", "END \n", " END\n", "ENDIF\n", "END\r"] {
+            assert!(!super::is_end_line(candidate), "{candidate:?}");
+        }
     }
 
     #[test]
