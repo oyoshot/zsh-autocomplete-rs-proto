@@ -186,21 +186,36 @@ stands for the next). Installing a binary does not restart the daemon, and the
 adapter's knowledge of the daemon can be out of date. TLC explores every
 combination of four versions of each.
 
-| Configuration | Installs | Result |
+"Older binaries appear" covers a downgrade and also a second installation:
+shells that use different binaries share the socket, and any of them may start
+the daemon.
+
+| Configuration | Older binaries appear | Result |
 |---|---|---|
-| `WireUpgrades` | Only newer binaries | Holds (160 states): no daemon reads one body part as another, and a request is refused only when the daemon changed after the handshake |
-| `WireDowngrade` | Any | Holds for reading (848 states): no body part is read as another |
-| `WireDowngradeTab` | Any | Violated: with a binary older than the running daemon, Tab is refused every time, because the daemon names the capability and the binary on disk has to accept the arguments. The adapter falls back to the subprocess each time |
-| `WireTokens` | Any, and a body part is announced by a token on a plain verb | Violated: a daemon restarted from an older binary ignores the token and reads the part as the filter |
-| `WireTokensUpgrades` | Only newer, with tokens | Holds: the verb is needed only because a daemon can become older |
-| `WireNoCapability` | Only newer, and the adapter sends whatever it knows how to | Violated: an older daemon refuses every such request, and asking again does not help |
+| `WireUpgrades` | No | Holds (160 states), and says little: what the adapter knows is then never more than the daemon and the binary understand, so nothing is ever refused |
+| `WireDowngrade` | Yes | Holds (848 states): no daemon reads one body part as another, and a daemon turns a request away only if it changed after the handshake |
+| `WireDowngradeTab` | Yes | Violated: the binary on disk rejects arguments that the running daemon named |
+| `WireTokens` | Yes, and a body part is announced by a token on a plain verb | Violated: a daemon restarted from an older binary ignores the token and reads the part as the filter |
+| `WireTokensUpgrades` | No, with tokens | Holds: tokens go wrong only when a daemon can become older |
+| `WireNoCapability` | No, and the adapter sends whatever it knows how to | Violated: a daemon turns away a request although it has not changed since the handshake |
 
 So the verb that announces a body and the handshake that names capabilities are
-each needed. `WireDowngradeTab` is a limit of the code today, and it predates
-the snapshot: file arguments behave the same.
+each needed, within the model.
 
-The model does not look inside a body, and it does not check that every path in
-the daemon sends a reply (rule 5). That is a property of the code.
+`WireDowngradeTab` is a limit of the code today. The capability comes from the
+daemon's handshake, but Tab hands the values to the binary on disk as
+arguments. When that binary is older than the daemon it exits with a usage
+error, the adapter marks the daemon unavailable, and Tab falls back to the
+subprocess. The model shows one such rejection with the daemon unchanged; that
+the next handshake gives the same answer, so it recurs, follows from the
+adapter's code and is not checked. The fallback sends no snapshot, so it then
+works. It does send file arguments, so a binary too old for those leaves Tab to
+the shell's own completion.
+
+Not modelled: what a body contains; capabilities as independent flags (the
+model orders them); the `render` subcommand's binary protocol, which has no
+handshake; abbreviation requests; and whether every path in the daemon sends a
+reply (rule 5), which is a property of the code.
 
 ## Other shells
 
