@@ -146,35 +146,41 @@ _zacrs_command_context 'echo ok |& cargo'
     (( ++failures ))
 }
 
-assert_context_key() {
-    local expected=$1 buffer=$2 description=$3 HOME=/test/home
+typeset -gi _zacrs_daemon_snapshot=1
+typeset -ga _zacrs_snapshot=()
+typeset -g _zacrs_snapshot_frame=""
+assert_snapshot() {
+    local expected=$1 buffer=$2 description=$3 HOME=/test/home RBUFFER=''
     LBUFFER="$buffer"
     _zacrs_current_context_key
-    if [[ "$REPLY" != "$expected" ]]; then
-        print -u2 -r -- "not ok: ${description} (expected=${(qqq)expected}, actual=${(qqq)REPLY})"
+    local actual="$REPLY"
+    [[ -z "$REPLY" ]] || actual="${(j:|:)_zacrs_snapshot}"
+    if [[ "$actual" != "$expected" ]]; then
+        print -u2 -r -- "not ok: ${description} (expected=${(qqq)expected}, actual=${(qqq)actual})"
         (( ++failures ))
     else
         print -r -- "ok: ${description}"
     fi
 }
 
-typeset encoded_pwd="$PWD"
-encoded_pwd="${encoded_pwd//\%/%25}"
-encoded_pwd="${encoded_pwd//:/%3A}"
-encoded_pwd="${encoded_pwd// /%20}"
 typeset -gi _zacrs_candidate_cache_generation=42
 _zacrs_file_options
-assert_context_key '' 'git' 'command position has no candidate cache key'
-(
-    LBUFFER='git checkout feat'
-    RBUFFER=" ${(l:50000::x:):-}"
-    _zacrs_current_context_key
-    [[ -z "$REPLY" ]] || { print -u2 -r -- 'not ok: oversized command context was cached'; exit 1; }
-    print -r -- 'ok: oversized command context bypasses candidate caching'
-)
-assert_context_key \
-    "${$}:42:${encoded_pwd}:git%20add%3Afoo%25bar%20::/test/home:$_zacrs_file_option_key" \
+assert_snapshot '' 'git' 'the first word has no snapshot to probe the cache with'
+# The values go out as they are: nothing is escaped.
+assert_snapshot \
+    "${$}|42|${PWD}|/test/home|$_zacrs_file_option_key|git add:foo%bar baz|" \
     'git add:foo%bar baz' \
-    'candidate cache key includes command generation and encoded context'
+    'the snapshot carries the session and the raw values, unescaped'
+# Tab passes the fields as arguments, which cannot carry these.
+assert_snapshot '' "git add ${(l:20000::x:):-}" 'a line too long for an argument sends no snapshot'
+assert_snapshot '' $'git add a\0b' 'a line with a NUL sends no snapshot'
+(
+    HOME=$'/test/ho\0me' LBUFFER='git add '
+    _zacrs_current_context_key
+    [[ -z "$REPLY" ]] || { print -u2 -r -- 'not ok: a home with a NUL sent a snapshot'; exit 1; }
+    print -r -- 'ok: a home with a NUL sends no snapshot'
+) || (( ++failures ))
+_zacrs_daemon_snapshot=0
+assert_snapshot '' 'git add ' 'a daemon that does not read snapshots gets none'
 
 (( failures == 0 ))

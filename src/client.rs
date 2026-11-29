@@ -104,6 +104,7 @@ pub fn try_daemon_complete(
     prev_popup: Option<(u16, u16)>,
     reuse_token: Option<&str>,
     context_key: Option<&str>,
+    snapshot: Option<&protocol::Snapshot>,
     popup_key: Option<&str>,
     filesystem: Option<&crate::filesystem::FilesystemQuery>,
 ) -> Result<CompleteSessionOutcome, DaemonUnavailable> {
@@ -140,9 +141,15 @@ pub fn try_daemon_complete(
         reuse_token: reuse_token.map(str::to_string),
         shift_tab_sequence,
         context_key: context_key.map(str::to_string),
+        snapshot: snapshot.is_some(),
         popup_key: popup_key.map(str::to_string),
     };
     writeln!(writer, "{}", request.header_line()).map_err(|_| DaemonUnavailable::NotRunning)?;
+    if let Some(snapshot) = snapshot {
+        snapshot
+            .write_to(&mut writer)
+            .map_err(|_| DaemonUnavailable::NotRunning)?;
+    }
     if let Some(query) = filesystem {
         protocol::write_filesystem_query(&mut writer, query)
             .map_err(|_| DaemonUnavailable::NotRunning)?;
@@ -978,6 +985,7 @@ mod tests {
             true,
             None,
             b"x".to_vec(),
+            None,
             None,
             None,
             None,
