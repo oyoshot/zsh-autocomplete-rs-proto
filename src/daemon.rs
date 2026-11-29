@@ -634,6 +634,8 @@ impl DaemonServer {
             Ok(req) => req,
             Err(e) => {
                 warn!(error = %e, "failed to deserialize binary request");
+                let mut writer = &stream;
+                let _ = Response::Error(format!("invalid request: {e}")).write_to(&mut writer);
                 return false;
             }
         };
@@ -773,12 +775,16 @@ impl DaemonServer {
             return false;
         }
         let header = header.trim_end();
+        let mut writer = io::BufWriter::new(stream);
         let Some(request) = TextRequest::parse_header(header) else {
             warn!(header = header, "unknown text request");
+            // A client that only connected and left sent nothing to answer.
+            if !header.is_empty() {
+                let _ = writeln!(writer, "ERROR unknown request");
+                let _ = writer.flush();
+            }
             return false;
         };
-
-        let mut writer = io::BufWriter::new(stream);
 
         match request {
             TextRequest::Render(TextRenderRequest {
@@ -1914,7 +1920,7 @@ fn read_prefix_and_candidates(
         return Err(());
     }
 
-    if first_line.trim_end() == "END" {
+    if is_end_line(&first_line) {
         // Cache-only request: no candidates were sent.
         return Ok((prefix, None));
     }
@@ -1922,10 +1928,7 @@ fn read_prefix_and_candidates(
     if first_line.len() > MAX_CANDIDATE_BYTES {
         loop {
             let mut drain = String::new();
-            if reader.read_line(&mut drain).is_err()
-                || drain.is_empty()
-                || drain.trim_end() == "END"
-            {
+            if reader.read_line(&mut drain).is_err() || drain.is_empty() || is_end_line(&drain) {
                 break;
             }
         }
@@ -1943,15 +1946,13 @@ fn read_prefix_and_candidates(
             let _ = writer.flush();
             return Err(());
         }
-        if line.trim_end() == "END" {
+        if is_end_line(&line) {
             return Ok((prefix, Some(tsv)));
         }
         if tsv.len() + line.len() > MAX_CANDIDATE_BYTES {
             loop {
                 let mut drain = String::new();
-                if reader.read_line(&mut drain).is_err()
-                    || drain.is_empty()
-                    || drain.trim_end() == "END"
+                if reader.read_line(&mut drain).is_err() || drain.is_empty() || is_end_line(&drain)
                 {
                     break;
                 }
@@ -2019,6 +2020,14 @@ fn init_tracing() {
         .try_init();
 }
 
+/// Whether `line` ends a candidate list. A candidate named `END` arrives with
+/// its tab-separated columns, so only the bare word is the terminator.
+fn is_end_line(line: &str) -> bool {
+    line.strip_suffix('\n')
+        .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line))
+        == "END"
+}
+
 pub fn read_tsv_payload(reader: &mut impl BufRead) -> Result<String, String> {
     let mut tsv = String::new();
     loop {
@@ -2026,16 +2035,14 @@ pub fn read_tsv_payload(reader: &mut impl BufRead) -> Result<String, String> {
         if reader.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
-        if line.trim_end() == "END" {
+        if is_end_line(&line) {
             break;
         }
         if tsv.len() + line.len() > MAX_CANDIDATE_BYTES {
             // Drain remaining lines until END
             loop {
                 let mut drain = String::new();
-                if reader.read_line(&mut drain).is_err()
-                    || drain.is_empty()
-                    || drain.trim_end() == "END"
+                if reader.read_line(&mut drain).is_err() || drain.is_empty() || is_end_line(&drain)
                 {
                     break;
                 }
@@ -2177,6 +2184,46 @@ mod tests {
         let mut output = Vec::new();
         client_stream.read_to_end(&mut output).unwrap();
         output
+    }
+
+    fn run_connection(server: &mut DaemonServer, input: &[u8]) -> Vec<u8> {
+        let (mut client, connection) = UnixStream::pair().unwrap();
+        client.write_all(input).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        server.handle_connection(connection);
+        let mut output = Vec::new();
+        client.read_to_end(&mut output).unwrap();
+        output
+    }
+
+    #[test]
+    fn unknown_text_request_gets_an_error_line() {
+        let output = run_connection(&mut test_server(), b"frobnicate 1 2\n");
+        assert_eq!(output, b"ERROR unknown request\n");
+    }
+
+    #[test]
+    fn unreadable_binary_request_gets_an_error_response() {
+        // A length of one and a command byte no version defines.
+        let output = run_connection(&mut test_server(), &[0, 0, 0, 1, 0xff]);
+        let response = crate::protocol::Response::deserialize(&mut output.as_slice()).unwrap();
+        assert!(
+            matches!(response, crate::protocol::Response::Error(_)),
+            "{response:?}"
+        );
+    }
+
+    #[test]
+    fn candidate_named_end_is_not_the_end_of_the_list() {
+        let tsv = "END\t\t\nENDIF\t\t\n";
+        let input = text_request_input("render 2 1 100 24 candidates_present=1", "", Some(tsv));
+        let output = run_text_request(&mut test_server(), input);
+        let rendered = String::from_utf8_lossy(&output);
+        assert!(rendered.contains(" filtered_count=2 "), "{rendered}");
+        assert_eq!(
+            super::read_tsv_payload(&mut format!("{tsv}END\n").as_bytes()).as_deref(),
+            Ok(tsv)
+        );
     }
 
     #[test]
