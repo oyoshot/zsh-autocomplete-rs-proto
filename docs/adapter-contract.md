@@ -182,40 +182,59 @@ What the results rest on:
 checks rule 6 where the adapter, the binary on disk and the running daemon are
 of different versions. A version understands the structured body parts
 introduced up to it (the file query, then the snapshot, then one more that
-stands for the next). Installing a binary does not restart the daemon, and the
-adapter's knowledge of the daemon can be out of date. TLC explores every
-combination of four versions of each.
+stands for the next). Installing a binary does not restart the daemon. The
+adapter decides what a request carries, may have a request fail and ask the
+daemon again, and then sends. TLC explores four versions of each, in every
+combination the configuration allows.
 
-"Older binaries appear" covers a downgrade and also a second installation:
-shells that use different binaries share the socket, and any of them may start
-the daemon.
+"Older binaries appear" means a downgrade, or a second installation: shells
+that use different binaries share the socket and any of them may start the
+daemon, so the daemon can be older or newer than the binary a shell finds.
 
 | Configuration | Older binaries appear | Result |
 |---|---|---|
-| `WireUpgrades` | No | Holds (160 states), and says little: what the adapter knows is then never more than the daemon and the binary understand, so nothing is ever refused |
-| `WireDowngrade` | Yes | Holds (848 states): no daemon reads one body part as another, and a daemon turns a request away only if it changed after the handshake |
-| `WireDowngradeTab` | Yes | Violated: the binary on disk rejects arguments that the running daemon named |
-| `WireTokens` | Yes, and a body part is announced by a token on a plain verb | Violated: a daemon restarted from an older binary ignores the token and reads the part as the filter |
-| `WireTokensUpgrades` | No, with tokens | Holds: tokens go wrong only when a daemon can become older |
-| `WireNoCapability` | No, and the adapter sends whatever it knows how to | Violated: a daemon turns away a request although it has not changed since the handshake |
+| `WireUpgrades` | No | Holds (890 states), and says little: what the adapter knows is then never more than the daemon and the binary understand, so nothing is refused. It is the control for the rows below |
+| `WireDowngrade` | Yes | Holds (18,432 states): a daemon turns a request away for a part it lacks only if it changed after the handshake. Requests are turned away in this configuration, so the property is not empty |
+| `WireStalePlan` | Yes, and a decided request is sent without looking again | Violated: a request fails, the adapter asks again and an older daemon answers, and the request decided before still carries the part |
+| `WireNoCapability` | No, and the adapter sends whatever it knows how to | Violated: a daemon that has not changed since the handshake turns the request away |
+| `WireTokens` | Yes, and a body part is announced by a token on a plain verb | Violated: a daemon restarted from an older binary ignores the token and takes the body for one without the part |
+| `WireTokensUpgrades` | No, with tokens | Holds (890 states): tokens go wrong only when a daemon can be older than the adapter believes |
+| `WireDowngradeTab` | Yes | Violated: the binary on disk rejects arguments named in a handshake since which neither it nor the daemon has changed |
+| `WireAsksClient` | Yes, and the adapter also asks the binary what it understands | Holds (9,728 states). The code does not do this |
 
-So the verb that announces a body and the handshake that names capabilities are
-each needed, within the model.
+What follows from the results, within the model:
 
-`WireDowngradeTab` is a limit of the code today. The capability comes from the
-daemon's handshake, but Tab hands the values to the binary on disk as
-arguments. When that binary is older than the daemon it exits with a usage
-error, the adapter marks the daemon unavailable, and Tab falls back to the
-subprocess. The model shows one such rejection with the daemon unchanged; that
-the next handshake gives the same answer, so it recurs, follows from the
-adapter's code and is not checked. The fallback sends no snapshot, so it then
-works. It does send file arguments, so a binary too old for those leaves Tab to
-the shell's own completion.
+- The handshake that names capabilities is needed, and so is looking at them
+  again when a request is sent. `WireStalePlan` was the code until a review of
+  this model found it; the adapter now looks again.
+- Announcing a part by the verb is needed when a daemon can be older than the
+  adapter believes. That no daemon reads one part as another with verbs is how
+  the model defines misreading, not something it finds: it does not model the
+  order of the parts or what the daemon does with a body it has misread. In the
+  code an older daemon would take the part for the filter.
+- `WireDowngradeTab` is a limit of the code today. The capability comes from
+  the daemon's handshake, but Tab hands the values to the binary on disk as
+  arguments.
 
-Not modelled: what a body contains; capabilities as independent flags (the
-model orders them); the `render` subcommand's binary protocol, which has no
-handshake; abbreviation requests; and whether every path in the daemon sends a
-reply (rule 5), which is a property of the code.
+What the code does around that limit, from reading it: when Tab passes an
+argument the binary does not know, the binary exits with a usage error, the
+adapter forgets what the daemon understands, and Tab runs the binary again
+without a daemon. That second run omits the snapshot but keeps the file
+arguments and every other option, so it works only if the snapshot was the one
+thing the binary did not know; otherwise Tab is left to the shell's own
+completion. Tab passes such an argument only when it has one to send: a
+snapshot has conditions of its own (see "Where the code differs today"), and
+file arguments need a file query. The model shows a single rejection. Whether
+it recurs depends on a later redraw asking the daemon again, which the model
+does not follow. [`configuration.md`](configuration.md) requires an install or
+a switch of binaries to run `daemon stop`, which avoids the state altogether.
+
+Not modelled: what a body contains and the order of its parts; refusals for
+other reasons, such as a malformed or oversized body; capabilities as
+independent flags (the model orders them); the `render` subcommand's binary
+protocol, which has no handshake; abbreviation requests; replies and which of
+them a sender has opted into; and whether every path in the daemon sends a
+reply (rule 5), which is a property of the code. No liveness is checked.
 
 ## Other shells
 
