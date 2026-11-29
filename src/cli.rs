@@ -50,6 +50,10 @@ pub enum Command {
         #[arg(long)]
         context_key: Option<String>,
 
+        /// The seven fields of the adapter's snapshot, in protocol order.
+        #[arg(long, num_args = 7, allow_hyphen_values = true)]
+        snapshot: Option<Vec<std::ffi::OsString>>,
+
         #[arg(long)]
         popup_key: Option<String>,
 

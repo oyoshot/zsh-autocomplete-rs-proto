@@ -746,6 +746,10 @@ impl DaemonServer {
     ///   <candidates_tsv lines...>\n
     ///   END\n
     ///
+    /// A verb ending in `+snapshot` (`render+snapshot`, `complete-files+snapshot`)
+    /// is followed by the seven length-prefixed fields of a
+    /// [`protocol::Snapshot`], before any other body.
+    ///
     ///   clear <popup_row> <popup_height> <cursor_row>\n
     ///   ping\n
     ///   shutdown\n
@@ -795,11 +799,16 @@ impl DaemonServer {
                 term_rows,
                 selected,
                 context_key,
+                snapshot,
                 popup_key,
                 command_position,
                 command_context,
                 candidates_present,
             }) => {
+                let snapshot = match read_snapshot(reader, &mut writer, snapshot) {
+                    Ok(snapshot) => snapshot,
+                    Err(()) => return false,
+                };
                 let filesystem_query = if filesystem {
                     match protocol::read_filesystem_query(reader, filesystem_options) {
                         Ok(query) => Some(query),
@@ -816,6 +825,8 @@ impl DaemonServer {
                         Ok(v) => v,
                         Err(()) => return false,
                     };
+                let context_key =
+                    snapshot_cache_key(snapshot.as_ref(), context_key, &prefix, candidates_present);
 
                 let mut file_candidates: Arc<[Candidate]> =
                     match crate::filesystem::FilesystemQuery::collect_optional(filesystem_query) {
@@ -1033,8 +1044,13 @@ impl DaemonServer {
                 reuse_token,
                 shift_tab_sequence,
                 context_key,
+                snapshot,
                 popup_key,
             }) => {
+                let snapshot = match read_snapshot(reader, &mut writer, snapshot) {
+                    Ok(snapshot) => snapshot,
+                    Err(()) => return false,
+                };
                 let filesystem_query = if filesystem {
                     match protocol::read_filesystem_query(reader, filesystem_options) {
                         Ok(query) => Some(query),
@@ -1051,6 +1067,8 @@ impl DaemonServer {
                         Ok(v) => v,
                         Err(()) => return false,
                     };
+                let context_key =
+                    snapshot_cache_key(snapshot.as_ref(), context_key, &prefix, candidates_present);
 
                 let mut file_candidates: Arc<[Candidate]> =
                     match crate::filesystem::FilesystemQuery::collect_optional(filesystem_query) {
@@ -1253,7 +1271,7 @@ impl DaemonServer {
                 self.maybe_reload_config();
                 let _ = writeln!(
                     writer,
-                    "OK enter_expansion={} edit_context=2 filesystem=2 space_expansion={}",
+                    "OK enter_expansion={} edit_context=2 filesystem=2 snapshot=1 space_expansion={}",
                     u8::from(self.config.expand_abbreviation_on_enter),
                     u8::from(self.config.expand_abbreviation_on_space)
                 );
@@ -1970,6 +1988,46 @@ fn read_prefix_and_candidates(
     }
 }
 
+/// Reads the snapshot a request announced. On a malformed one the client
+/// has been told and the connection is done.
+fn read_snapshot(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    announced: bool,
+) -> Result<Option<protocol::Snapshot>, ()> {
+    if !announced {
+        return Ok(None);
+    }
+    protocol::Snapshot::read_from(reader)
+        .map(Some)
+        .map_err(|error| {
+            warn!(%error, "invalid snapshot");
+            let _ = writeln!(writer, "ERROR {error}");
+            let _ = writer.flush();
+        })
+}
+
+/// The candidate cache key for a request. With a snapshot the engine names
+/// the word position itself; an adapter without one sends a key it built.
+///
+/// A gathered set is stored only when its filter is the text after the last
+/// space. Later requests ask with that text, and when the word really starts
+/// elsewhere (after ">", ";" or a quote) another line can end in the same text.
+fn snapshot_cache_key(
+    snapshot: Option<&protocol::Snapshot>,
+    adapter_key: Option<String>,
+    prefix: &str,
+    candidates_present: bool,
+) -> Option<String> {
+    let Some(snapshot) = snapshot else {
+        return adapter_key;
+    };
+    if candidates_present && snapshot.last_word() != prefix.as_bytes() {
+        return None;
+    }
+    snapshot.cache_key()
+}
+
 fn apply_navigation(app: &mut App, action: Action) {
     match action {
         Action::MoveDown => app.move_down(),
@@ -2197,6 +2255,102 @@ mod tests {
         let mut output = Vec::new();
         client.read_to_end(&mut output).unwrap();
         output
+    }
+
+    fn snapshot_request(
+        header: &str,
+        before_cursor: &str,
+        prefix: &str,
+        tsv: Option<&str>,
+    ) -> Vec<u8> {
+        let mut input = format!("{header}\n").into_bytes();
+        crate::protocol::Snapshot::from_fields(
+            ["7", "3", "/work", "/home/u", "on", before_cursor, ""].map(|f| f.as_bytes().to_vec()),
+        )
+        .write_to(&mut input)
+        .unwrap();
+        input.extend_from_slice(&text_request_input("", prefix, tsv)[1..]);
+        input
+    }
+
+    fn first_line(output: &[u8]) -> String {
+        String::from_utf8_lossy(output)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[test]
+    fn snapshot_names_the_cache_entry_a_later_probe_finds() {
+        let mut server = test_server();
+        let store = "render+snapshot 2 1 100 24 popup_key=7 candidates_present=1";
+        let probe = "render+snapshot 2 1 100 24 popup_key=7";
+        let tsv = "alpha\t\t\nalto\t\t\n";
+
+        let stored = run_text_request(
+            &mut server,
+            snapshot_request(store, "git add al", "al", Some(tsv)),
+        );
+        assert!(
+            first_line(&stored).starts_with("OK "),
+            "{}",
+            first_line(&stored)
+        );
+
+        // The same word position, with the same word typed.
+        let hit = run_text_request(
+            &mut server,
+            snapshot_request(probe, "git add al", "al", None),
+        );
+        assert!(
+            first_line(&hit).contains(" filtered_count=2 "),
+            "{}",
+            first_line(&hit)
+        );
+
+        // Another word position has no entry.
+        let miss = run_text_request(
+            &mut server,
+            snapshot_request(probe, "git rm al", "al", None),
+        );
+        assert_eq!(first_line(&miss), "CACHE_MISS");
+    }
+
+    #[test]
+    fn set_gathered_for_a_word_that_starts_elsewhere_is_not_stored() {
+        let mut server = test_server();
+        let store = "render+snapshot 2 1 100 24 popup_key=7 candidates_present=1";
+        let probe = "render+snapshot 2 1 100 24 popup_key=8";
+        // Native completion says the word is "al"; the text after the last
+        // space is ">al", which is what a later probe would ask with.
+        let stored = run_text_request(
+            &mut server,
+            snapshot_request(store, "git log >al", "al", Some("alpha\t\t\n")),
+        );
+        assert!(
+            first_line(&stored).starts_with("OK "),
+            "{}",
+            first_line(&stored)
+        );
+        let miss = run_text_request(
+            &mut server,
+            snapshot_request(probe, "git log >al", ">al", None),
+        );
+        assert_eq!(first_line(&miss), "CACHE_MISS");
+    }
+
+    #[test]
+    fn malformed_snapshot_gets_an_error_line() {
+        let output = run_text_request(
+            &mut test_server(),
+            b"render+snapshot 2 1 100 24\nnot-a-length\n".to_vec(),
+        );
+        assert!(
+            first_line(&output).starts_with("ERROR "),
+            "{}",
+            first_line(&output)
+        );
     }
 
     #[test]
@@ -4439,6 +4593,7 @@ mod tests {
             reuse_token: reuse_token.map(str::to_string),
             shift_tab_sequence: None,
             context_key: Some("ctx".to_string()),
+            snapshot: false,
             popup_key: Some("popup-1".to_string()),
         }
     }
@@ -4988,6 +5143,7 @@ mod tests {
             reuse_token: Some("reuse-1".to_string()),
             shift_tab_sequence: None,
             context_key: Some("ctx-1".to_string()),
+            snapshot: false,
             popup_key: Some("popup-1".to_string()),
         };
         let output = run_text_request(
@@ -5030,6 +5186,7 @@ mod tests {
             reuse_token: Some("reuse-1".to_string()),
             shift_tab_sequence: None,
             context_key: None,
+            snapshot: false,
             popup_key: Some("popup-1".to_string()),
         };
         let output = run_text_request(

@@ -59,6 +59,7 @@ pub struct TextRenderRequest {
     pub term_rows: u16,
     pub selected: Option<usize>,
     pub context_key: Option<String>,
+    pub snapshot: bool,
     pub popup_key: Option<String>,
     pub command_position: bool,
     pub command_context: Option<String>,
@@ -82,6 +83,7 @@ pub struct TextCompleteRequest {
     pub reuse_token: Option<String>,
     pub shift_tab_sequence: Option<Vec<u8>>,
     pub context_key: Option<String>,
+    pub snapshot: bool,
     pub popup_key: Option<String>,
 }
 
@@ -567,14 +569,23 @@ impl TextRequest {
     pub fn parse_header(line: &str) -> Option<Self> {
         // Dedicated verbs make older daemons reject structured bodies safely.
         let expanded;
-        let line = if let Some(rest) = line.strip_prefix("render-files ") {
-            expanded = format!("render {rest} filesystem=1");
-            &expanded
-        } else if let Some(rest) = line.strip_prefix("complete-files ") {
-            expanded = format!("complete {rest} filesystem=1");
-            &expanded
-        } else {
-            line
+        let line = match line.split_once(' ') {
+            Some((verb, rest)) if verb.contains(['-', '+']) => {
+                let (verb, snapshot) = match verb.strip_suffix(SNAPSHOT_VERB_SUFFIX) {
+                    Some(verb) => (verb, " snapshot=1"),
+                    None => (verb, ""),
+                };
+                let (verb, filesystem) = match verb.strip_suffix("-files") {
+                    Some(verb) => (verb, " filesystem=1"),
+                    None => (verb, ""),
+                };
+                if !matches!(verb, "render" | "complete") {
+                    return None;
+                }
+                expanded = format!("{verb} {rest}{filesystem}{snapshot}");
+                &expanded
+            }
+            _ => line,
         };
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.as_slice() {
@@ -619,6 +630,7 @@ impl TextRequest {
                 }
                 Some(Self::Render(TextRenderRequest {
                     filesystem: rest.contains(&"filesystem=1"),
+                    snapshot: rest.contains(&"snapshot=1"),
                     filesystem_options: filesystem_options_from_header(rest),
                     cursor_row: parse_u16_token(cursor_row)?,
                     cursor_col: parse_u16_token(cursor_col)?,
@@ -677,6 +689,7 @@ impl TextRequest {
                 Some(Self::Complete(TextCompleteRequest {
                     literal_paths: rest.contains(&"literal_paths=1"),
                     filesystem: rest.contains(&"filesystem=1"),
+                    snapshot: rest.contains(&"snapshot=1"),
                     filesystem_options: filesystem_options_from_header(rest),
                     cursor_row: parse_u16_token(cursor_row)?,
                     cursor_col: parse_u16_token(cursor_col)?,
@@ -738,11 +751,16 @@ impl TextSessionRequest {
 impl TextCompleteRequest {
     pub fn header_line(&self) -> String {
         let mut line = format!(
-            "{} {} {} {} {}",
+            "{}{} {} {} {} {}",
             if self.filesystem {
                 "complete-files"
             } else {
                 "complete"
+            },
+            if self.snapshot {
+                SNAPSHOT_VERB_SUFFIX
+            } else {
+                ""
             },
             self.cursor_row,
             self.cursor_col,
@@ -1109,6 +1127,139 @@ pub fn socket_path() -> std::path::PathBuf {
 }
 
 /// Length-framed UTF-8 fields keep paths independent of line/TSV delimiters.
+/// Marks a request whose body starts with a [`Snapshot`]. It is part of the
+/// verb so that a daemon without the capability refuses the request rather
+/// than reading the fields as a filter and candidates.
+pub const SNAPSHOT_VERB_SUFFIX: &str = "+snapshot";
+
+/// What the adapter observed when it made a request: which shell and editing
+/// session, the lookup environment, and the text around the cursor. The engine
+/// compares these; it does not interpret the shell, session or option values.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Snapshot {
+    pub shell: Vec<u8>,
+    pub session: Vec<u8>,
+    pub cwd: Vec<u8>,
+    pub home: Vec<u8>,
+    pub options: Vec<u8>,
+    pub before_cursor: Vec<u8>,
+    pub after_cursor: Vec<u8>,
+}
+
+impl Snapshot {
+    pub const FIELDS: usize = 7;
+    /// A longer field is still read, so the request is served, but its
+    /// snapshot names no cache entry.
+    const MAX_KEYED_FIELD_BYTES: usize = 65536;
+    /// A length beyond this is not a field the adapter sent.
+    const MAX_FIELD_BYTES: usize = 1024 * 1024;
+
+    pub fn from_fields(fields: [Vec<u8>; Self::FIELDS]) -> Self {
+        let [
+            shell,
+            session,
+            cwd,
+            home,
+            options,
+            before_cursor,
+            after_cursor,
+        ] = fields;
+        Self {
+            shell,
+            session,
+            cwd,
+            home,
+            options,
+            before_cursor,
+            after_cursor,
+        }
+    }
+
+    fn fields(&self) -> [&[u8]; Self::FIELDS] {
+        [
+            &self.shell,
+            &self.session,
+            &self.cwd,
+            &self.home,
+            &self.options,
+            &self.before_cursor,
+            &self.after_cursor,
+        ]
+    }
+
+    /// The text after the last space before the cursor: what is typed of the
+    /// word when the word starts there.
+    pub fn last_word(&self) -> &[u8] {
+        match self.before_cursor.iter().rposition(|&byte| byte == b' ') {
+            Some(space) => &self.before_cursor[space + 1..],
+            None => &self.before_cursor,
+        }
+    }
+
+    /// Names the word position for the candidate cache: everything but how
+    /// much of the last word is typed. There is none on the first word.
+    pub fn cache_key(&self) -> Option<String> {
+        let space = self.before_cursor.iter().rposition(|&byte| byte == b' ')?;
+        if self
+            .fields()
+            .iter()
+            .any(|field| field.len() > Self::MAX_KEYED_FIELD_BYTES)
+        {
+            return None;
+        }
+        let mut key = String::new();
+        for field in [
+            &self.shell,
+            &self.session,
+            &self.cwd,
+            &self.before_cursor[..=space],
+            &self.after_cursor,
+            &self.home,
+            &self.options,
+        ] {
+            // Lengths keep the fields apart; one char per byte keeps any
+            // bytes, valid UTF-8 or not, distinct.
+            key.push_str(&field.len().to_string());
+            key.push(':');
+            key.extend(field.iter().map(|&byte| char::from(byte)));
+        }
+        Some(key)
+    }
+
+    pub fn write_to(&self, mut writer: impl Write) -> io::Result<()> {
+        for field in self.fields() {
+            writeln!(writer, "{}", field.len())?;
+            writer.write_all(field)?;
+            writer.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+
+    pub fn read_from(reader: &mut impl BufRead) -> io::Result<Self> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+        let mut fields: [Vec<u8>; Self::FIELDS] = Default::default();
+        for field in &mut fields {
+            let mut length = String::new();
+            reader.read_line(&mut length)?;
+            let length: usize = length
+                .trim_end()
+                .parse()
+                .map_err(|_| invalid("invalid snapshot field length"))?;
+            if length > Self::MAX_FIELD_BYTES {
+                return Err(invalid("snapshot field too long"));
+            }
+            field.resize(length, 0);
+            reader.read_exact(field)?;
+            let mut separator = [0];
+            reader.read_exact(&mut separator)?;
+            if separator != *b"\n" {
+                return Err(invalid("invalid snapshot field"));
+            }
+        }
+        Ok(Self::from_fields(fields))
+    }
+}
+
 pub fn write_filesystem_query(mut writer: impl Write, query: &FilesystemQuery) -> io::Result<()> {
     let cwd = query
         .cwd
@@ -1180,6 +1331,148 @@ pub fn read_filesystem_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(before_cursor: &str) -> Snapshot {
+        Snapshot::from_fields(
+            [
+                "7",
+                "3",
+                "/work",
+                "/home/u",
+                "on:off",
+                before_cursor,
+                " tail",
+            ]
+            .map(|field| field.as_bytes().to_vec()),
+        )
+    }
+
+    #[test]
+    fn snapshot_fields_round_trip_whatever_bytes_they_hold() {
+        let mut sent = snapshot("git add fi");
+        sent.after_cursor = b"12\nEND\n \t\x0b\xff\0 \xc2\xa0".to_vec();
+        sent.home = Vec::new();
+        let mut frame = Vec::new();
+        sent.write_to(&mut frame).unwrap();
+        frame.extend_from_slice(b"rest");
+        let mut reader = frame.as_slice();
+        assert_eq!(Snapshot::read_from(&mut reader).unwrap(), sent);
+        assert_eq!(reader, b"rest");
+
+        for invalid in [b"bad\n".as_slice(), b"1048577\n", b"3\nabc!", b"1\na\n"] {
+            assert!(Snapshot::read_from(&mut &*invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_cache_key_names_the_word_position_not_the_typed_word() {
+        let key = snapshot("git add fi").cache_key().unwrap();
+        assert_eq!(snapshot("git add file").cache_key().unwrap(), key);
+        assert_eq!(snapshot("git add ").cache_key().unwrap(), key);
+        assert_eq!(snapshot("git add fi").last_word(), b"fi");
+
+        // The first word has no position to cache under.
+        assert_eq!(snapshot("gi").cache_key(), None);
+        assert_eq!(snapshot("gi").last_word(), b"gi");
+
+        for other in [
+            Snapshot {
+                shell: b"8".to_vec(),
+                ..snapshot("git add fi")
+            },
+            Snapshot {
+                session: b"4".to_vec(),
+                ..snapshot("git add fi")
+            },
+            Snapshot {
+                cwd: b"/other".to_vec(),
+                ..snapshot("git add fi")
+            },
+            Snapshot {
+                home: b"/home/v".to_vec(),
+                ..snapshot("git add fi")
+            },
+            Snapshot {
+                options: b"off:off".to_vec(),
+                ..snapshot("git add fi")
+            },
+            Snapshot {
+                after_cursor: b"tail".to_vec(),
+                ..snapshot("git add fi")
+            },
+            snapshot("git rm fi"),
+        ] {
+            assert_ne!(other.cache_key().unwrap(), key, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_fields_cannot_be_shifted_into_the_same_cache_key() {
+        let split = |cwd: &str, before: &str| Snapshot {
+            cwd: cwd.as_bytes().to_vec(),
+            ..snapshot(before)
+        };
+        // A separator inside a value must not read as a field boundary.
+        assert_ne!(
+            split("/a", "9:x ").cache_key(),
+            split("/a9:x", " ").cache_key()
+        );
+        // Bytes that are not UTF-8 stay distinct from each other.
+        assert_ne!(
+            split("/\u{e9}", "x ").cache_key(),
+            Snapshot {
+                cwd: vec![b'/', 0xe9],
+                ..snapshot("x ")
+            }
+            .cache_key()
+        );
+    }
+
+    #[test]
+    fn snapshot_with_an_oversized_field_is_read_and_names_no_cache_entry() {
+        let mut sent = snapshot("git add fi");
+        sent.after_cursor = vec![b'x'; 70_000];
+        let mut frame = Vec::new();
+        sent.write_to(&mut frame).unwrap();
+        let read = Snapshot::read_from(&mut frame.as_slice()).unwrap();
+        assert_eq!(read, sent);
+        assert_eq!(read.cache_key(), None);
+    }
+
+    #[test]
+    fn snapshot_verbs_announce_the_body_and_older_parsers_refuse_them() {
+        for (line, filesystem) in [
+            ("render+snapshot 2 1 80 24 popup_key=7", false),
+            ("render-files+snapshot 2 1 80 24 popup_key=7", true),
+        ] {
+            let Some(TextRequest::Render(request)) = TextRequest::parse_header(line) else {
+                panic!("{line}");
+            };
+            assert!(request.snapshot, "{line}");
+            assert_eq!(request.filesystem, filesystem, "{line}");
+        }
+        let Some(TextRequest::Complete(request)) =
+            TextRequest::parse_header("complete-files+snapshot 2 1 80 24")
+        else {
+            panic!();
+        };
+        assert!(request.snapshot && request.filesystem);
+        assert_eq!(
+            TextRequest::parse_header(&request.header_line()),
+            Some(TextRequest::Complete(request))
+        );
+        let Some(TextRequest::Render(plain)) = TextRequest::parse_header("render 2 1 80 24") else {
+            panic!();
+        };
+        assert!(!plain.snapshot);
+        for unknown in [
+            "ping+snapshot 1",
+            "render+other 2 1 80 24",
+            "clear-files 1 2 3",
+        ] {
+            assert_eq!(TextRequest::parse_header(unknown), None, "{unknown}");
+        }
+    }
 
     #[test]
     fn filesystem_fields_preserve_delimiters_and_reject_invalid_frames() {
@@ -1715,6 +2008,7 @@ mod tests {
             reuse_token: Some("123".to_string()),
             shift_tab_sequence: Some(b"\x1b[Z".to_vec()),
             context_key: Some("ctx".to_string()),
+            snapshot: false,
             popup_key: Some("popup".to_string()),
         };
 
@@ -1739,6 +2033,7 @@ mod tests {
                 term_rows: 24,
                 selected: Some(1),
                 context_key: Some("ctx".to_string()),
+                snapshot: false,
                 popup_key: Some("popup".to_string()),
                 command_position: true,
                 command_context: None,

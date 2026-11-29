@@ -59,6 +59,9 @@ typeset -gi _zacrs_last_render_cursor_col=0
 typeset -gi _zacrs_chain_retry=0
 typeset -g _zacrs_daemon_available=0
 typeset -gi _zacrs_daemon_filesystem=0
+typeset -gi _zacrs_daemon_snapshot=0
+# The fields _zacrs_current_context_key last recorded.
+typeset -ga _zacrs_snapshot=()
 typeset -g _zacrs_daemon_started=0
 typeset -g _zacrs_daemon_next_retry=0
 typeset -g _zacrs_socket_path=""
@@ -204,14 +207,6 @@ _zacrs_record_popup_snapshot() {
     _zacrs_popup_snapshot_lines=$LINES
 }
 
-# A gathered set may be stored under the cache key only when its prefix is the
-# text after the last space. Later requests ask with that text, and when the
-# word really starts elsewhere (after ">", ";" or a quote) another line can end
-# in the same text.
-_zacrs_prefix_is_last_word() {
-    [[ "$1" == "${LBUFFER##* }" ]]
-}
-
 _zacrs_popup_snapshot_matches_editor() {
     _zacrs_filesystem_editor &&
         [[ "$_zacrs_popup_snapshot_buffer" == "$BUFFER" && $_zacrs_popup_snapshot_cursor == $CURSOR ]] &&
@@ -232,12 +227,15 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
     _zacrs_mark_daemon_unavailable() {
         _zacrs_daemon_available=0
         _zacrs_daemon_filesystem=0
+        _zacrs_daemon_snapshot=0
         _zacrs_daemon_next_retry=$(( SECONDS + 1 ))
     }
 
     _zacrs_read_filesystem_capability() {
         _zacrs_daemon_filesystem=0
+        _zacrs_daemon_snapshot=0
         [[ " $1 " == *' filesystem=2 '* ]] && _zacrs_daemon_filesystem=1
+        [[ " $1 " == *' snapshot=1 '* ]] && _zacrs_daemon_snapshot=1
         return 0
     }
 
@@ -380,8 +378,19 @@ _zacrs_commit_render_header() {
     _zacrs_popup_columns=$COLUMNS
 }
 
+# Write a render header to fd $1. With a snapshot ($3 not empty) the verb says
+# so and the recorded fields follow it, before any other body.
+_zacrs_send_render_header() {
+    if [[ -n "$3" ]]; then
+        print -r -u $1 -- "${2%% *}+snapshot ${2#* }"
+        _zacrs_write_framed_fields $1 "${_zacrs_snapshot[@]}"
+    else
+        print -r -u $1 -- "$2"
+    fi
+}
+
 # Connect to daemon, send a render request, and parse the response header.
-# Args: $1=cursor_row $2=cursor_col $3=prefix $4=candidates $5=selected (optional) $6=context_key (optional) $7=command-position (0|1) $8=candidates-present (0|1) $9=command-context (optional)
+# Args: $1=cursor_row $2=cursor_col $3=prefix $4=candidates $5=selected (optional) $6=1 to send the recorded snapshot (optional) $7=command-position (0|1) $8=candidates-present (0|1) $9=command-context (optional)
 # When candidates are empty, $8 distinguishes an explicit empty candidate set
 # from a cache-only request, for which cache-first passes 0.
 # On OK        (return 0): _zacrs_send_render_fd holds open fd; caller must sysread + close.
@@ -399,8 +408,6 @@ _zacrs_daemon_send_render() {
     fi
     fd=$REPLY
     local render_cmd="render $_cr $_cc $COLUMNS $LINES"
-    (( _cands_present )) && ! _zacrs_prefix_is_last_word "$_pfx" && _ctx_key=""
-    [[ -n "$_ctx_key" ]] && render_cmd+=" context_key=$_ctx_key"
     (( _cmd_pos )) && render_cmd+=" command_position=1"
     if [[ -n "$_command_context" ]]; then
         _zacrs_encode_hex_to_REPLY "$_command_context"
@@ -417,10 +424,10 @@ _zacrs_daemon_send_render() {
         for flag in "${reply[@]}"; do
             render_cmd+=" filesystem_$flag=1"
         done
-        print -r -u $fd -- "$render_cmd"
+        _zacrs_send_render_header $fd "$render_cmd" "$_ctx_key"
         _zacrs_write_framed_fields $fd "$_zacrs_filesystem_base" "$_zacrs_filesystem_lookup" "$_zacrs_filesystem_prefix"
     else
-        print -r -u $fd -- "$render_cmd"
+        _zacrs_send_render_header $fd "$render_cmd" "$_ctx_key"
     fi
     printf '%s\n' "$_pfx" >&$fd
     if [[ -n "$_cands" ]]; then
@@ -494,7 +501,7 @@ _zacrs_daemon_draw_atomic() {
 # === Non-blocking render (auto-trigger) ===
 
 # Args: $1=prefix $2=prefix length $3=candidates $4=from the fallback gather (0|1)
-# $5=selected (optional) $6=context_key (optional)
+# $5=selected (optional) $6=1 to send the recorded snapshot (optional)
 # $7 $8=cursor row and column, when the caller has already asked the terminal
 _zacrs_render() {
     local REPLY
@@ -783,8 +790,7 @@ _zacrs_invoke_daemon() {
     [[ -n "$stale_hex" ]] && complete_args+=(--stale-hex "$stale_hex")
     (( _zacrs_popup_visible )) && complete_args+=(--prev-popup-row "$_zacrs_popup_row" --prev-popup-height "$_zacrs_popup_height")
     (( reuse_visible )) && complete_args+=(--reuse-token 1)
-    (( candidates_present )) && ! _zacrs_prefix_is_last_word "$prefix" && context_key=""
-    [[ -n "$context_key" ]] && complete_args+=(--context-key "$context_key")
+    [[ -n "$context_key" ]] && complete_args+=(--snapshot "${_zacrs_snapshot[@]}")
 
     local -a reply
     reply=()

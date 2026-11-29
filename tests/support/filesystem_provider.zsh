@@ -47,6 +47,14 @@ if [[ "$ZACRS_TEST_DAEMON" == 0 ]]; then
     }
 fi
 source "$ZACRS_PLUGIN"
+# The identity of the snapshot the adapter would send to a daemon that reads
+# snapshots: empty when it would send none, and different whenever any
+# recorded fact differs.
+_test_snapshot_key() {
+    local _zacrs_daemon_snapshot=1
+    _zacrs_current_context_key
+    [[ -z "$REPLY" ]] || REPLY="${(j:|:)${(@qqq)_zacrs_snapshot}}"
+}
 _test_production_redraw="$functions[_zacrs_line_pre_redraw]"
 _zacrs_line_pre_redraw() { return 0; }
 # Only the provider is empty; the native completion parser and capture widget run.
@@ -102,9 +110,9 @@ _test_run() {
         _zacrs_popup_visible=1
         _zacrs_record_popup_snapshot 5
         _zacrs_prev_lbuffer="$LBUFFER"; _zacrs_prev_buffer="$BUFFER"; _zacrs_prev_cursor=$CURSOR
-        _zacrs_current_context_key; local before_key="$REPLY"
+        _test_snapshot_key; local before_key="$REPLY"
         BUFFER='probe spaceXYZ'; CURSOR=11
-        _zacrs_current_context_key
+        _test_snapshot_key
         [[ "$REPLY" != "$before_key" ]] || { print -r -- stale-key > "$_test_root/state"; return; }
         local saved_invoke="$functions[_zacrs_invoke_daemon]" original="$BUFFER"
         _zacrs_daemon_available=1
@@ -127,12 +135,12 @@ _test_run() {
         BUFFER='probe ~/files/spa'; CURSOR=${#BUFFER}
         local prefix='' prefix_len=0 candidates_str=''
         _zacrs_collect_candidates
-        _zacrs_current_context_key; local old_key="$REPLY"
+        _test_snapshot_key; local old_key="$REPLY"
         _zacrs_render "$prefix" "$prefix_len" "$candidates_str" 1 '' "$old_key"
         [[ $_zacrs_popup_visible == 1 ]] || { print -r -- home-seed-failed > "$_test_root/state"; return; }
         _zacrs_prev_lbuffer="$LBUFFER"; _zacrs_prev_buffer="$BUFFER"; _zacrs_prev_cursor=$CURSOR; _zacrs_prev_home="$HOME"
         HOME="$_test_root/new-home"
-        _zacrs_current_context_key
+        _test_snapshot_key
         [[ "$REPLY" != "$old_key" ]] || { print -r -- stale-home-key > "$_test_root/state"; return; }
         functions[_test_actual_redraw]="$_test_production_redraw"
         _test_actual_redraw
@@ -178,7 +186,7 @@ _test_run() {
         [[ $_zacrs_filesystem_requested == 1 && "$_zacrs_filesystem_base" == "$HOME" && "$_zacrs_filesystem_lookup" == files/spa ]] || { print -r -- mutable-home-retry > "$_test_root/state"; return; }
     elif (( _test_index == 21 && ZACRS_TEST_DAEMON )); then
         BUFFER=$'probe space tail\\n\\c\v\xc2\xa0'; CURSOR=11
-        _zacrs_current_context_key; local raw_key="$REPLY" code=0
+        _test_snapshot_key; local raw_key="$REPLY" code=0
         _zacrs_filesystem_requested=0
         _zacrs_daemon_send_render 2 1 space $'space-result\tcommand\tcommand' '' "$raw_key" 0 1 || code=$?
         [[ $code == 0 ]] || { print -r -- raw-render-header > "$_test_root/state"; return; }
@@ -366,9 +374,9 @@ _test_run() {
         BUFFER='probe rEPo'; CURSOR=${#BUFFER}
         _test_actual_redraw
         [[ $_zacrs_popup_visible == 1 && "$_zacrs_popup_snapshot_file_options" == off:* ]] || { print -r -- insensitive-preview-missing > "$_test_root/state"; return; }
-        _zacrs_current_context_key; local insensitive_key="$REPLY"
+        _test_snapshot_key; local insensitive_key="$REPLY"
         setopt case_glob
-        _zacrs_current_context_key
+        _test_snapshot_key
         [[ "$REPLY" != "$insensitive_key" ]] || { print -r -- reused-case-key > "$_test_root/state"; return; }
         _test_actual_redraw
         [[ $_zacrs_popup_visible == 0 && "$BUFFER" == 'probe rEPo' ]] || { print -r -- insensitive-preview-reused > "$_test_root/state"; return; }
@@ -496,9 +504,9 @@ _test_run() {
         BUFFER='probe a~b'; CURSOR=${#BUFFER}
         _test_actual_redraw
         [[ $_zacrs_popup_visible == 1 ]] || { print -r -- syntax-preview-missing > "$_test_root/state"; return; }
-        _zacrs_current_context_key; local original_key="$REPLY"
+        _test_snapshot_key; local original_key="$REPLY"
         setopt extended_glob
-        _zacrs_current_context_key
+        _test_snapshot_key
         [[ "$REPLY" != "$original_key" ]] || { print -r -- syntax-cache-key-reused > "$_test_root/state"; return; }
         _zacrs_complete_popup
         [[ "$BUFFER" == 'probe a~b' && $_zacrs_filesystem_requested == 0 ]] || { print -r -- syntax-tab-reused > "$_test_root/state"; return; }
@@ -522,7 +530,7 @@ _test_run() {
         [[ $_zacrs_popup_visible == 1 ]] || { print -r -- logical-cwd-preview-missing > "$_test_root/state"; return; }
         ln -sfn "$_test_root/cwd-retargeted" "$_test_root/logical-cwd"
         [[ -f match-original && -f "$PWD/match-wrong" ]] || { print -r -- cwd-fixture-not-retargeted > "$_test_root/state"; return; }
-        _zacrs_current_context_key
+        _test_snapshot_key
         [[ -z "$REPLY" ]] || { print -r -- retargeted-cwd-key > "$_test_root/state"; return; }
         _zacrs_complete_popup
         [[ "$BUFFER" == 'probe match' && $_zacrs_filesystem_requested == 0 ]] || { print -r -- retargeted-cwd-selection > "$_test_root/state"; return; }
@@ -561,9 +569,9 @@ _test_run() {
         BUFFER='probe #com abc'; CURSOR=${#BUFFER}
         _test_actual_redraw
         [[ $_zacrs_popup_visible == 1 ]] || { print -r -- literal-comment-preview-missing > "$_test_root/state"; return; }
-        _zacrs_current_context_key; local original_key="$REPLY"
+        _test_snapshot_key; local original_key="$REPLY"
         setopt interactive_comments
-        _zacrs_current_context_key
+        _test_snapshot_key
         [[ "$REPLY" != "$original_key" ]] || { print -r -- comment-cache-key-reused > "$_test_root/state"; return; }
         _zacrs_complete_popup
         functions[_zacrs_get_cursor_pos]="$saved_cursor"
@@ -585,9 +593,9 @@ _test_run() {
         alias runner=exec
         local prefix='' prefix_len=0 candidates_str=''
         BUFFER='runner loc'; CURSOR=${#BUFFER}
-        _zacrs_current_context_key; local no_alias_option_key="$REPLY"
+        _test_snapshot_key; local no_alias_option_key="$REPLY"
         setopt complete_aliases
-        _zacrs_current_context_key
+        _test_snapshot_key
         [[ "$no_alias_option_key" != "$REPLY" ]] || { print -r -- complete-aliases-key > "$_test_root/state"; return; }
         _zacrs_collect_candidates
         unalias runner
@@ -676,7 +684,7 @@ _test_run() {
         _zacrs_file_options
         _zacrs_popup_snapshot_file_options="$_zacrs_file_option_key"
         _zacrs_popup_snapshot_columns=$COLUMNS; _zacrs_popup_snapshot_lines=$LINES
-        _zacrs_current_context_key
+        _test_snapshot_key
         [[ -z "$REPLY" ]] || { print -r -- continuation-cache-key > "$_test_root/state"; return; }
         local saved_invoke="$functions[_zacrs_invoke_daemon]"
         _zacrs_daemon_available=1
@@ -710,7 +718,8 @@ _test_run() {
         # Empty argument tests only context availability; other cases select one file.
         if (( select )); then
             if [[ "$ZACRS_TEST_DAEMON" == 1 ]]; then
-                _zacrs_invoke_daemon "$prefix" "$prefix_len" "$candidates_str" 2 1 0 "files-$_test_index" "$accept_single" 1
+                _test_snapshot_key
+                _zacrs_invoke_daemon "$prefix" "$prefix_len" "$candidates_str" 2 1 0 "$REPLY" "$accept_single" 1
             else
                 _zacrs_invoke "$prefix" "$prefix_len" "$candidates_str" 2 1 "$accept_single"
             fi

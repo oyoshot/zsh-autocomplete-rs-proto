@@ -62,60 +62,30 @@ _zacrs_pwd_matches_cwd() {
     [[ "$PWD" == /* && . -ef "$PWD" ]]
 }
 
-# Build the daemon candidate-cache key for the current argument position.
-# The shell-managed generation scopes reuse to one executed command. It is
-# advanced from preexec so every accepting ZLE widget follows the same path.
-# Sets REPLY to an empty string at command position.
-# The key names the word position, not how much of the word is typed: the
-# daemon compares the typed prefix itself, and looks under the same key for
-# names the user typed past.
+# Record the snapshot that names the current word position for the daemon's
+# candidate cache, in _zacrs_snapshot, in protocol order: shell, editing
+# session, working directory, home, lookup options, text before the cursor,
+# text after it. The daemon builds its own key from these values.
+# The session is advanced from preexec, so every accepting ZLE widget follows
+# the same path and reuse stays within one executed command.
+# Sets REPLY to 1 when there is a snapshot to send, and to an empty string
+# when there is none: on the first word, where nothing is cached and a probe
+# would only cost a round trip; outside top-level command editing; when the
+# working directory cannot be verified; and for a daemon that does not read
+# snapshots.
 _zacrs_current_context_key() {
     REPLY=""
+    (( _zacrs_daemon_snapshot )) || return 0
     _zacrs_filesystem_editor || return 0
-    # Skip context-keyed caching for large buffers before encoding fields.
-    (( ${#LBUFFER} + ${#${RBUFFER:-}} + ${#PWD} + ${#${HOME:-}} <= 1024 )) || return 0
-    local lbase=""
-    if [[ "$LBUFFER" == *" "* ]]; then
-        lbase="${LBUFFER% *} "
-    fi
-    [[ -z "$lbase" ]] && return 0
+    [[ "$LBUFFER" == *" "* ]] || return 0
     _zacrs_pwd_matches_cwd || return 0
-
-    local -a _ctx_fields=("$PWD" "$lbase" "${RBUFFER:-}" "${HOME:-}")
-    _ctx_fields=("${(@)_ctx_fields//\%/%25}")
-    _ctx_fields=("${(@)_ctx_fields//:/%3A}")
-    # Rust's header parser uses Unicode split_whitespace. Encode its complete
-    # delimiter set, independent of the interactive shell's current locale.
-    _ctx_fields=("${(@)_ctx_fields//$'\t'/%09}")
-    _ctx_fields=("${(@)_ctx_fields//$'\n'/%0A}")
-    _ctx_fields=("${(@)_ctx_fields//$'\v'/%0B}")
-    _ctx_fields=("${(@)_ctx_fields//$'\f'/%0C}")
-    _ctx_fields=("${(@)_ctx_fields//$'\r'/%0D}")
-    _ctx_fields=("${(@)_ctx_fields// /%20}")
-    # Keep ordinary ASCII input out of the uncommon Unicode substitutions.
-    local _ctx_wide=$'\xc2\x85\xc2\xa0\xe1\x9a\x80\xe2\x80\x80\xe2\x80\x81\xe2\x80\x82\xe2\x80\x83\xe2\x80\x84\xe2\x80\x85\xe2\x80\x86\xe2\x80\x87\xe2\x80\x88\xe2\x80\x89\xe2\x80\x8a\xe2\x80\xa8\xe2\x80\xa9\xe2\x80\xaf\xe2\x81\x9f\xe3\x80\x80'
-    if [[ "${(j::)_ctx_fields}" == *[${_ctx_wide}]* ]]; then
-        local -a _ctx_spaces=(
-            $'\xc2\x85' $'\xc2\xa0' $'\xe1\x9a\x80'
-            $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82'
-            $'\xe2\x80\x83' $'\xe2\x80\x84' $'\xe2\x80\x85'
-            $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88'
-            $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\xa8'
-            $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80'
-        )
-        local -a _ctx_escapes=(
-            %C2%85 %C2%A0 %E1%9A%80 %E2%80%80 %E2%80%81 %E2%80%82
-            %E2%80%83 %E2%80%84 %E2%80%85 %E2%80%86 %E2%80%87 %E2%80%88
-            %E2%80%89 %E2%80%8A %E2%80%A8 %E2%80%A9 %E2%80%AF %E2%81%9F %E3%80%80
-        )
-        local -i i
-        for (( i=1; i<=${#_ctx_spaces}; i++ )); do
-            _ctx_fields=("${(@)_ctx_fields//${_ctx_spaces[i]}/${_ctx_escapes[i]}}")
-        done
-    fi
     local _zacrs_file_option_key
     _zacrs_file_options
-    REPLY="${$}:${_zacrs_candidate_cache_generation:-0}:${_ctx_fields[1]}:${_ctx_fields[2]}:${_ctx_fields[3]}:${_ctx_fields[4]}:$_zacrs_file_option_key"
+    _zacrs_snapshot=(
+        "$$" "${_zacrs_candidate_cache_generation:-0}" "$PWD" "${HOME:-}"
+        "$_zacrs_file_option_key" "$LBUFFER" "${RBUFFER:-}"
+    )
+    REPLY=1
 }
 
 # Check if the last word in buffer is in command position
