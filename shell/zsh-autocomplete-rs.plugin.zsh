@@ -493,22 +493,28 @@ _zacrs_daemon_draw_atomic() {
 
 # === Non-blocking render (auto-trigger) ===
 
+# Args: $1=prefix $2=prefix length $3=candidates $4=from the fallback gather (0|1)
+# $5=selected (optional) $6=context_key (optional)
+# $7 $8=cursor row and column, when the caller has already asked the terminal
 _zacrs_render() {
     local REPLY
     local prefix="$1" prefix_len="$2" candidates_str="$3" from_gather="${4:-0}" selected="${5:-}" context_key="${6:-}"
-    local cursor_row=0 cursor_col=0
+    local cursor_row="${7:-}" cursor_col="${8:-}"
     local is_cmd_pos=0
     local command_context=""
     if _zacrs_command_context "$LBUFFER"; then
         command_context="$REPLY"
         is_cmd_pos=$_zacrs_command_context_is_command
     fi
-    _zacrs_get_cursor_pos
-    if _zacrs_requeue_stale; then
-        # Like type-ahead: the next redraw retries with the new buffer.
-        _zacrs_clear_popup
-        _zacrs_prev_lbuffer=""
-        return
+    if [[ -z "$cursor_row" ]]; then
+        cursor_row=0 cursor_col=0
+        _zacrs_get_cursor_pos
+        if _zacrs_requeue_stale; then
+            # Like type-ahead: the next redraw retries with the new buffer.
+            _zacrs_clear_popup
+            _zacrs_prev_lbuffer=""
+            return
+        fi
     fi
 
     if (( !_zacrs_daemon_available )) && (( ${+functions[_zacrs_maybe_retry_daemon]} )); then
@@ -1166,9 +1172,17 @@ _zacrs_auto_popup() {
 
     # Cache-first: デーモンにキャッシュのみで render を試みる（引数位置のみ）。
     # 非空 prefix の再利用可否は daemon 側の prefix-aware cache が判定する。
+    # The position the cache probe asked for also serves the render after a
+    # gather: nothing in between moves the cursor, and keys typed meanwhile
+    # show up in PENDING. A resize Zsh has noticed by then asks again. It
+    # notices only when the gather forks or blocks; otherwise it handles the
+    # resize after this widget, erasing below the prompt, and TRAPWINCH
+    # forgets the popup.
+    local known_row="" known_col="" known_lines=$LINES known_columns=$COLUMNS
     if (( _zacrs_daemon_available )) && [[ -n "$context_key" ]]; then
         local cursor_row=0 cursor_col=0
         _zacrs_get_cursor_pos
+        known_row=$cursor_row known_col=$cursor_col
         if _zacrs_requeue_stale; then
             # Like type-ahead: the next redraw retries with the new buffer.
             _zacrs_clear_popup
@@ -1288,7 +1302,8 @@ _zacrs_auto_popup() {
         fi
     fi
     # 候補あり: デーモンのキャッシュを更新しながら render
-    _zacrs_render "$prefix" "$prefix_len" "$candidates_str" "$from_gather" "" "$context_key"
+    (( LINES == known_lines && COLUMNS == known_columns )) || known_row="" known_col=""
+    _zacrs_render "$prefix" "$prefix_len" "$candidates_str" "$from_gather" "" "$context_key" "$known_row" "$known_col"
 }
 
 # The hook dispatcher stops at the first callback that fails, so a non-zero
