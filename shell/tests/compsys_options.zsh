@@ -171,6 +171,9 @@ assert_snapshot \
     "${$}|42|${PWD}|/test/home|$_zacrs_file_option_key|git add:foo%bar baz|" \
     'git add:foo%bar baz' \
     'the snapshot carries the session and the raw values, unescaped'
+# Tab passes the fields as arguments, which cannot carry these.
+assert_snapshot '' "git add ${(l:20000::x:):-}" 'a line too long for an argument sends no snapshot'
+assert_snapshot '' $'git add a\0b' 'a line with a NUL sends no snapshot'
 _zacrs_daemon_snapshot=0
 assert_snapshot '' 'git add ' 'a daemon that does not read snapshots gets none'
 

@@ -72,13 +72,18 @@ _zacrs_pwd_matches_cwd() {
 # Sets REPLY to 1 when there is a snapshot to send, and to an empty string
 # when there is none: on the first word, where nothing is cached and a probe
 # would only cost a round trip; outside top-level command editing; when the
-# working directory cannot be verified; and for a daemon that does not read
-# snapshots.
+# working directory cannot be verified; when the fields do not fit the
+# transports; and for a daemon that does not read snapshots.
 _zacrs_current_context_key() {
     REPLY=""
     (( _zacrs_daemon_snapshot )) || return 0
     _zacrs_filesystem_editor || return 0
     [[ "$LBUFFER" == *" "* ]] || return 0
+    # What the transports cannot carry: Tab passes the fields as arguments,
+    # which end at a NUL and are refused above 128 KiB each. The engine gives
+    # a snapshot with a field over 64 KiB no cache entry in any case.
+    (( ${#LBUFFER} + ${#${RBUFFER:-}} + ${#PWD} + ${#${HOME:-}} <= 16384 )) || return 0
+    [[ "$LBUFFER${RBUFFER:-}" != *$'\0'* ]] || return 0
     _zacrs_pwd_matches_cwd || return 0
     local _zacrs_file_option_key
     _zacrs_file_options

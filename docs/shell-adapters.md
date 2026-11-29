@@ -185,7 +185,9 @@ word being completed and the glob and syntax settings used to verify literal wor
 existing exact-prefix rule still applies. The adapter sends these as values
 (`+snapshot` requests, to a daemon that advertises `snapshot=1`) and the daemon
 names the cache entry itself; a snapshot with a field over 64 KiB is served
-without caching.
+without caching. The adapter sends no snapshot when the buffer, working
+directory and home exceed 16,384 characters together or the buffer contains a
+NUL, which Tab's argument transport cannot carry.
 Popup snapshots require
 the complete buffer to match. For a cached
 filesystem selection, the client must advertise `literal_paths=1` so the

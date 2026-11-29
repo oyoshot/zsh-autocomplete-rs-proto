@@ -2333,9 +2333,11 @@ mod tests {
             "{}",
             first_line(&stored)
         );
+        // Another line reaches the same word position with the same word
+        // typed, where the set does not belong.
         let miss = run_text_request(
             &mut server,
-            snapshot_request(probe, "git log >al", ">al", None),
+            snapshot_request(probe, "git log al", "al", None),
         );
         assert_eq!(first_line(&miss), "CACHE_MISS");
     }

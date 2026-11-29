@@ -568,21 +568,30 @@ fn filesystem_options_from_header(tokens: &[&str]) -> FilesystemOptions {
 impl TextRequest {
     pub fn parse_header(line: &str) -> Option<Self> {
         // Dedicated verbs make older daemons reject structured bodies safely.
+        // A structured body is announced by the verb, never by a token: a
+        // token is ignored by a daemon that does not know it.
         let expanded;
+        let (mut filesystem, mut snapshot) = (false, false);
         let line = match line.split_once(' ') {
             Some((verb, rest)) if verb.contains(['-', '+']) => {
-                let (verb, snapshot) = match verb.strip_suffix(SNAPSHOT_VERB_SUFFIX) {
-                    Some(verb) => (verb, " snapshot=1"),
-                    None => (verb, ""),
+                let verb = match verb.strip_suffix(SNAPSHOT_VERB_SUFFIX) {
+                    Some(verb) => {
+                        snapshot = true;
+                        verb
+                    }
+                    None => verb,
                 };
-                let (verb, filesystem) = match verb.strip_suffix("-files") {
-                    Some(verb) => (verb, " filesystem=1"),
-                    None => (verb, ""),
+                let verb = match verb.strip_suffix("-files") {
+                    Some(verb) => {
+                        filesystem = true;
+                        verb
+                    }
+                    None => verb,
                 };
                 if !matches!(verb, "render" | "complete") {
                     return None;
                 }
-                expanded = format!("{verb} {rest}{filesystem}{snapshot}");
+                expanded = format!("{verb} {rest}");
                 &expanded
             }
             _ => line,
@@ -629,8 +638,8 @@ impl TextRequest {
                     }
                 }
                 Some(Self::Render(TextRenderRequest {
-                    filesystem: rest.contains(&"filesystem=1"),
-                    snapshot: rest.contains(&"snapshot=1"),
+                    filesystem,
+                    snapshot,
                     filesystem_options: filesystem_options_from_header(rest),
                     cursor_row: parse_u16_token(cursor_row)?,
                     cursor_col: parse_u16_token(cursor_col)?,
@@ -688,8 +697,8 @@ impl TextRequest {
                 }
                 Some(Self::Complete(TextCompleteRequest {
                     literal_paths: rest.contains(&"literal_paths=1"),
-                    filesystem: rest.contains(&"filesystem=1"),
-                    snapshot: rest.contains(&"snapshot=1"),
+                    filesystem,
+                    snapshot,
                     filesystem_options: filesystem_options_from_header(rest),
                     cursor_row: parse_u16_token(cursor_row)?,
                     cursor_col: parse_u16_token(cursor_col)?,
@@ -1241,8 +1250,11 @@ impl Snapshot {
         for field in &mut fields {
             let mut length = String::new();
             reader.read_line(&mut length)?;
+            let length = length.trim_end();
+            if !length.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid("invalid snapshot field length"));
+            }
             let length: usize = length
-                .trim_end()
                 .parse()
                 .map_err(|_| invalid("invalid snapshot field length"))?;
             if length > Self::MAX_FIELD_BYTES {
@@ -1359,7 +1371,13 @@ mod tests {
         assert_eq!(Snapshot::read_from(&mut reader).unwrap(), sent);
         assert_eq!(reader, b"rest");
 
-        for invalid in [b"bad\n".as_slice(), b"1048577\n", b"3\nabc!", b"1\na\n"] {
+        for invalid in [
+            b"bad\n".as_slice(),
+            b"+1\na\n",
+            b"1048577\n",
+            b"3\nabc!",
+            b"1\na\n",
+        ] {
             assert!(Snapshot::read_from(&mut &*invalid).is_err(), "{invalid:?}");
         }
     }
@@ -1465,6 +1483,16 @@ mod tests {
             panic!();
         };
         assert!(!plain.snapshot);
+        // A token cannot announce a body.
+        for token in [
+            "render 2 1 80 24 snapshot=1",
+            "render 2 1 80 24 filesystem=1",
+        ] {
+            let Some(TextRequest::Render(request)) = TextRequest::parse_header(token) else {
+                panic!("{token}");
+            };
+            assert!(!request.snapshot && !request.filesystem, "{token}");
+        }
         for unknown in [
             "ping+snapshot 1",
             "render+other 2 1 80 24",
