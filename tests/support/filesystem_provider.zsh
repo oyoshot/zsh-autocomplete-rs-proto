@@ -136,7 +136,7 @@ _test_run() {
         local prefix='' prefix_len=0 candidates_str=''
         _zacrs_collect_candidates
         _test_snapshot_key; local old_key="$REPLY"
-        _zacrs_render "$prefix" "$prefix_len" "$candidates_str" 1 '' "$old_key"
+        _zacrs_render "$prefix" "$prefix_len" "$candidates_str" '' "$old_key"
         [[ $_zacrs_popup_visible == 1 ]] || { print -r -- home-seed-failed > "$_test_root/state"; return; }
         _zacrs_prev_lbuffer="$LBUFFER"; _zacrs_prev_buffer="$BUFFER"; _zacrs_prev_cursor=$CURSOR; _zacrs_prev_home="$HOME"
         HOME="$_test_root/new-home"
@@ -178,6 +178,9 @@ _test_run() {
         local HOME="$HOME" saved_provider="$functions[_main_complete]" prefix='' prefix_len=0 candidates_str=''
         BUFFER='probe ~/files/spa'; CURSOR=${#BUFFER}
         _main_complete() { HOME="$_test_root/new-home"; return 0; }
+        # One native run: an earlier case's chained selection would have the
+        # shared routine run it again, and the second run sees a settled home.
+        _zacrs_chain_retry=0
         _zacrs_collect_candidates
         functions[_main_complete]="$saved_provider"
         [[ $_zacrs_filesystem_requested == 0 && "$HOME" == "$_test_root/new-home" ]] || { print -r -- mutable-home-query > "$_test_root/state"; return; }
@@ -664,7 +667,7 @@ _test_run() {
         _zacrs_collect_candidates() { prefix=wrapped; prefix_len=7; candidates_str=$'wrapped-one\tcommand\tcommand'; }
         BUFFER=$'true\nwrapped'; CURSOR=${#BUFFER}
         _zacrs_invalidate_candidate_cache
-        _zacrs_render wrapped 7 $'wrapped-one\tcommand\tcommand' 0 '' ''
+        _zacrs_render wrapped 7 $'wrapped-one\tcommand\tcommand' '' ''
         [[ $_zacrs_popup_visible == 1 ]] || { print -r -- line-break-preview-missing > "$_test_root/state"; return; }
         _zacrs_complete_popup
         functions[_zacrs_get_cursor_pos]="$saved_cursor"; functions[_zacrs_collect_candidates]="$saved_collect"

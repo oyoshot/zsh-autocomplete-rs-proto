@@ -508,6 +508,11 @@ fn zsh_key_that_gathers_asks_for_the_cursor_position_once() {
 }
 
 #[test]
+fn zsh_collection_retries_a_lazy_completer_for_the_popup_and_for_tab() {
+    run_popup_script(include_str!("support/popup_collect_retry.zsh"), &[]);
+}
+
+#[test]
 fn zsh_daemon_found_for_an_older_cli_keeps_its_capabilities() {
     run_popup_script(include_str!("support/popup_old_cli_handshake.zsh"), &[]);
 }

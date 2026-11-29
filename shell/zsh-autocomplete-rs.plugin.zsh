@@ -502,13 +502,13 @@ _zacrs_daemon_draw_atomic() {
 
 # === Non-blocking render (auto-trigger) ===
 
-# Args: $1=prefix $2=prefix length $3=candidates $4=from the fallback gather (0|1)
-# $5=selected (optional) $6=1 to send the recorded snapshot (optional)
-# $7 $8=cursor row and column, when the caller has already asked the terminal
+# Args: $1=prefix $2=prefix length $3=candidates
+# $4=selected (optional) $5=1 to send the recorded snapshot (optional)
+# $6 $7=cursor row and column, when the caller has already asked the terminal
 _zacrs_render() {
     local REPLY
-    local prefix="$1" prefix_len="$2" candidates_str="$3" from_gather="${4:-0}" selected="${5:-}" context_key="${6:-}"
-    local cursor_row="${7:-}" cursor_col="${8:-}"
+    local prefix="$1" prefix_len="$2" candidates_str="$3" selected="${4:-}" context_key="${5:-}"
+    local cursor_row="${6:-}" cursor_col="${7:-}"
     local is_cmd_pos=0
     local command_context=""
     if _zacrs_command_context "$LBUFFER"; then
@@ -952,30 +952,38 @@ _zacrs_fallback_candidates() {
     prefix_len=${#prefix}
 }
 
-# Collect candidates: compsys → gather.
+# Collect candidates for the word at the cursor, for the automatic popup and
+# for Tab alike: native completion, then the fallback sources.
 # Caller must declare: local prefix prefix_len candidates_str
 # (zsh dynamic scoping lets us write to these from here)
 _zacrs_collect_candidates() {
     candidates_str=""
     _zacrs_filesystem_requested=0
     _zacrs_filesystem_valid=0
-    _zacrs_captured=()
+    local naive_prefix="${LBUFFER##* }"
+    prefix="$naive_prefix"
+    prefix_len=${#naive_prefix}
+    # A completer that is still being loaded returns nothing the first time.
+    # Run native completion once more where that is likely: right after a
+    # chained selection, and where nothing is typed of the word.
+    local -i attempts=1 attempt
+    (( _zacrs_chain_retry )) || [[ -z "$naive_prefix" ]] && attempts=2
+    _zacrs_chain_retry=0
     local _zacrs_fd2
-    exec {_zacrs_fd2}>&2
-    zle _zacrs_compsys 2>/dev/null
-    exec 2>&$_zacrs_fd2 {_zacrs_fd2}>&-
-
-    if (( _zacrs_ctx_valid )); then
-        prefix="$_zacrs_ctx_prefix"
-        prefix_len=$_zacrs_ctx_prefix_len
-    else
-        prefix="${LBUFFER##* }"
-        prefix_len=${#prefix}
-    fi
-
-    if (( ${#_zacrs_captured} > 0 )); then
-        candidates_str="${(pj:\n:)_zacrs_captured}"
-    fi
+    for (( attempt = 1; attempt <= attempts; attempt++ )); do
+        _zacrs_captured=()
+        exec {_zacrs_fd2}>&2
+        zle _zacrs_compsys 2>/dev/null
+        exec 2>&$_zacrs_fd2 {_zacrs_fd2}>&-
+        if (( _zacrs_ctx_valid )); then
+            prefix="$_zacrs_ctx_prefix"
+            prefix_len=$_zacrs_ctx_prefix_len
+        fi
+        if (( ${#_zacrs_captured} > 0 )); then
+            candidates_str="${(pj:\n:)_zacrs_captured}"
+            break
+        fi
+    done
     [[ -n "$candidates_str" ]] || _zacrs_fallback_candidates || :
     if [[ -z "$candidates_str" && ${#prefix} -ge 3 && "$prefix" != */* ]] \
         && _zacrs_is_cmd_pos "$LBUFFER" "$prefix"; then
@@ -1162,7 +1170,7 @@ _zacrs_auto_popup() {
     local context_file_options="$_zacrs_file_option_key"
 
     # 候補収集変数
-    local candidates_str="" from_gather=0
+    local candidates_str=""
     local prefix prefix_len
     prefix="$naive_prefix"
     prefix_len=${#naive_prefix}
@@ -1229,50 +1237,10 @@ _zacrs_auto_popup() {
         # _cache_rc == 2: daemon unavailable → heavy path へ
     fi
 
-    _zacrs_filesystem_requested=0
-    _zacrs_filesystem_valid=0
     # Heavy path: compsys + gather (no cache available). The PENDING guards
     # above and below are the debounce: unlike a timestamp-only delay, they
     # guarantee that the final keypress still gets a render pass.
-    _zacrs_captured=()
-    local _zacrs_fd2
-    exec {_zacrs_fd2}>&2
-    zle _zacrs_compsys 2>/dev/null
-    exec 2>&$_zacrs_fd2 {_zacrs_fd2}>&-
-
-    if (( _zacrs_ctx_valid )); then
-        prefix="$_zacrs_ctx_prefix"
-        prefix_len=$_zacrs_ctx_prefix_len
-    fi
-
-    if (( ${#_zacrs_captured} > 0 )); then
-        candidates_str="${(pj:\n:)_zacrs_captured}"
-    fi
-    # compsys 0 件 → 遅延ロード補完のためリトライ1回
-    # チェーン時 or サブコマンド位置 (naive_prefix 空) で発動
-    if (( ${#_zacrs_captured} == 0 )) && { (( _zacrs_chain_retry )) || [[ -z "$naive_prefix" ]]; }; then
-        _zacrs_chain_retry=0
-        _zacrs_captured=()
-        exec {_zacrs_fd2}>&2
-        zle _zacrs_compsys 2>/dev/null
-        exec 2>&$_zacrs_fd2 {_zacrs_fd2}>&-
-        if (( _zacrs_ctx_valid )); then
-            prefix="$_zacrs_ctx_prefix"
-            prefix_len=$_zacrs_ctx_prefix_len
-        fi
-        if (( ${#_zacrs_captured} > 0 )); then
-            candidates_str="${(pj:\n:)_zacrs_captured}"
-        fi
-    fi
-    _zacrs_chain_retry=0
-    if [[ -z "$candidates_str" ]] && _zacrs_fallback_candidates; then
-        from_gather=1
-    fi
-    if [[ -z "$candidates_str" && ${#prefix} -ge 3 && "$prefix" != */* ]] \
-        && _zacrs_is_cmd_pos "$LBUFFER" "$prefix"; then
-        candidates_str="$(_zacrs_gather_command_rescue "$prefix")"
-        from_gather=1
-    fi
+    _zacrs_collect_candidates
 
     _zacrs_should_render_candidates "$candidates_str" "$LBUFFER" "$prefix" \
         || { _zacrs_clear_popup; return }
@@ -1313,7 +1281,7 @@ _zacrs_auto_popup() {
     fi
     # 候補あり: デーモンのキャッシュを更新しながら render
     (( LINES == known_lines && COLUMNS == known_columns )) || known_row="" known_col=""
-    _zacrs_render "$prefix" "$prefix_len" "$candidates_str" "$from_gather" "" "$context_key" "$known_row" "$known_col"
+    _zacrs_render "$prefix" "$prefix_len" "$candidates_str" "" "$context_key" "$known_row" "$known_col"
 }
 
 # The hook dispatcher stops at the first callback that fails, so a non-zero

@@ -274,7 +274,7 @@ found by reading and not confirmed by running.
 | Rule | Difference | Status |
 |---|---|---|
 | Roles | Source order (native, then files, then command tables), the three-character threshold for typo rescue, the blank-buffer skip and "always accept a single candidate on Tab" are decided in the adapter | read |
-| Roles | The auto-trigger and Tab each implement candidate collection; only the auto-trigger retries an empty native result | read |
+| Roles | The adapter decides when native completion is run a second time: after a chained selection, and where nothing is typed of the word | confirmed |
 | 1 | Command position has three definitions, two of them handwritten, and they disagree, for example on `ls & gi`: candidate kinds need both the native context and a handwritten tokenizer that knows `&`, which is also what the engine is told; the command-table fallback and typo rescue use a second handwritten check that does not know `&` | read |
 | 1 | The typed word is the native one after a gather and "text after the last space" for the cache probe and for popup reuse. The engine splits the snapshot the same way to name a cache entry, and stores a gathered set only when the two words agree, so a word that starts elsewhere (after `>`, `;` or a quote) is never cached | confirmed |
 | Roles | The adapter sends no snapshot, so nothing is cached, on the first word of the line, outside top-level command editing, when the working directory cannot be verified, when the buffer, working directory and home exceed 16,384 characters together or the buffer contains a NUL (Tab passes the values as arguments), and to a daemon without `snapshot=1`. The first is a decision the engine could make; the adapter makes it to save a round trip | confirmed |
