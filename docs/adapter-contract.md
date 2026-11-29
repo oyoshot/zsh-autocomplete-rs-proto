@@ -213,7 +213,7 @@ found by reading and not confirmed by running.
 | 4 | A filter containing a line break, and a file request to a daemon without `filesystem=2`, go to the subprocess, where nothing is cached or reused | read |
 | 4 | Terminal size comes from `COLUMNS`/`LINES` on the socket and from the terminal on the subprocess | read |
 | 5 | An unknown request closes the connection with no reply | read |
-| Budgets | The cursor position is asked of the terminal on every changed key that draws, twice when it gathers with a daemon and a cache key | confirmed |
+| Budgets | The cursor position is asked of the terminal on every changed key that draws | confirmed |
 | Budgets | At an argument position where native completion finds nothing and no file request is valid, each changed key starts a subshell for a command-table gather that can only return something at command position | read |
 | — | A candidate whose text is `END` with empty description and kind is taken as the end of the candidate list | read |
 

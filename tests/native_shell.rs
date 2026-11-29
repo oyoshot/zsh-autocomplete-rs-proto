@@ -500,6 +500,11 @@ fn zsh_adapter_creates_no_undeclared_globals_and_leaves_reply_alone() {
 }
 
 #[test]
+fn zsh_key_that_gathers_asks_for_the_cursor_position_once() {
+    run_popup_script(include_str!("support/popup_cursor_query_once.zsh"), &[]);
+}
+
+#[test]
 fn zsh_daemon_found_for_an_older_cli_keeps_its_capabilities() {
     run_popup_script(include_str!("support/popup_old_cli_handshake.zsh"), &[]);
 }
