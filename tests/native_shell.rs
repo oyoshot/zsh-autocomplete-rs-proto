@@ -84,6 +84,9 @@ fn zsh_reload_reuses_daemon_without_shell_handshake_support() {
                 }
                 Err(error) => panic!("accept: {error}"),
             };
+            // On macOS an accepted socket inherits the listener's non-blocking
+            // mode, and a read before the request arrives fails at once.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
