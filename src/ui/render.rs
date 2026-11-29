@@ -150,7 +150,7 @@ fn render_popup(buf: &mut impl Write, app: &App, theme: &Theme) -> std::io::Resu
     crossterm::queue!(buf, cursor::Hide)?;
 
     // Top border with filter text
-    let filter_label = truncate_to_width(&format!(" {} ", app.filter_text), inner);
+    let filter_label = truncate_to_width(&format!(" {} ", app.filter_text()), inner);
     let filter_w = UnicodeWidthStr::width(filter_label.as_str());
     let remaining = inner.saturating_sub(filter_w);
 
@@ -171,13 +171,13 @@ fn render_popup(buf: &mut impl Write, app: &App, theme: &Theme) -> std::io::Resu
     let content_width = inner.saturating_sub(gutter + padding);
     let mut matcher = FuzzyMatcher::new();
     for (i, &candidate_idx) in visible.iter().enumerate() {
-        let candidate = &app.all_candidates[candidate_idx];
+        let candidate = &app.all_candidates()[candidate_idx];
         let hidden = app.hidden_len(candidate);
         let shown = &candidate.text[hidden..];
         let layout = layout_candidate(shown, &candidate.description, content_width);
         // Matches are found in the full text; keep their shown parts.
         let ranges: Vec<_> = matcher
-            .highlight_ranges(candidate, &app.filter_text, app.match_mode())
+            .highlight_ranges(candidate, app.filter_text(), app.match_mode())
             .into_iter()
             .filter(|r| r.end > hidden)
             .map(|r| r.start.max(hidden) - hidden..r.end - hidden)
@@ -262,8 +262,8 @@ fn render_popup(buf: &mut impl Write, app: &App, theme: &Theme) -> std::io::Resu
 fn queue_filter_line(buf: &mut impl Write, app: &App) -> std::io::Result<()> {
     let prefix_w = UnicodeWidthStr::width(app.prefix.as_str()) as u16;
     let prefix_start_col = app.cursor_col.saturating_sub(prefix_w);
-    let filter_display = &app.filter_text;
-    let filter_w = UnicodeWidthStr::width(filter_display.as_str()) as u16;
+    let filter_display = app.filter_text();
+    let filter_w = UnicodeWidthStr::width(filter_display) as u16;
 
     crossterm::queue!(
         buf,
@@ -372,7 +372,7 @@ pub fn clear_to_bytes(app: &App) -> std::io::Result<Vec<u8>> {
     }
 
     let prefix_w = UnicodeWidthStr::width(app.prefix.as_str()) as u16;
-    let filter_w = UnicodeWidthStr::width(app.filter_text.as_str()) as u16;
+    let filter_w = UnicodeWidthStr::width(app.filter_text()) as u16;
     let prefix_start_col = app.cursor_col.saturating_sub(prefix_w);
     let max_w = prefix_w.max(filter_w);
 
@@ -707,8 +707,8 @@ mod tests {
                 assert_eq!(footer.contains(label), cols >= 20);
                 assert_eq!(text.matches('▸').count(), 1);
             }
-            app.filter_text = "item-00".into();
-            app.update_filter();
+            app.type_char('0');
+            app.type_char('0');
             let (bytes, _) = render_popup_to_bytes(&app, &Theme::default()).unwrap();
             let text = printed_text(&bytes);
             assert!(!text.rsplit_once('└').unwrap().1.contains('/'));
@@ -1281,7 +1281,7 @@ mod tests {
             source_group: Default::default(),
         }];
         let app = App::new_with_term_size(candidates, String::new(), 5, 10, 80, 24);
-        assert_eq!(app.filter_text.len(), usize::from(u16::MAX));
+        assert_eq!(app.filter_text().len(), usize::from(u16::MAX));
 
         let (bytes, popup) = render_popup_to_bytes(&app, &Theme::default()).unwrap();
 

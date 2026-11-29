@@ -251,12 +251,14 @@ impl CompletionSet {
 }
 
 pub struct App {
-    pub all_candidates: Vec<Candidate>,
+    // Nothing changes `all_candidates` after construction, and only `type_char`
+    // and `backspace` change `filter_text`, so `cached_filters` stays valid.
+    all_candidates: Vec<Candidate>,
     filtered_indices: Vec<usize>,
     // Unbounded; typical session produces few unique queries so no eviction needed
     cached_filters: HashMap<String, CachedFilter>,
     match_mode: MatchMode,
-    pub filter_text: String,
+    filter_text: String,
     viewport: Viewport,
     max_visible: usize,
     pub cursor_row: u16,
@@ -388,10 +390,6 @@ impl App {
         app
     }
 
-    pub fn update_filter(&mut self) {
-        self.update_filter_with_scope(None, false);
-    }
-
     fn update_filter_with_scope(&mut self, fuzzy_scope: Option<&[usize]>, collected_files: bool) {
         let mut result =
             self.fuzzy
@@ -471,7 +469,7 @@ impl App {
         if self.restore_cached_filter() {
             return true;
         }
-        self.update_filter();
+        self.update_filter_with_scope(None, false);
         true
     }
 
@@ -481,6 +479,14 @@ impl App {
 
     pub fn selected(&self) -> Option<usize> {
         self.viewport.selected
+    }
+
+    pub fn all_candidates(&self) -> &[Candidate] {
+        &self.all_candidates
+    }
+
+    pub fn filter_text(&self) -> &str {
+        &self.filter_text
     }
 
     /// Indices into `all_candidates` that match the filter, best first.

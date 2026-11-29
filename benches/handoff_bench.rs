@@ -11,7 +11,7 @@ fn token_candidate_scaling(c: &mut Criterion) {
         let candidates = helpers::generate_candidates(size);
         let app = App::new_with_term_size(candidates, "gi".to_string(), 5, 2, 80, 24);
         let popup = Popup::compute(&app);
-        let tsv = helpers::candidates_to_tsv(&app.all_candidates);
+        let tsv = helpers::candidates_to_tsv(app.all_candidates());
 
         group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, _| {
             b.iter(|| compute_reuse_token("gi", &tsv, &app, &popup));
@@ -33,7 +33,7 @@ fn token_prefix_length(c: &mut Criterion) {
     for (name, prefix) in prefixes {
         let app = App::new_with_term_size(candidates.clone(), prefix.to_string(), 5, 2, 80, 24);
         let popup = Popup::compute(&app);
-        let tsv = helpers::candidates_to_tsv(&app.all_candidates);
+        let tsv = helpers::candidates_to_tsv(app.all_candidates());
 
         group.bench_with_input(BenchmarkId::from_parameter(name), &name, |b, _| {
             b.iter(|| compute_reuse_token(prefix, &tsv, &app, &popup));
@@ -46,7 +46,7 @@ fn token_stability(c: &mut Criterion) {
     let candidates = helpers::generate_candidates(200);
     let app = App::new_with_term_size(candidates, "gi".to_string(), 5, 2, 80, 24);
     let popup = Popup::compute(&app);
-    let tsv = helpers::candidates_to_tsv(&app.all_candidates);
+    let tsv = helpers::candidates_to_tsv(app.all_candidates());
 
     // Verify determinism once before timing.
     let t1 = compute_reuse_token("gi", &tsv, &app, &popup);

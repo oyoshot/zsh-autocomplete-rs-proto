@@ -1546,7 +1546,10 @@ impl DaemonServer {
         };
 
         let initial_common_prefix = (self.config.auto_insert_unambiguous
-            && !app.all_candidates.iter().any(|c| c.literal_path.is_some()))
+            && !app
+                .all_candidates()
+                .iter()
+                .any(|c| c.literal_path.is_some()))
         .then(|| app.unambiguous_prefix().map(str::to_string))
         .flatten();
 
@@ -1627,7 +1630,7 @@ impl DaemonServer {
                                 chain: false,
                                 execute: false,
                                 selection_applied: false,
-                                restore_text: app.filter_text.clone(),
+                                restore_text: app.filter_text().to_owned(),
                                 cursor_offset: None,
                                 literal_path: None,
                                 literal_suffix: String::new(),
@@ -1667,7 +1670,7 @@ impl DaemonServer {
                             {
                                 let _ = write_apply_result(
                                     writer,
-                                    &ApplyResult::cancel(app.filter_text.clone()),
+                                    &ApplyResult::cancel(app.filter_text().to_owned()),
                                 );
                                 break;
                             }
@@ -1692,11 +1695,11 @@ impl DaemonServer {
                                 break;
                             }
                             if app.filtered_indices().is_empty()
-                                || app.filter_text.len() < app.prefix.len()
+                                || app.filter_text().len() < app.prefix.len()
                             {
                                 let _ = write_apply_result(
                                     writer,
-                                    &ApplyResult::cancel(app.filter_text.clone()),
+                                    &ApplyResult::cancel(app.filter_text().to_owned()),
                                 );
                                 break;
                             }
@@ -1730,7 +1733,7 @@ impl DaemonServer {
                                 None => {
                                     let _ = write_apply_result(
                                         writer,
-                                        &ApplyResult::cancel(app.filter_text.clone()),
+                                        &ApplyResult::cancel(app.filter_text().to_owned()),
                                     );
                                 }
                             }
@@ -1758,7 +1761,7 @@ impl DaemonServer {
                                         writer,
                                         &ApplyResult::dismiss_with_space(format!(
                                             "{} ",
-                                            app.filter_text
+                                            app.filter_text()
                                         )),
                                     );
                                 }
@@ -1785,7 +1788,7 @@ impl DaemonServer {
                                     chain: false,
                                     execute: false,
                                     selection_applied: false,
-                                    restore_text: app.filter_text.clone(),
+                                    restore_text: app.filter_text().to_owned(),
                                     cursor_offset: None,
                                     literal_path: None,
                                     literal_suffix: String::new(),
@@ -1985,8 +1988,8 @@ enum FramePrefix<'a> {
 /// Text a cancelled session leaves in the buffer: the filter the user
 /// extended, or nothing when it still equals the typed prefix.
 fn cancel_text(app: &App) -> &str {
-    if app.filter_text != app.prefix {
-        &app.filter_text
+    if app.filter_text() != app.prefix {
+        app.filter_text()
     } else {
         ""
     }
