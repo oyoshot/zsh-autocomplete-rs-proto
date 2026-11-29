@@ -67,7 +67,7 @@ _zacrs_test_inner_init() {
 zle -N _zacrs_test_inner_init
 bindkey '^X' _zacrs_test_inner_init
 bindkey '^M' .accept-line
-bindkey '^C' .send-break
+bindkey '^G' .send-break
 PROMPT='READY> '
 RPROMPT=''
 ZSH
@@ -79,25 +79,6 @@ drain_pty() {
         pty_output+="$chunk"
     done
     return 0
-}
-# interrupt_and_wait <marker>: send a terminal interrupt and wait for a marker.
-# Zsh can take a terminal interrupt after its last check and before it blocks
-# on the next key. It then acts on it only once more input arrives. A second
-# interrupt reaches zsh while it is blocked and makes it act at once, also in
-# a search minibuffer or a recursive edit, where an ordinary key would not.
-# It is sent only after the normal wait has run out, because on a line that
-# has already been aborted it would abort the next one too.
-interrupt_and_wait() {
-    local expected="$1" i
-    zpty -w -n zacrs_recursion $'\x03'
-    for (( i=0; i<200; i++ )); do
-        drain_pty
-        grep -Fqx -- "$expected" "$ZACRS_RECURSION_MARKER" 2>/dev/null && return 0
-        sleep 0.01
-    done
-    print -u2 -r -- 'note: sent a second interrupt to release a pending one'
-    zpty -w -n zacrs_recursion $'\x03'
-    wait_for_marker "$expected"
 }
 wait_for_marker() {
     local expected="$1" i
@@ -148,7 +129,13 @@ for mode in line-init line-init-native; do
             zpty -w -n zacrs_recursion $'\r'
             wait_for_marker 'returned:0::0'
         else
-            interrupt_and_wait 'returned:1::0'
+            # Cancel with the builtin widget on a key, not with a terminal
+            # interrupt. Zsh can leave an interrupt pending until more input
+            # arrives, and the second interrupt that releases it elsewhere
+            # has, in CI on macOS, also aborted the function that called
+            # recursive-edit, so that "returned" was never printed.
+            zpty -w -n zacrs_recursion $'\x07'
+            wait_for_marker 'returned:1::0'
         fi
         # Returning from recursive-edit need not redraw the empty outer buffer
         # (notably on macOS). Synchronize with the outer line-init callback;

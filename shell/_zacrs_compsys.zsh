@@ -11,6 +11,10 @@
 # Debug log file (only used when ZACRS_DEBUG=1)
 typeset -g ZACRS_LOG="${TMPDIR:-/tmp}/zacrs-debug.log"
 
+# Captured candidates. Declared here so a caller that resets the list before
+# the completion widget has ever run does not create it from inside a function.
+typeset -ga _zacrs_captured=()
+
 _zacrs_dbg() {
     [[ -n "$ZACRS_DEBUG" ]] && print -r -- "$@" >> "$ZACRS_LOG"
 }

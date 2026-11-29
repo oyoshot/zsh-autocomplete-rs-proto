@@ -1748,7 +1748,7 @@ mod tests {
     }
 
     #[test]
-    fn numeric_text_comparison_is_a_total_order() {
+    fn numeric_text_sorts_digit_runs_by_value() {
         let mut texts = vec![
             "b", "a10", "a2", "a02", "a", "10", "9", "", "a2b", "a2a", "日本1",
         ];
@@ -1759,12 +1759,32 @@ mod tests {
                 "", "9", "10", "a", "a02", "a2", "a2a", "a2b", "a10", "b", "日本1"
             ]
         );
-        for a in &texts {
-            for b in &texts {
-                assert_eq!(
-                    compare_numeric_text(a, b),
-                    compare_numeric_text(b, a).reverse()
-                );
+    }
+
+    /// `sort_by` may panic when its comparison is not a total order. Checks
+    /// every string of up to four characters drawn from characters before,
+    /// among and after the digits, including multibyte ones. Kani cannot
+    /// check this function (see `docs/development.md`).
+    #[test]
+    fn numeric_text_order_is_total_on_short_strings() {
+        const CHARS: [char; 7] = ['/', '0', '1', '9', 'a', 'é', 'あ'];
+        let mut texts = vec![String::new()];
+        let mut level = texts.clone();
+        for _ in 0..4 {
+            level = level
+                .iter()
+                .flat_map(|text| CHARS.map(|c| format!("{text}{c}")))
+                .collect();
+            texts.extend_from_slice(&level);
+        }
+        texts.sort_by(|a, b| compare_numeric_text(a, b));
+        // Each text is below every later one, from either side: the order is
+        // the order of this sequence, so it is total.
+        for (i, a) in texts.iter().enumerate() {
+            assert_eq!(compare_numeric_text(a, a), Ordering::Equal);
+            for b in &texts[i + 1..] {
+                assert_eq!(compare_numeric_text(a, b), Ordering::Less, "{a:?} {b:?}");
+                assert_eq!(compare_numeric_text(b, a), Ordering::Greater, "{a:?} {b:?}");
             }
         }
     }
