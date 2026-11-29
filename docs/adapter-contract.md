@@ -74,7 +74,10 @@ each reason.
 5. **Every request gets a reply line.** A daemon that cannot serve a request
    says so; it does not close the connection silently.
 6. **Unknown tokens are ignored; new replies are opt-in.** A sender states
-   which replies it understands. The handshake names capabilities.
+   which replies it understands. The handshake names capabilities. A request
+   whose body has a structured part says so in its verb, not in a token, so
+   that a receiver without the capability refuses it instead of reading the
+   part as something else.
 7. **No shell code crosses the boundary.** The engine never returns text for the
    adapter to evaluate, and the adapter never evaluates candidate text.
 8. **Results are tied to the snapshot they were computed for.** The snapshot is
@@ -155,9 +158,10 @@ lack candidates.
 | `WrongDeclaration` | As `Rule8`, and a source may wrongly declare its set independent of the prefix | Violated: a reused set lacks candidates |
 
 Each part of rule 8 is therefore needed, and together they are enough, within
-the model. `sh docs/design/adapter-contract-spec/check.sh` runs all seven and
-compares them with this table. It needs `tlc`. CI runs it with the latest TLC
-release when the specification or this page changes.
+the model. `sh docs/design/adapter-contract-spec/check.sh` runs every
+configuration on this page and compares it with these tables. It needs `tlc`.
+CI runs it with the latest TLC release when a specification or this page
+changes.
 
 What the results rest on:
 
@@ -171,6 +175,32 @@ What the results rest on:
   `WrongDeclaration` shows what follows when it is given wrongly.
 - Nothing ties the specification's actions to the Rust or Zsh sources. It checks
   the design, not the code.
+
+### Versions that differ
+
+[`design/adapter-contract-spec/WireVersions.tla`](design/adapter-contract-spec/WireVersions.tla)
+checks rule 6 where the adapter, the binary on disk and the running daemon are
+of different versions. A version understands the structured body parts
+introduced up to it (the file query, then the snapshot, then one more that
+stands for the next). Installing a binary does not restart the daemon, and the
+adapter's knowledge of the daemon can be out of date. TLC explores every
+combination of four versions of each.
+
+| Configuration | Installs | Result |
+|---|---|---|
+| `WireUpgrades` | Only newer binaries | Holds (160 states): no daemon reads one body part as another, and a request is refused only when the daemon changed after the handshake |
+| `WireDowngrade` | Any | Holds for reading (848 states): no body part is read as another |
+| `WireDowngradeTab` | Any | Violated: with a binary older than the running daemon, Tab is refused every time, because the daemon names the capability and the binary on disk has to accept the arguments. The adapter falls back to the subprocess each time |
+| `WireTokens` | Any, and a body part is announced by a token on a plain verb | Violated: a daemon restarted from an older binary ignores the token and reads the part as the filter |
+| `WireTokensUpgrades` | Only newer, with tokens | Holds: the verb is needed only because a daemon can become older |
+| `WireNoCapability` | Only newer, and the adapter sends whatever it knows how to | Violated: an older daemon refuses every such request, and asking again does not help |
+
+So the verb that announces a body and the handshake that names capabilities are
+each needed. `WireDowngradeTab` is a limit of the code today, and it predates
+the snapshot: file arguments behave the same.
+
+The model does not look inside a body, and it does not check that every path in
+the daemon sends a reply (rule 5). That is a property of the code.
 
 ## Other shells
 
