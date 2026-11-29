@@ -12,7 +12,7 @@ _slow() {
         print -r -- 1 > "$HOME/gathering"
         while [[ ! -e "$HOME/go" ]]; do sleep 0.01; done
     fi
-    compadd abc abd
+    compadd abc abcd
 }
 slow() { : }
 compdef _slow slow

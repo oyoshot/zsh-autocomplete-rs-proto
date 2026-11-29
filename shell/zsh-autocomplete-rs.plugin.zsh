@@ -176,15 +176,19 @@ _zacrs_wrap_self_insert() {
     zle -N self-insert _zacrs_insert || return
     _zacrs_self_insert_wrapped=1
 }
+_zacrs_defer_redraw() {
+    _zacrs_redraw_deferred=1
+    _zacrs_wrap_self_insert
+}
+
 # Keys are typed ahead: put the pass off until the last of them. The popup
 # goes, and with it the text the last pass was for: a later key may bring the
 # line back to exactly that text, and the redraw after it must not take the
 # line for unchanged.
-_zacrs_defer_redraw() {
+_zacrs_put_off_pass() {
     _zacrs_clear_popup
     _zacrs_prev_lbuffer=""
-    _zacrs_redraw_deferred=1
-    _zacrs_wrap_self_insert
+    _zacrs_defer_redraw
 }
 
 _zacrs_end_popup_session() {
@@ -1147,7 +1151,7 @@ _zacrs_auto_popup() {
     # type-ahead batch without invoking the redraw hook again; the
     # self-insert wrapper resumes on its final key.
     if (( PENDING > 0 )); then
-        _zacrs_defer_redraw
+        _zacrs_put_off_pass
         return
     fi
 
@@ -1259,7 +1263,7 @@ _zacrs_auto_popup() {
 
     # Type-ahead arrived during candidate gathering: skip render.
     if (( PENDING > 0 )); then
-        _zacrs_defer_redraw
+        _zacrs_put_off_pass
         return
     fi
 
