@@ -8,7 +8,7 @@ use crossterm::style::{
 };
 use crossterm::terminal;
 use std::io::Write;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub struct CandidateLayout {
     pub text: String,
@@ -30,6 +30,8 @@ pub fn layout_candidate(text: &str, description: &str, inner: usize) -> Candidat
         };
     }
 
+    // The early return leaves `desc_max` columns, and `truncate_to_width`
+    // keeps the description within them, so the gap cannot underflow.
     let desc_max = inner - text_w - 2;
     let desc = truncate_to_width(description, desc_max);
     let desc_w = UnicodeWidthStr::width(desc.as_str());
@@ -455,27 +457,60 @@ pub fn clear_stale_rows_to_bytes(
     Ok(buf)
 }
 
+/// Shortens `s` to at most `max_width` columns, as `UnicodeWidthStr::width`
+/// measures them, ending it in `…` when it cuts. Layout relies on the bound.
 #[inline]
 pub fn truncate_to_width(s: &str, max_width: usize) -> String {
     // Fast path: most candidates fit without truncation
     if UnicodeWidthStr::width(s) <= max_width {
         return s.to_string();
     }
+    shorten_to_width(s, max_width)
+}
+
+/// Kept out of line: inlined, it slowed text that fits by up to 11% in
+/// `text_processing_bench`.
+#[inline(never)]
+fn shorten_to_width(s: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
     let mut width = 0;
     let mut result = String::with_capacity(s.len());
     for c in s.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        // In a string, a control character takes one column. Counted as
+        // zero, every one would be kept, then dropped one at a time below.
+        let cw = UnicodeWidthChar::width(c).unwrap_or(1);
         if width + cw > max_width - 1 {
-            result.push('…');
             break;
         }
         width += cw;
         result.push(c);
     }
+    push_ellipsis(&mut result);
+    // A string can be wider than its characters: an emoji presentation
+    // sequence (`❤` and U+FE0F) takes two columns. Drop characters until the
+    // result fits, each with the zero-width characters after it, such as
+    // combining marks and variation selectors.
+    while UnicodeWidthStr::width(result.as_str()) > max_width {
+        result.pop();
+        while let Some(c) = result.pop() {
+            if UnicodeWidthChar::width(c) != Some(0) {
+                break;
+            }
+        }
+        push_ellipsis(&mut result);
+    }
     result
+}
+
+/// Ends shortened text in `…`. A joiner left before it would mean the cut
+/// fell inside an emoji ZWJ sequence, so it goes first.
+fn push_ellipsis(text: &mut String) {
+    while text.ends_with('\u{200d}') {
+        text.pop();
+    }
+    text.push('…');
 }
 
 #[cfg(test)]
@@ -615,31 +650,34 @@ mod tests {
 
     #[test]
     fn popup_rows_fit_width_with_padding_and_truncated_unicode() {
-        for cols in [4, 8, 20, 80] {
-            let candidates = vec![Candidate {
-                literal_path: None,
-                text: "日本語の長いファイル名.txt".into(),
-                description: "長い説明文です".into(),
-                kind: String::new(),
-                insert_text: None,
-                cursor_offset: None,
-                source_group: Default::default(),
-            }];
-            let mut app = App::new_with_term_size(candidates, "日".into(), 1, 0, cols, 24);
-            for selected in [false, true] {
-                if selected {
-                    app.select_first();
+        // Character by character, `❤` and U+FE0F take one column, not two.
+        let hearts = "❤\u{fe0f}".repeat(20);
+        for (prefix, line) in [
+            (
+                "日",
+                "日本語の長いファイル名.txt\t長い説明文です".to_string(),
+            ),
+            ("", format!("deploy\t{hearts}")),
+            ("", format!("{hearts}\t")),
+        ] {
+            for cols in [4, 8, 20, 80] {
+                let candidates = vec![Candidate::parse_line(&line)];
+                let mut app = App::new_with_term_size(candidates, prefix.into(), 1, 0, cols, 24);
+                for selected in [false, true] {
+                    if selected {
+                        app.select_first();
+                    }
+                    let (bytes, popup) = render_popup_to_bytes(&app, &Theme::default()).unwrap();
+                    let text = printed_text(&bytes);
+                    let row = text.split('│').nth(1).unwrap();
+                    assert_eq!(UnicodeWidthStr::width(row), popup.width as usize - 2);
+                    if selected && popup.width >= 6 {
+                        assert!(row.starts_with("▸ "));
+                    } else {
+                        assert!(row.starts_with(' '));
+                    }
+                    assert!(row.ends_with(' '));
                 }
-                let (bytes, popup) = render_popup_to_bytes(&app, &Theme::default()).unwrap();
-                let text = printed_text(&bytes);
-                let row = text.split('│').nth(1).unwrap();
-                assert_eq!(UnicodeWidthStr::width(row), popup.width as usize - 2);
-                if selected && popup.width >= 6 {
-                    assert!(row.starts_with("▸ "));
-                } else {
-                    assert!(row.starts_with(' '));
-                }
-                assert!(row.ends_with(' '));
             }
         }
     }
@@ -835,6 +873,63 @@ mod tests {
         assert_eq!(truncate_to_width("あいう", 3), "あ…");
     }
 
+    #[test]
+    fn truncation_measures_emoji_presentation_sequences_whole() {
+        // `❤` alone takes one column, followed by U+FE0F two.
+        let hearts = |n| "❤\u{fe0f}".repeat(n);
+        assert_eq!(truncate_to_width(&hearts(10), 6), format!("{}…", hearts(2)));
+        // Counted character by character, these take three columns and fit.
+        assert_eq!(truncate_to_width(&hearts(3), 4), format!("{}…", hearts(1)));
+    }
+
+    #[test]
+    fn truncation_inside_an_emoji_zwj_sequence_drops_the_joiner() {
+        let family = "👨\u{200d}👩\u{200d}👦";
+        assert_eq!(truncate_to_width(&family.repeat(2), 3), "👨…");
+    }
+
+    /// Characters that take a different width in a string than alone, and
+    /// ordinary characters of each width. Random strings seldom contain them.
+    const WIDTH_EDGE_CHARS: [char; 12] = [
+        'a', 'あ', '…', '❤', '⌚', '\u{fe0f}', '\u{fe0e}', '\u{301}', '\u{200d}', '\x1b', 'ل', 'ا',
+    ];
+
+    fn width_edge_text(picks: &[u8]) -> String {
+        picks
+            .iter()
+            .map(|&i| WIDTH_EDGE_CHARS[usize::from(i) % WIDTH_EDGE_CHARS.len()])
+            .collect()
+    }
+
+    /// Randomized only: the Unicode width tables are too large for Kani.
+    #[test]
+    fn truncation_stays_within_the_width() {
+        bolero::check!()
+            .with_type::<(Vec<u8>, u8)>()
+            .for_each(|(picks, max_width)| {
+                let s = width_edge_text(picks);
+                let s_width = UnicodeWidthStr::width(s.as_str());
+                // Cover widths on both sides of the text's own width.
+                let max_width = usize::from(*max_width) % (s_width + 2);
+                let out = truncate_to_width(&s, max_width);
+                let why = || format!("{s:?} in {max_width} -> {out:?}");
+                assert!(
+                    UnicodeWidthStr::width(out.as_str()) <= max_width,
+                    "{}",
+                    why()
+                );
+                if s_width <= max_width {
+                    assert_eq!(out, s);
+                } else if max_width == 0 {
+                    assert_eq!(out, "");
+                } else {
+                    let kept = out.strip_suffix('…').unwrap();
+                    assert!(s.starts_with(kept), "{}", why());
+                    assert!(!kept.ends_with('\u{200d}'), "{}", why());
+                }
+            });
+    }
+
     // --- layout_candidate ---
 
     #[test]
@@ -871,6 +966,27 @@ mod tests {
         let text_w = UnicodeWidthStr::width(layout.text.as_str());
         let desc_w = UnicodeWidthStr::width(layout.description.as_str());
         assert_eq!(text_w + layout.gap + desc_w, 20);
+    }
+
+    /// Randomized only, like `truncation_stays_within_the_width`.
+    #[test]
+    fn layout_fills_the_row_exactly() {
+        bolero::check!()
+            .with_type::<(Vec<u8>, Vec<u8>, u8)>()
+            .for_each(|(text, description, inner)| {
+                let (text, description) = (width_edge_text(text), width_edge_text(description));
+                let full = UnicodeWidthStr::width(text.as_str())
+                    + UnicodeWidthStr::width(description.as_str());
+                let inner = usize::from(*inner) % (full + 4);
+                let layout = layout_candidate(&text, &description, inner);
+                let text_w = UnicodeWidthStr::width(layout.text.as_str());
+                let desc_w = UnicodeWidthStr::width(layout.description.as_str());
+                assert_eq!(
+                    text_w + layout.gap + desc_w,
+                    inner,
+                    "{text:?} {description:?} in {inner}"
+                );
+            });
     }
 
     #[test]
