@@ -1250,13 +1250,15 @@ impl Snapshot {
         for field in &mut fields {
             let mut length = String::new();
             reader.read_line(&mut length)?;
-            let length = length.trim_end();
-            if !length.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(invalid("invalid snapshot field length"));
-            }
-            let length: usize = length
-                .parse()
-                .map_err(|_| invalid("invalid snapshot field length"))?;
+            // Exactly what `write_to` writes: a frame has one spelling.
+            let canonical = length.strip_suffix('\n').filter(|digits| {
+                !digits.is_empty()
+                    && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    && (digits.len() == 1 || !digits.starts_with('0'))
+            });
+            let length: usize = canonical
+                .and_then(|digits| digits.parse().ok())
+                .ok_or_else(|| invalid("invalid snapshot field length"))?;
             if length > Self::MAX_FIELD_BYTES {
                 return Err(invalid("snapshot field too long"));
             }
@@ -1371,15 +1373,33 @@ mod tests {
         assert_eq!(Snapshot::read_from(&mut reader).unwrap(), sent);
         assert_eq!(reader, b"rest");
 
-        for invalid in [
-            b"bad\n".as_slice(),
-            b"+1\na\n",
+        // Each is a whole frame with one defect, so nothing but the defect
+        // can be what the reader refuses.
+        let frame = |first: &[u8]| {
+            let mut bytes = first.to_vec();
+            bytes.extend_from_slice(&b"0\n\n".repeat(Snapshot::FIELDS - 1));
+            bytes
+        };
+        assert!(Snapshot::read_from(&mut frame(b"1\na\n").as_slice()).is_ok());
+        for defect in [
+            b"+1\na\n".as_slice(),
+            b"01\na\n",
+            b"1 \na\n",
+            b"1\r\na\n",
+            b"\na\n",
+            b"x\na\n",
+            b"1\na!",
             b"1048577\n",
-            b"3\nabc!",
-            b"1\na\n",
         ] {
-            assert!(Snapshot::read_from(&mut &*invalid).is_err(), "{invalid:?}");
+            assert!(
+                Snapshot::read_from(&mut frame(defect).as_slice()).is_err(),
+                "{defect:?}"
+            );
         }
+        assert!(
+            Snapshot::read_from(&mut &b"1\na\n"[..]).is_err(),
+            "too few fields"
+        );
     }
 
     #[test]
@@ -1892,17 +1912,27 @@ mod tests {
             });
     }
 
-    /// Randomized only. Whatever bytes arrive, the reader returns; what it
-    /// accepts is a snapshot that frames back to itself.
+    /// Randomized only. A frame has one spelling: whatever one byte of a
+    /// well-formed frame is changed to, the reader either refuses the result
+    /// or has read exactly the bytes that frame what it returns.
     #[test]
-    fn snapshot_reader_accepts_only_what_frames_back_to_itself() {
-        bolero::check!().with_type::<Vec<u8>>().for_each(|input| {
-            if let Ok(read) = Snapshot::read_from(&mut input.as_slice()) {
+    fn snapshot_reader_accepts_only_the_bytes_that_frame_what_it_returns() {
+        bolero::check!()
+            .with_type::<(SnapshotFields, usize, u8)>()
+            .cloned()
+            .for_each(|(fields, at, byte)| {
                 let mut bytes = Vec::new();
-                read.write_to(&mut bytes).unwrap();
-                assert_eq!(Snapshot::read_from(&mut bytes.as_slice()).unwrap(), read);
-            }
-        });
+                Snapshot::from_fields(fields).write_to(&mut bytes).unwrap();
+                let at = at % bytes.len();
+                bytes[at] = byte;
+                let mut reader = bytes.as_slice();
+                if let Ok(read) = Snapshot::read_from(&mut reader) {
+                    let consumed = &bytes[..bytes.len() - reader.len()];
+                    let mut framed = Vec::new();
+                    read.write_to(&mut framed).unwrap();
+                    assert_eq!(framed, consumed);
+                }
+            });
     }
 
     /// Randomized only. Two snapshots share a cache entry exactly when they
@@ -1916,7 +1946,7 @@ mod tests {
                 field
                     .into_iter()
                     .take(3)
-                    .map(|byte| b"1: a\xff"[usize::from(byte) % 5])
+                    .map(|byte| b"1: a\xff\xfe"[usize::from(byte) % 6])
                     .collect()
             }))
         }
@@ -1948,6 +1978,17 @@ mod tests {
             .for_each(|(left, right, from, to, count)| {
                 let (left, right) = (squeeze(left), squeeze(right));
                 check(&left, &right);
+
+                // The same position with another word typed.
+                let typed = right.before_cursor.iter().filter(|&&b| b != b' ');
+                let mut other = left.clone();
+                let word = other.last_word().len();
+                other
+                    .before_cursor
+                    .truncate(other.before_cursor.len() - word);
+                other.before_cursor.extend(typed);
+                check(&left, &other);
+                assert_eq!(left.cache_key(), other.cache_key());
 
                 // The same bytes with a boundary moved: the end of one field
                 // becomes the start of another.

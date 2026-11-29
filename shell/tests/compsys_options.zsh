@@ -166,7 +166,7 @@ assert_snapshot() {
 typeset -gi _zacrs_candidate_cache_generation=42
 _zacrs_file_options
 assert_snapshot '' 'git' 'the first word has no snapshot to probe the cache with'
-# The engine holds the size limit now; the adapter reports what it sees.
+# The values go out as they are: nothing is escaped.
 assert_snapshot \
     "${$}|42|${PWD}|/test/home|$_zacrs_file_option_key|git add:foo%bar baz|" \
     'git add:foo%bar baz' \
@@ -174,6 +174,12 @@ assert_snapshot \
 # Tab passes the fields as arguments, which cannot carry these.
 assert_snapshot '' "git add ${(l:20000::x:):-}" 'a line too long for an argument sends no snapshot'
 assert_snapshot '' $'git add a\0b' 'a line with a NUL sends no snapshot'
+(
+    HOME=$'/test/ho\0me' LBUFFER='git add '
+    _zacrs_current_context_key
+    [[ -z "$REPLY" ]] || { print -u2 -r -- 'not ok: a home with a NUL sent a snapshot'; exit 1; }
+    print -r -- 'ok: a home with a NUL sends no snapshot'
+) || (( ++failures ))
 _zacrs_daemon_snapshot=0
 assert_snapshot '' 'git add ' 'a daemon that does not read snapshots gets none'
 
