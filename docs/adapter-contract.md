@@ -74,7 +74,11 @@ each reason.
 5. **Every request gets a reply line.** A daemon that cannot serve a request
    says so; it does not close the connection silently.
 6. **Unknown tokens are ignored; new replies are opt-in.** A sender states
-   which replies it understands. The handshake names capabilities.
+   which replies it understands. The handshake names capabilities. A request
+   whose body has a structured part says so in its verb, not in a token, so
+   that a receiver that does not know the part refuses it instead of reading
+   the part as something else. A part revised under the same verb gets no such
+   protection: a receiver with the older revision reads it its own way.
 7. **No shell code crosses the boundary.** The engine never returns text for the
    adapter to evaluate, and the adapter never evaluates candidate text.
 8. **Results are tied to the snapshot they were computed for.** The snapshot is
@@ -155,9 +159,11 @@ lack candidates.
 | `WrongDeclaration` | As `Rule8`, and a source may wrongly declare its set independent of the prefix | Violated: a reused set lacks candidates |
 
 Each part of rule 8 is therefore needed, and together they are enough, within
-the model. `sh docs/design/adapter-contract-spec/check.sh` runs all seven and
-compares them with this table. It needs `tlc`. CI runs it with the latest TLC
-release when the specification or this page changes.
+the model. `sh docs/design/adapter-contract-spec/check.sh` runs every
+configuration on this page and checks that each holds, or breaks the property
+its row names. It needs `tlc`.
+CI runs it with the latest TLC release when a specification or this page
+changes.
 
 What the results rest on:
 
@@ -171,6 +177,73 @@ What the results rest on:
   `WrongDeclaration` shows what follows when it is given wrongly.
 - Nothing ties the specification's actions to the Rust or Zsh sources. It checks
   the design, not the code.
+
+### Versions that differ
+
+[`design/adapter-contract-spec/WireVersions.tla`](design/adapter-contract-spec/WireVersions.tla)
+checks rule 6 where the adapter, the binary on disk and the running daemon are
+of different versions. A version understands the structured body parts
+introduced up to it (the file query, then the snapshot, then one more that
+stands for the next). Installing a binary does not restart the daemon. The
+adapter decides what a request carries, may have a request fail and ask the
+daemon again, and then sends. TLC explores four versions of each, in every
+combination the configuration allows.
+
+"Older binaries appear" means a downgrade, or a second installation: shells
+that use different binaries share the socket and any of them may start the
+daemon, so the daemon can be older or newer than the binary a shell finds.
+
+| Configuration | Older binaries appear | Result |
+|---|---|---|
+| `WireUpgrades` | No | Holds (1,710 states), and says little: what the adapter knows is then never more than the daemon and the binary understand, so nothing is refused. It is the control for the rows below |
+| `WireDowngrade` | Yes | Holds (18,432 states): a daemon turns a request away for a part it lacks only if it changed after the handshake. Requests are turned away in this configuration, so the property is not empty |
+| `WireStalePlan` | Yes, and a request is held to what the daemon named only when it is decided | Violated: a request fails, the adapter asks again and an older daemon answers, and the request decided before still carries the part |
+| `WireNoCapability` | No, and the adapter sends whatever it knows how to | Violated: a daemon that has not changed since the handshake turns the request away |
+| `WireTokens` | Yes, and a body part is announced by a token on a plain verb | Violated: a daemon restarted from an older binary ignores the token and takes the body for one without the part |
+| `WireTokensUpgrades` | No, with tokens | Holds (1,710 states): tokens go wrong only when a daemon can be older than the adapter believes |
+| `WireDowngradeTab` | Yes | Violated: the binary on disk rejects arguments named in a handshake since which neither it nor the daemon has changed |
+| `WireAsksClient` | Yes, and the adapter also asks the binary what it understands | Holds (9,728 states). The code does not do this |
+
+What follows from the results, within the model:
+
+- A request has to be held to what the daemon named at the moment it is sent.
+  That is enough: deciding by the capability as well changes no result. Looking
+  only when the request is decided is not enough (`WireStalePlan`). The code
+  did that for the snapshot in the automatic popup until a review of this model
+  found it; file queries were already checked when sent.
+- Announcing a part by the verb is needed when a daemon can be older than the
+  adapter believes. That no daemon reads one part as another with verbs is how
+  the model defines misreading, not something it finds: it does not model the
+  order of the parts, a part revised under the same verb, or what the daemon
+  does with a body it has misread. In the code an older daemon would take the
+  part for the filter.
+- `WireDowngradeTab` is a limit of the code today. The capability comes from
+  the daemon's handshake, but Tab hands the values to the binary on disk as
+  arguments. `WireAsksClient` holds because the adapter then knows no more than
+  the binary understands.
+
+What the code does around that limit, from reading it: when Tab passes an
+argument the binary does not know, the binary exits with a usage error, the
+adapter forgets what the daemon understands, and Tab runs the binary again
+without a daemon. That second run leaves out the snapshot and the arguments
+that only a daemon session uses, and keeps the file arguments, so it works only
+if the snapshot was the one thing the binary did not know; otherwise Tab is
+left to the shell's own completion. Tab passes such an argument only when it
+has one to send: a snapshot has conditions of its own (see "Where the code
+differs today"), and file arguments need a file query. The model shows a single
+rejection; it checks no liveness, so whether the rejection recurs, which
+depends on a later redraw asking the daemon again, is outside it.
+[`configuration.md`](configuration.md) requires an install or a switch of
+binaries to run `daemon stop`. That avoids the state after a downgrade, not
+with a second installation, which shares the per-user socket.
+
+Not modelled: what a body contains and the order of its parts; a part revised
+under the same verb; refusals for other reasons, such as a malformed or
+oversized body; capabilities as independent flags (the model orders them); the
+`render` subcommand's binary protocol, which has no handshake; abbreviation
+requests; replies and which of them a sender has opted into; and whether every
+path in the daemon sends a reply (rule 5), which is a property of the code. No
+liveness is checked.
 
 ## Other shells
 
@@ -211,6 +284,8 @@ found by reading and not confirmed by running.
 | 4 | A filter containing a line break, and a file request to a daemon without `filesystem=2`, go to the subprocess, where nothing is cached or reused | read |
 | 4 | Terminal size comes from `COLUMNS`/`LINES` on the socket and from the terminal on the subprocess | read |
 | 5 | A popup session the daemon ends on a read error, a truncated key or its 60 s idle timeout closes with no final line | read |
+| 6 | What the daemon said about abbreviation requests is read when the adapter starts and is not forgotten when a popup request fails, so such a request can rest on a handshake with a daemon that has since been replaced | read |
+| 6 | A daemon with the first revision of the file query knows the `render-files` verb and reads a request by its own revision, ignoring newer flags, if it takes the place of a newer daemon between the handshake and the request | read |
 | Budgets | The cursor position is asked of the terminal on every changed key that draws | confirmed |
 | Budgets | At an argument position where native completion finds nothing and no file request is valid, each changed key starts a subshell for a command-table gather that can only return something at command position | read |
 | — | A candidate sent as the bare line `END`, with no columns after it, is the end of the candidate list. The Zsh adapter sends columns with every candidate, but joins candidates with line breaks without checking their text for one, so a match containing a line `END` still ends the list | read |
