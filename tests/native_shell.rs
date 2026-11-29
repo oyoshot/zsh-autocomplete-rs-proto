@@ -505,6 +505,11 @@ fn zsh_adapter_creates_no_undeclared_globals_and_leaves_reply_alone() {
 }
 
 #[test]
+fn zsh_daemon_started_for_an_older_cli_keeps_its_capabilities() {
+    run_popup_script(include_str!("support/popup_old_cli_handshake.zsh"), &[]);
+}
+
+#[test]
 fn shell_timeout_is_bounded() {
     let start = Instant::now();
     let (_, timed_out) = run_shell(

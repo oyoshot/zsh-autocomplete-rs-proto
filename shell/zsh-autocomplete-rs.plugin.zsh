@@ -260,8 +260,9 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         return 1
     }
 
+    # Leaves the daemon's handshake in the caller's REPLY, so it must not
+    # declare one of its own.
     _zacrs_ensure_daemon() {
-        local REPLY
         # Already confirmed available this session
         (( _zacrs_daemon_available )) && return 0
         if _zacrs_ping_daemon; then
