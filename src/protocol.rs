@@ -1932,19 +1932,34 @@ mod tests {
                 &snapshot.after_cursor,
             ])
         }
+        let check = |left: &Snapshot, right: &Snapshot| {
+            assert_eq!(left.cache_key().is_some(), position(left).is_some());
+            if let (Some(left_key), Some(right_key)) = (left.cache_key(), right.cache_key()) {
+                assert_eq!(
+                    left_key == right_key,
+                    position(left) == position(right),
+                    "{left:?} {right:?}"
+                );
+            }
+        };
         bolero::check!()
-            .with_type::<(SnapshotFields, SnapshotFields)>()
+            .with_type::<(SnapshotFields, SnapshotFields, u8, u8, u8)>()
             .cloned()
-            .for_each(|(left, right)| {
+            .for_each(|(left, right, from, to, count)| {
                 let (left, right) = (squeeze(left), squeeze(right));
-                assert_eq!(left.cache_key().is_some(), position(&left).is_some());
-                if let (Some(left_key), Some(right_key)) = (left.cache_key(), right.cache_key()) {
-                    assert_eq!(
-                        left_key == right_key,
-                        position(&left) == position(&right),
-                        "{left:?} {right:?}"
-                    );
-                }
+                check(&left, &right);
+
+                // The same bytes with a boundary moved: the end of one field
+                // becomes the start of another.
+                let mut fields = left.fields().map(<[u8]>::to_vec);
+                let (from, to) = (
+                    usize::from(from) % Snapshot::FIELDS,
+                    usize::from(to) % Snapshot::FIELDS,
+                );
+                let keep = fields[from].len().saturating_sub(usize::from(count) % 4);
+                let moved = fields[from].split_off(keep);
+                fields[to].splice(0..0, moved);
+                check(&left, &Snapshot::from_fields(fields));
             });
     }
 
