@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795919800514,
+  "lastUpdate": 1795920443096,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -28906,6 +28906,282 @@ window.BENCHMARK_DATA = {
           {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 714,
+            "range": "± 2",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b0e534a2e54ca2f6e5bac037a88a160182353df7",
+          "message": "fix(ui): keep truncated candidates within their width (#225)\n\n* fix(ui): keep truncated candidates within their width\n\n`truncate_to_width` counted columns character by character, but the\nlayout measures the whole string, and a string can be wider than its\ncharacters: an emoji presentation sequence such as `❤` with U+FE0F takes\ntwo columns, while each character counts one or none. A description of\nsuch hearts came back wider than the columns left for it, the gap before\nit underflowed, and the panic took down the daemon, which renders on its\nmain thread. A 30-column terminal was enough.\n\nAfter cutting, the result is now measured as a string and shortened one\ncharacter at a time, each with the zero-width characters after it, until\nit fits. A joiner left before the ellipsis is dropped, so a cut inside an\nemoji ZWJ sequence does not join the ellipsis to the last emoji. Control\ncharacters count as one column, as the string width counts them.\n\nText that fits takes the same path as before; the shortening is kept out\nof line so that this path stays as fast. In `text_processing_bench`,\ntruncating text that does not fit takes about 2-10 ns longer.\n\nProperty tests check that truncation stays within the width and that a\ncandidate row fills it exactly. The popup row test now also covers emoji\ndescriptions at several widths.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(fuzzy): check the numeric order on every short string\n\n`sort_by` may panic when its comparison is not a total order, and the\nnumeric text order was only checked for antisymmetry on eleven strings.\nCheck every string of up to four characters drawn from characters\nbefore, among and after the digits, including multibyte ones: sorted,\neach is below every later one from either side.\n\nA Kani proof of this order ran out of memory even for strings of two\nbytes, so the proof harness section now names string loops inside\nanother loop as too large to check.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T11:38:19+09:00",
+          "tree_id": "a54ff837289b34b93b030be129c0279a81f6bbd5",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/b0e534a2e54ca2f6e5bac037a88a160182353df7"
+        },
+        "date": 1795920442678,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 5415,
+            "range": "± 23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 60648,
+            "range": "± 241",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 789022,
+            "range": "± 5674",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 203569,
+            "range": "± 6318",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 91833,
+            "range": "± 331",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 61879,
+            "range": "± 286",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 20615,
+            "range": "± 1026",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 20292,
+            "range": "± 79",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 24127,
+            "range": "± 105",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 164325,
+            "range": "± 807",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 165280,
+            "range": "± 908",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 167398,
+            "range": "± 1250",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 170457,
+            "range": "± 962",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 15235,
+            "range": "± 79",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 164614,
+            "range": "± 1025",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 1816516,
+            "range": "± 13645",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 127841,
+            "range": "± 753",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 95521,
+            "range": "± 4759",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 609978,
+            "range": "± 6504",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 242439,
+            "range": "± 1789",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 248123,
+            "range": "± 1526",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 76920,
+            "range": "± 156226",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 126397,
+            "range": "± 1494",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 552851,
+            "range": "± 5370",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 327112,
+            "range": "± 2647",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 425,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 108,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 81,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 24,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 81,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 30,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 40,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 43,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 305937,
+            "range": "± 5395",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 210758,
+            "range": "± 1508",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 95,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 669,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 5967,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 482,
             "range": "± 2",
             "unit": "ns/iter"
           }
