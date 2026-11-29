@@ -8,6 +8,7 @@ cat > "$HOME/old-binary" <<'SH'
 for argument do
     case "$argument" in
         --filesystem-*)
+            : > "$HOME/rejected"
             echo "error: unexpected argument '$argument' found" >&2
             echo "Usage: zsh-autocomplete-rs render [OPTIONS]" >&2
             exit 2
@@ -55,6 +56,9 @@ wait_file probe '1:ls zzzq'
 send_keys $'\x19'
 wait_file probe '2:ls zzzq'
 drain_pty
+# Without this the check below would pass for an adapter that never ran the
+# binary at all.
+[[ -e "$HOME/rejected" ]] || fail 'the adapter did not ask the binary for file candidates'
 [[ "$pty_output" != *'unexpected argument'* && "$pty_output" != *Usage:* ]] \
     || fail 'the binary'"'"'s usage error reached the terminal'
 print -r -- 'ok: an older binary that rejects file arguments prints nothing on the edit line'

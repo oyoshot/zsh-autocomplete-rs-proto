@@ -8,7 +8,7 @@ _zacrs_gather() {
     local lbuffer="$1"
     local prefix="${lbuffer##* }"
     # 空バッファ（コマンド未入力）のみスキップ
-    if [[ -z "$prefix" && ! "$lbuffer" =~ [^[:space:]] ]]; then
+    if [[ -z "$prefix" && "$lbuffer" != *[^[:space:]]* ]]; then
         return
     fi
 
