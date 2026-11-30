@@ -23,8 +23,9 @@
 (* A pass that was put off is resumed by the borrowed insertion widget        *)
 (* (_zacrs_deferred_self_insert), on the last key typed ahead, if that key    *)
 (* is an insertion and the widget is still borrowed. A resize that Zsh        *)
-(* reports while a popup is up (TRAPWINCH) forgets the popup and the text;    *)
-(* with no popup up it changes nothing.                                       *)
+(* reports (TRAPWINCH) forgets the popup and the text and runs the hook.      *)
+(* With ResizeAsks FALSE it is as the code was: only a popup on the screen    *)
+(* was forgotten, and no hook ran.                                            *)
 (*                                                                            *)
 (* Forgetting stores the empty text, as the code does, so an empty line       *)
 (* after forgetting counts as unchanged.                                      *)
@@ -32,8 +33,8 @@
 (* Assumed of Zsh: with HookSkips = "never", the redraw hook runs after       *)
 (* every key, the last of a burst included; "borrowed" lets Zsh skip it       *)
 (* after a key while the insertion widget is borrowed; "any", after any key.  *)
-(* A resize runs no hook. Borrowing the insertion widget succeeds when        *)
-(* Borrows is TRUE and is never tried when it is FALSE.                       *)
+(* Zsh runs no redraw hook of its own after a resize. Borrowing the insertion *)
+(* widget succeeds when Borrows is TRUE and is never tried when it is FALSE.  *)
 (*                                                                            *)
 (* The property is an invariant of the states where the shell waits, not a    *)
 (* temporal property: that the shell comes to wait, which needs every         *)
@@ -58,7 +59,8 @@ CONSTANTS
     HookSkips,            \* "never", "borrowed" or "any"
     OnlyInsertions,       \* every key is an insertion
     Borrows,              \* putting a pass off borrows the insertion widget
-    Resizes               \* "no", "grows" (from too small) or "fitting"
+    Resizes,              \* "no", "grows" (from too small) or "fitting"
+    ResizeAsks            \* a resize runs the hook
 
 VARIABLES
     text,       \* before the cursor; 0 is nothing but spaces
@@ -141,15 +143,19 @@ Finish ==
              \/ standing' = None /\ UNCHANGED borrowed
     /\ UNCHANGED <<text, pending, hookDue, small>>
 
-\* The terminal changes size while the shell waits. A popup on the screen is
-\* erased by Zsh and forgotten by the adapter; with none, nothing changes.
+\* The terminal changes size while the shell waits. Zsh erases a popup on the
+\* screen. The adapter forgets it and the text and runs the hook; before, it
+\* forgot only a popup that was up and ran nothing.
 Resize ==
     /\ Resizes # "no" /\ ~gathering /\ ~hookDue
     /\ Resizes = "grows" => small
     /\ small' = FALSE
-    /\ \/ standing # None /\ standing' = None /\ done' = Forgotten
-       \/ UNCHANGED <<standing, done>>
-    /\ UNCHANGED <<text, pending, gathering, hookDue, borrowed>>
+    /\ IF ResizeAsks
+       THEN standing' = None /\ done' = Forgotten /\ hookDue' = TRUE
+       ELSE /\ UNCHANGED hookDue
+            /\ \/ standing # None /\ standing' = None /\ done' = Forgotten
+               \/ UNCHANGED <<standing, done>>
+    /\ UNCHANGED <<text, pending, gathering, borrowed>>
 
 Next == Arrive \/ Handle \/ Hook \/ Finish \/ Resize
 

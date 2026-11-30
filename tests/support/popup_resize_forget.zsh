@@ -35,6 +35,16 @@ case "$ZACRS_TEST_CASE" in
         send_keys ls
         wait_output 'the automatic popup' '┌' '┘' $'\e8\e[8A'
         ;;
+    grows)
+        # Too small for a popup: the line is typed and nothing is drawn.
+        stty rows 3 < "$(<"$HOME/tty")"
+        wait_output 'the line redrawn by Zsh in the small terminal' $'\e[J> '
+        pty_output=''
+        send_keys ls
+        wait_output 'the typed line' 'ls'
+        settle
+        assert_no_popup 'in a terminal too small for one'
+        ;;
     *)
         send_keys ls
         wait_output 'the automatic popup' '┌' '┘'
@@ -58,45 +68,50 @@ if [[ "$ZACRS_TEST_CASE" == unchanged ]]; then
 fi
 
 # On a resize, Zsh redraws the line and erases from its prompt to the bottom
-# of the screen, the popup with it. The plugin then draws nothing: no popup,
-# and no clears of the popup's old rows, which may now show other lines.
+# of the screen, the popup with it. The plugin then asks again, with no key
+# pressed, and draws the popup where the terminal now reports the cursor. It
+# clears none of the popup's old rows, which may now show other lines.
 pty_output=''
 case "$ZACRS_TEST_CASE" in
-    moved) stty rows 30 < "$(<"$HOME/tty")" ;;
+    moved)
+        # The taller terminal pulls 4 lines of scrollback in above the line:
+        # the cursor is then on row 6, and rows 3 to 14 show other lines.
+        dsr_row=6
+        stty rows 30 < "$(<"$HOME/tty")"
+        ;;
     narrow) stty cols 80 < "$(<"$HOME/tty")" ;;
-    shrink) stty rows 10 < "$(<"$HOME/tty")" ;;
+    shrink)
+        # In 10 rows the cursor is on the last row, 10.
+        dsr_row=10
+        stty rows 10 < "$(<"$HOME/tty")"
+        ;;
+    grows) stty rows 24 < "$(<"$HOME/tty")" ;;
 esac
 wait_output 'the line redrawn by Zsh' $'\e[J> ls'
-settle
-[[ "$pty_output" != *'┌'* ]] || fail 'drew the popup in the resize trap'
-[[ "$pty_output" != *$';1H\e[2K'* ]] || fail 'cleared rows in the resize trap'
-
-# The next key, even one that does not edit the line, draws the popup again
-# where the terminal reports the cursor.
-pty_output=''
+wait_output 'the end of the popup drawn after the resize' '┌' '┘' $'\e[?2026l'
+typeset after_redraw="${pty_output##*$'\e[J> ls'}"
+[[ "$after_redraw" == *'┌'*'┘'* ]] || fail 'drew the popup before Zsh redrew the line'
+[[ "$pty_output" != *$';1H\e[2K'* ]] || fail 'cleared rows the popup had left'
 case "$ZACRS_TEST_CASE" in
-    narrow)
-        send_keys $'\x19'
-        wait_output 'the popup redrawn by the next key' $'\e[3;' '┌' '┘'
+    narrow|grows)
+        [[ "$after_redraw" == *$'\e[3;'*'┌'* ]] || fail 'drew the popup away from the line'
         ;;
     moved)
-        # The taller terminal pulled 4 lines of scrollback in above the line:
-        # the cursor is now on row 6, and rows 3 to 14 show other lines.
-        dsr_row=6
-        send_keys $'\x19'
-        wait_output 'the popup redrawn below the moved cursor' $'\e[7;' '┌' '┘'
-        [[ "$pty_output" != *$'\e[3;'* ]] || fail 'drew on the rows the popup left'
+        [[ "$after_redraw" == *$'\e[7;'*'┌'* ]] || fail 'drew the popup away from the moved cursor'
+        [[ "$after_redraw" != *$'\e[3;'* ]] || fail 'drew on the rows the popup left'
         ;;
     shrink)
-        # In 10 rows the cursor is on the last row, 10. The redraw shows
-        # max_visible = 7 of the 10 candidates, 9 rows with the border, so
-        # the cursor goes up by 9.
-        dsr_row=10
-        send_keys $'\x19'
-        wait_output 'the end of the redraw' '┌' '┘' $'\e[?2026l'
+        # The redraw shows max_visible = 7 of the 10 candidates, 9 rows with
+        # the border, so the cursor goes up by 9.
         [[ "${pty_output##*'┘'}" == *$'\e8\e[9A'* ]] ||
             fail "the redraw moved the cursor to the wrong row: ${(qqq)${pty_output##*'┘'}}"
         ;;
 esac
 
-print -r -- "ok: a resize leaves the popup to the next key ($ZACRS_TEST_CASE)"
+# A key that does not edit the line then finds nothing to do.
+pty_output=''
+send_keys $'\x19'
+settle
+[[ "$pty_output" != *'┌'* ]] || fail 'drew the popup a second time for the same line'
+
+print -r -- "ok: a resize draws the popup again with no key pressed ($ZACRS_TEST_CASE)"

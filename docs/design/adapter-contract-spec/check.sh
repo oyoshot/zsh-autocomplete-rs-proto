@@ -60,7 +60,9 @@ Asking AsksBeforeFix AtRest
 Asking AsksHookSkipped AtRest
 Asking AsksBorrowedSkipped AtRest
 Asking AsksBorrowedSkippedInsertions holds
-Asking AsksGrows AtRest
-Asking AsksResized AtRest
+Asking AsksGrows holds
+Asking AsksResized holds
+Asking AsksGrowsBeforeFix AtRest
+Asking AsksResizedBeforeFix AtRest
 CONFIGS
 exit $status

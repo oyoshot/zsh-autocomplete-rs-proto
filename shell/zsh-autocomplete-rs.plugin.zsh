@@ -55,6 +55,8 @@ typeset -g _zacrs_popup_height=0
 typeset -g _zacrs_popup_cursor_row=0
 # The terminal size the popup on screen was drawn for.
 typeset -gi _zacrs_popup_lines=0 _zacrs_popup_columns=0
+# The terminal size at the last resize the adapter was told of.
+typeset -gi _zacrs_winch_lines=${LINES:-0} _zacrs_winch_columns=${COLUMNS:-0}
 typeset -gi _zacrs_last_render_cursor_col=0
 typeset -gi _zacrs_chain_retry=0
 typeset -g _zacrs_daemon_available=0
@@ -1368,17 +1370,22 @@ _zacrs_send_break() {
 
 TRAPWINCH() {
     # A popup session resizes its own popup.
-    (( _zacrs_popup_session_active || ! _zacrs_popup_visible )) && return 0
+    (( _zacrs_popup_session_active )) && return 0
     # A SIGWINCH without a new size (a multiplexer attaching, for one) makes
-    # Zsh redraw nothing, and the popup is still where it was recorded.
-    (( LINES == _zacrs_popup_lines && COLUMNS == _zacrs_popup_columns )) && return 0
+    # Zsh redraw nothing, and what is on the screen stands.
+    (( LINES == _zacrs_winch_lines && COLUMNS == _zacrs_winch_columns )) && return 0
+    _zacrs_winch_lines=$LINES
+    _zacrs_winch_columns=$COLUMNS
     # Before this trap runs, Zsh redraws the line and erases everything from
-    # its prompt to the bottom of the screen, the popup with it. The popup's
+    # its prompt to the bottom of the screen, a popup with it. The popup's
     # old rows may now show other lines: a terminal can move its content on
-    # resize. So erase nothing and draw nothing here; forget the popup, and
-    # let the next key draw it again where the terminal reports the cursor.
+    # resize. So erase nothing; forget the popup and the line.
     _zacrs_finish_popup_session
     _zacrs_prev_lbuffer=""
+    # What the screen held was the answer for the old size, a popup or none.
+    # Ask again, and draw where the terminal now reports the cursor.
+    zle && zle _zacrs_line_pre_redraw
+    return 0
 }
 
 # === Register widgets and keybindings ===
