@@ -523,6 +523,16 @@ fn zsh_command_tables_answer_at_the_command_position_the_engine_is_told() {
 }
 
 #[test]
+fn zsh_command_tables_offer_names_begun_or_near_and_leave_tab_to_zsh_otherwise() {
+    for daemon in ["1", "0"] {
+        run_popup_script(
+            include_str!("support/popup_command_names.zsh"),
+            &[("ZACRS_TEST_DAEMON", daemon)],
+        );
+    }
+}
+
+#[test]
 fn zsh_burst_of_keys_ends_with_a_pass_for_the_final_text() {
     run_popup_script(include_str!("support/popup_burst_settles.zsh"), &[]);
 }

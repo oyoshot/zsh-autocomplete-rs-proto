@@ -956,10 +956,14 @@ _zacrs_fallback_candidates() {
         prefix_len=${#_zacrs_filesystem_prefix}
         return 1
     fi
-    candidates_str="$(_zacrs_gather "$LBUFFER")"
+    # The tables are searched for a word that has been started, in command
+    # position. The word is a pattern here, as it is to the shell.
+    local word="${LBUFFER##* }"
+    [[ -n "$word" ]] && _zacrs_is_cmd_pos "$LBUFFER" "$word" || return 1
+    _zacrs_command_names "${word}*" ""
     [[ -n "$candidates_str" ]] || return 1
-    prefix="${LBUFFER##* }"
-    prefix_len=${#prefix}
+    prefix="$word"
+    prefix_len=${#word}
 }
 
 # Collect candidates for the word at the cursor, for the automatic popup and
@@ -998,7 +1002,9 @@ _zacrs_collect_candidates() {
     [[ -n "$candidates_str" ]] || _zacrs_fallback_candidates || :
     if [[ -z "$candidates_str" && ${#prefix} -ge 3 && "$prefix" != */* ]] \
         && _zacrs_is_cmd_pos "$LBUFFER" "$prefix"; then
-        candidates_str="$(_zacrs_gather_command_rescue "$prefix")"
+        # Names that share the word's first character, marked for the engine
+        # to match by typo.
+        _zacrs_command_names "${(b)prefix[1]}*" _rescue
     fi
 }
 

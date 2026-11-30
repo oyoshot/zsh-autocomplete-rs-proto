@@ -4,6 +4,7 @@ stty rows 24 cols 100
 zmodload zsh/zle
 autoload -Uz add-zle-hook-widget
 gizmo() { : }
+alias gizal=true
 source "$ZACRS_PLUGIN"
 # Native completion finds nothing, so the shell's command tables are asked.
 # It may still say which word it was completing.
@@ -25,7 +26,10 @@ _test_collect() {
     local -a found
     BUFFER="$2"; CURSOR=${#BUFFER}
     _test_native_word="${3:-}"
+    setopt local_options
+    (( ${4:-0} )) && setopt sh_word_split glob_subst
     _zacrs_collect_candidates
+    unsetopt sh_word_split glob_subst
     # The source of the entry for the function defined above, if any.
     found=( ${${(M)${(f)candidates_str}:#gizmo$'\t'*}##*$'\t'} )
     print -r -- "$1:${(j:,:)found}" >> "$HOME/collected"
@@ -51,6 +55,20 @@ _test_cases() {
     _test_collect open-quote '"gizmx' gizmx
     _test_collect closed-quote '"gizmx"' gizmx
     _test_collect closed-quote-after-and 'ls && "gizmx"' gizmx
+    # The user's options do not change what the tables give.
+    _test_collect misspelt-with-options 'gizmx' '' 1
+    _test_collect first-word-with-options 'giz' '' 1
+    # Each table's rows, as the engine reads them: text, description, kind.
+    local prefix='' prefix_len=0 candidates_str=''
+    BUFFER='giza'; CURSOR=4; _test_native_word=''
+    _zacrs_collect_candidates
+    print -r -- "$candidates_str" > "$HOME/alias-rows"
+    BUFFER='prin'; CURSOR=4
+    _zacrs_collect_candidates
+    print -r -- "$candidates_str" > "$HOME/builtin-rows"
+    BUFFER='zs'; CURSOR=2
+    _zacrs_collect_candidates
+    print -r -- "$candidates_str" > "$HOME/command-rows"
     BUFFER=''
     print -r -- done > "$HOME/done"
 }
@@ -91,8 +109,18 @@ assigned-value:
 misspelt-native-word:function_rescue
 open-quote:
 closed-quote:
-closed-quote-after-and:'
+closed-quote-after-and:
+misspelt-with-options:function_rescue
+first-word-with-options:function'
 [[ "$(<"$HOME/collected")" == "$expected" ]] ||
     fail "command tables answered at other positions: ${(qqq)$(<"$HOME/collected")}"
+
+typeset tab=$'\t'
+[[ "$(<"$HOME/alias-rows")" == "gizal${tab}alias${tab}alias" ]] ||
+    fail "alias rows: ${(qqq)$(<"$HOME/alias-rows")}"
+[[ $'\n'"$(<"$HOME/builtin-rows")"$'\n' == *$'\n'"print${tab}builtin${tab}builtin"$'\n'* ]] ||
+    fail "builtin rows: ${(qqq)$(<"$HOME/builtin-rows")}"
+[[ $'\n'"$(<"$HOME/command-rows")"$'\n' == *$'\n'"zsh${tab}command${tab}command"$'\n'* ]] ||
+    fail "command rows: ${(qqq)$(<"$HOME/command-rows")}"
 
 print -r -- 'ok: the command tables answer where the engine is told the command position is'

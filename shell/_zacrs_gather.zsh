@@ -1,60 +1,29 @@
 # zsh-autocomplete-rs: candidate gathering (fallback)
 #
-# Fallback candidate source when compsys (_zacrs_compsys) returns no results.
-# Uses command/alias/builtin/function tables; Rust owns filesystem fallback.
-# Format: text\tdescription\tkind
+# Fallback candidate sources when compsys (_zacrs_compsys) returns no results:
+# the command/alias/builtin/function tables here, and the facts of a file
+# query, which Rust answers.
 
-_zacrs_gather() {
-    local lbuffer="$1"
-    local prefix="${lbuffer##* }"
-    # The tables are searched for a word that has been started, in command
-    # position.
-    local is_first_word=0
-    [[ -n "$prefix" ]] && _zacrs_is_cmd_pos "$lbuffer" "$prefix" && is_first_word=1
-
-    # Command-position candidates
-    if (( is_first_word )); then
-        local cmd
-        for cmd in ${(k)commands[(I)${prefix}*]}; do
-            printf '%s\tcommand\tcommand\n' "$cmd"
-        done
-        for cmd in ${(k)aliases[(I)${prefix}*]}; do
-            printf '%s\talias\talias\n' "$cmd"
-        done
-        for cmd in ${(k)builtins[(I)${prefix}*]}; do
-            printf '%s\tbuiltin\tbuiltin\n' "$cmd"
-        done
-        for cmd in ${(k)functions[(I)${prefix}*]}; do
-            # Skip internal/private functions
-            [[ "$cmd" == _* ]] && continue
-            printf '%s\tfunction\tfunction\n' "$cmd"
-        done
-    fi
-}
-
-_zacrs_gather_command_rescue() {
-    local prefix="$1"
-    [[ ${#prefix} -lt 3 || "$prefix" == */* ]] && return
-
-    local initial="${prefix[1]}"
-    local name
-    for name in ${(k)commands}; do
-        [[ "${name[1]}" == "$initial" ]] || continue
-        printf '%s\tcommand\tcommand_rescue\n' "$name"
-    done
-    for name in ${(k)aliases}; do
-        [[ "${name[1]}" == "$initial" ]] || continue
-        printf '%s\talias\talias_rescue\n' "$name"
-    done
-    for name in ${(k)builtins}; do
-        [[ "${name[1]}" == "$initial" ]] || continue
-        printf '%s\tbuiltin\tbuiltin_rescue\n' "$name"
-    done
-    for name in ${(k)functions}; do
-        [[ "$name" == _* ]] && continue
-        [[ "${name[1]}" == "$initial" ]] || continue
-        printf '%s\tfunction\tfunction_rescue\n' "$name"
-    done
+# Set the caller's candidates_str to the names in the shell's command tables
+# that match the pattern $1, one "text\tdescription\tkind" line each, with $2
+# appended to the kind. Read in this shell: a subshell per key costs more than
+# the tables do.
+_zacrs_command_names() {
+    # With SH_WORD_SPLIT an empty table would still give a row, and with
+    # GLOB_SUBST a name with a glob character would be expanded as a pattern,
+    # which here, outside a subshell, would end the caller on no match.
+    setopt local_options no_sh_word_split no_glob_subst
+    local -a names lines
+    names=( ${(k)commands[(I)$1]} )
+    lines+=( ${^names}$'\tcommand\tcommand'$2 )
+    names=( ${(k)aliases[(I)$1]} )
+    lines+=( ${^names}$'\talias\talias'$2 )
+    names=( ${(k)builtins[(I)$1]} )
+    lines+=( ${^names}$'\tbuiltin\tbuiltin'$2 )
+    # Functions that start with an underscore are internal.
+    names=( ${${(k)functions[(I)$1]}:#_*} )
+    lines+=( ${^names}$'\tfunction\tfunction'$2 )
+    candidates_str="${(pj:\n:)lines}"
 }
 
 # Verify the native word-end facts captured before providers could call compset.

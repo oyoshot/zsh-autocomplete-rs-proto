@@ -380,7 +380,6 @@ found by reading and not confirmed by running.
 | 9 | When Enter expands an abbreviation and editing continues, the adapter clears the popup and remembers the expanded line as handled, so nothing is asked about it | read |
 | 9 | When a terminal too small for a popup grows, the redraw hook asks nothing until something it compares changes: it compares the line, the cursor and the lookup environment, not the size | read |
 | Budgets | The cursor position is asked of the terminal on every changed key that draws | confirmed |
-| Budgets | At an argument position where native completion finds nothing and no file request is valid, each changed key starts a subshell for a command-table gather that can only return something at command position | read |
 | — | A candidate sent as the bare line `END`, with no columns after it, is the end of the candidate list. The Zsh adapter sends columns with every candidate, but joins candidates with line breaks without checking their text for one, so a match containing a line `END` still ends the list | read |
 
 The last row is a limit of the framing, not a design gap.

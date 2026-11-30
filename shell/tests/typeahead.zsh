@@ -35,9 +35,6 @@ _zacrs_compsys() {
 # The plugin registers this widget with _zacrs_compsys_func. Defining a shell
 # function alone does not replace that registration.
 zle -N _zacrs_compsys
-_zacrs_gather() {
-    print -r -- $'"'"'abcdef\tcommand\nabcdefg\tcommand'"'"'
-}
 _zacrs_should_render_candidates() { return 0 }
 _zacrs_render() {
     print -r -- "render:$LBUFFER" >> "$ZACRS_TYPEAHEAD_MARKER"
