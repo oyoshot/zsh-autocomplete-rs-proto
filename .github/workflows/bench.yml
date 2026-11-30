@@ -1,15 +1,13 @@
 name: Benchmark
 
-# Only what the two tracked benchmarks build from. Not a required check, so
-# skipping it does not hold a pull request. Keep in step with the bench list.
+# Only what the tracked benchmarks build from. Not a required check, so
+# skipping it does not hold a pull request.
 on:
   push:
     branches: [main]
     paths:
       - src/**
-      - benches/fuzzy_bench.rs
-      - benches/text_processing_bench.rs
-      - benches/helpers/**
+      - benches/**
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/bench.yml
@@ -17,9 +15,7 @@ on:
   pull_request:
     paths:
       - src/**
-      - benches/fuzzy_bench.rs
-      - benches/text_processing_bench.rs
-      - benches/helpers/**
+      - benches/**
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/bench.yml
