@@ -168,6 +168,10 @@ _zacrs_abbreviation_request() {
     shift
     (( _zacrs_edit_transport_state > 0 )) || return 1
     (( _zacrs_daemon_available )) || { _zacrs_abbreviation_transport_failed; return 1; }
+    # A daemon that has taken the place of the one first asked may not know
+    # these requests. Send it none; the next new line asks again what the
+    # daemon then running understands.
+    (( _zacrs_daemon_edit )) || { _zacrs_edit_transport_state=-2; return 1; }
     if ! zsocket "$_zacrs_socket_path" 2>/dev/null; then
         _zacrs_abbreviation_transport_failed
         return 1

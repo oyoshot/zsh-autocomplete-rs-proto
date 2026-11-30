@@ -60,6 +60,8 @@ typeset -gi _zacrs_chain_retry=0
 typeset -g _zacrs_daemon_available=0
 typeset -gi _zacrs_daemon_filesystem=0
 typeset -gi _zacrs_daemon_snapshot=0
+# The daemon last asked understands abbreviation requests (edit_context=2).
+typeset -gi _zacrs_daemon_edit=0
 # The fields _zacrs_current_context_key last recorded.
 typeset -ga _zacrs_snapshot=()
 typeset -g _zacrs_snapshot_frame=""
@@ -137,11 +139,13 @@ _zacrs_reset_enter_selection() {
         # middle of accepting or applying a user's existing input.
         _zacrs_edit_transport_state=0
         _zacrs_daemon_available=0
-        if _zacrs_initialize_daemon; then
+        if _zacrs_initialize_daemon && (( _zacrs_daemon_edit )); then
             if (( _zacrs_edit_transport_state > 0 )) && _zacrs_abbreviation_request reset; then
                 _zacrs_enter_session_initialized=1
             fi
         else
+            # No daemon, or one that does not know these requests: ask again
+            # at the next new line.
             _zacrs_edit_transport_state=-2
         fi
     fi
@@ -239,14 +243,19 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         _zacrs_daemon_available=0
         _zacrs_daemon_filesystem=0
         _zacrs_daemon_snapshot=0
+        _zacrs_daemon_edit=0
         _zacrs_daemon_next_retry=$(( SECONDS + 1 ))
     }
 
-    _zacrs_read_filesystem_capability() {
+    # What the daemon that sent the handshake $1 understands. Every handshake
+    # is read here, so nothing rests on what an earlier daemon said.
+    _zacrs_read_capabilities() {
         _zacrs_daemon_filesystem=0
         _zacrs_daemon_snapshot=0
+        _zacrs_daemon_edit=0
         [[ " $1 " == *' filesystem=2 '* ]] && _zacrs_daemon_filesystem=1
         [[ " $1 " == *' snapshot=1 '* ]] && _zacrs_daemon_snapshot=1
+        [[ "$1" == OK* && " $1 " == *' edit_context=2 '* ]] && _zacrs_daemon_edit=1
         return 0
     }
 
@@ -275,7 +284,7 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         # Already confirmed available this session
         (( _zacrs_daemon_available )) && return 0
         if _zacrs_ping_daemon; then
-            _zacrs_read_filesystem_capability "$REPLY"
+            _zacrs_read_capabilities "$REPLY"
             _zacrs_daemon_available=1
             _zacrs_daemon_started=0
             _zacrs_daemon_next_retry=0
@@ -292,7 +301,7 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         if [[ -S "$_zacrs_socket_path" ]]; then
             _zacrs_daemon_available=1
             _zacrs_daemon_started=1
-            _zacrs_ping_daemon && _zacrs_read_filesystem_capability "$REPLY"
+            _zacrs_ping_daemon && _zacrs_read_capabilities "$REPLY"
             _zacrs_daemon_next_retry=0
             return 0
         fi
@@ -335,8 +344,8 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
                 fi
             fi
         fi
-        _zacrs_read_filesystem_capability "$handshake"
-        if [[ "$handshake" == OK* && " $handshake " == *' edit_context=2 '* ]]; then
+        _zacrs_read_capabilities "$handshake"
+        if (( _zacrs_daemon_edit )); then
             _zacrs_enter_expansion=0
             _zacrs_space_enabled=0
             [[ " $handshake " == *' enter_expansion=1 '* ]] && _zacrs_enter_expansion=1
