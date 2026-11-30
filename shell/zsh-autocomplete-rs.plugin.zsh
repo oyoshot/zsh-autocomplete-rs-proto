@@ -1141,8 +1141,22 @@ _zacrs_auto_popup() {
         # next frame to avoid flicker.
         # Just invalidate the snapshot so Tab reuse check uses fresh data.
         _zacrs_reset_popup_snapshot
+    elif (( _zacrs_popup_visible )) && [[ "$LASTWIDGET" == (.|)clear-screen ]]; then
+        # The screen is being cleared, and the popup with it, though nothing
+        # compared above changed: draw it again.
+        :
     else
         return
+    fi
+    # Zsh writes a clear only in the refresh that follows this hook. Have it
+    # written first: a popup drawn before it would go with the rest, and the
+    # cursor would be asked for where it no longer is. The popup's old rows
+    # mean nothing on the new screen; they are erased before they are
+    # forgotten, for a widget of that name that clears nothing.
+    if [[ "$LASTWIDGET" == (.|)clear-screen ]]; then
+        _zacrs_clear_popup
+        _zacrs_finish_popup_session
+        zle -R
     fi
     # No popup fits in a terminal this small, so skip the cursor query,
     # candidate gathering, IPC and the type-ahead deferral. The engine makes
