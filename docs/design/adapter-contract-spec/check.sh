@@ -53,5 +53,12 @@ WireVersions WireTokens NoMisread
 WireVersions WireTokensUpgrades holds
 WireVersions WireDowngradeTab ClientAccepts
 WireVersions WireAsksClient holds
+Asking Asks holds
+Asking AsksShows NeverShown
+Asking AsksBeforeFix Asked
+Asking AsksHookSkipped Asked
+Asking AsksPutOffSkipped Asked
+Asking AsksPutOffSkippedInsertions holds
+Asking AsksResized Asked
 CONFIGS
 exit $status

@@ -96,6 +96,14 @@ each reason.
    The adapter may also remember the last snapshot it sent, in order not to
    send the same request twice. It does not use a remembered snapshot to decide
    whether a popup or a cached set is still good; that is 8.1.
+9. **An adapter that is called on every key asks about every snapshot the
+   shell comes to rest on.** Whenever the shell waits for a key and none is
+   typed ahead, the adapter has asked about the current snapshot. It may leave
+   a request out only for a reason of transport: the snapshot is the one it
+   last asked about, or keys are typed ahead, and then the request is put off
+   until the last of them, not dropped. Whether a snapshot gets a popup is the
+   engine's decision, and its answer for a blank line or a terminal too small
+   is "Nothing".
 
 ## Not protected
 
@@ -245,6 +253,50 @@ requests; replies and which of them a sender has opted into; and whether every
 path in the daemon sends a reply (rule 5), which is a property of the code. No
 liveness is checked.
 
+### When the adapter asks
+
+[`design/adapter-contract-spec/Asking.tla`](design/adapter-contract-spec/Asking.tla)
+checks rule 9 for the automatic popup. The two specifications above check that
+nothing wrong is shown, and an adapter that never asked would satisfy both.
+This one follows the redraw hook of the Zsh adapter step by step: what it
+remembers, when it puts a pass off for typed-ahead keys, and how the borrowed
+insertion widget resumes one. TLC explores up to three keys typed ahead at any
+moment, arriving also while a request is in flight, over three texts of which
+one is the empty line. The property: whenever the shell waits for a key and
+none is typed ahead, the popup is the one for the current text, unless the
+line is empty or no popup fits the terminal.
+
+| Configuration | Differs from the code in | Result |
+|---|---|---|
+| `Asks` | Nothing | Holds (155 states) |
+| `AsksShows` | Nothing; the property is instead that no popup is ever shown | Violated, as it must be: the control that `Asks` is not satisfied by showing nothing |
+| `AsksBeforeFix` | A pass put off before it asked keeps the remembered text, as the code did | Violated: a popup is up, two keys are typed ahead, the first clears the popup and the second brings the text back, which the hook takes for unchanged |
+| `AsksHookSkipped` | Zsh may skip the redraw hook after any key; every key is an insertion | Violated after one key: nothing else asks |
+| `AsksPutOffSkipped` | Zsh may skip the hook while a pass is put off | Violated: the last key typed ahead is not an insertion, so the borrowed widget does not run |
+| `AsksPutOffSkippedInsertions` | The same, and every key is an insertion | Holds (136 states) |
+| `AsksResized` | The terminal may change size | Violated: text typed in a terminal too small is remembered, and the terminal growing asks nothing |
+
+What follows from the results, within the model:
+
+- `AsksBeforeFix` is a fault the model found in the code. A test on a
+  pseudo-terminal reproduced it, and putting a pass off now forgets the text.
+- The property rests on Zsh running the redraw hook after every key, the last
+  of a burst included. A test on a pseudo-terminal observes that on one Zsh
+  version for bursts ending in an insertion, a deletion, a cursor movement and
+  a word kill. With that, the borrowed insertion widget is not needed for the
+  property. Without it, the widget covers one case
+  (`AsksPutOffSkippedInsertions`) and leaves the others open.
+- `AsksResized` is the second row for rule 9 under "Where the code differs
+  today".
+
+The property is checked as an invariant of the states where the shell waits,
+not as a temporal property: that the shell comes to wait at all, which needs
+each request to end, is assumed. Not modelled: Tab; what the engine answers (a
+request that is made is taken to end with the popup for its text); the
+daemon's cache; a lookup environment that changes; the text after the cursor;
+and the insertion widget staying borrowed for abbreviations, which only adds
+requests.
+
 ## Other shells
 
 The two tables above name no Zsh syntax. Six throwaway adapters each drove the
@@ -286,6 +338,9 @@ found by reading and not confirmed by running.
 | 5 | A popup session the daemon ends on a read error, a truncated key or its 60 s idle timeout closes with no final line | read |
 | 6 | What the daemon said about abbreviation requests is read when the adapter starts and is not forgotten when a popup request fails, so such a request can rest on a handshake with a daemon that has since been replaced | read |
 | 6 | A daemon with the first revision of the file query knows the `render-files` verb and reads a request by its own revision, ignoring newer flags, if it takes the place of a newer daemon between the handshake and the request | read |
+| 9 | The adapter does not ask on a blank line (listed under Roles above) or in a terminal under 4 rows or 8 columns. The size test repeats the engine's `Popup::fits_terminal`, which rule 3 keeps in the engine | read |
+| 9 | When a terminal too small for a popup grows, nothing is asked until a key changes the line: the adapter compares the line and not the size | read |
+| 9 | That a request put off for typed-ahead keys is made in the end rests on Zsh running the redraw hook after the last of them. The insertion widget the adapter borrows meanwhile makes the request itself only when that key is an insertion | confirmed |
 | Budgets | The cursor position is asked of the terminal on every changed key that draws | confirmed |
 | Budgets | At an argument position where native completion finds nothing and no file request is valid, each changed key starts a subshell for a command-table gather that can only return something at command position | read |
 | — | A candidate sent as the bare line `END`, with no columns after it, is the end of the candidate list. The Zsh adapter sends columns with every candidate, but joins candidates with line breaks without checking their text for one, so a match containing a line `END` still ends the list | read |
