@@ -276,7 +276,7 @@ _zacrs_compsys_func() {
                 fi
             fi
             if (( _is_option_value )); then
-                : # この "-" / "--" はフラグの値 → breakしない
+                : # This "-" or "--" is the value of a flag: keep reading.
             else
                 [[ "$_a" == "-" || "$_a" == "--" ]] && break
             fi
