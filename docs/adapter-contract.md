@@ -129,7 +129,7 @@ resize in a shell that reports neither the change nor the size, or a widget
 that erases the screen. Zsh gives a widget no sign that it is about to repaint.
 The Zsh adapter draws the popup again after `clear-screen` and `.clear-screen`,
 which it knows by name; a widget that erases the screen under another name
-leaves no popup until the line changes.
+leaves no popup until something the redraw hook compares changes.
 
 ## Budgets on the input path
 
@@ -180,7 +180,7 @@ the redraw hook written by hand from the code.
 |---|---|---|
 | `AdapterContract.tla` | Rule 8: no popup is drawn and no edit applied from candidates that belong to another word, prefix or environment, under every interleaving of typing, other edits, environment changes, slow gathers, Tab and daemon restarts | Each of 8.1, 8.2 and 8.3 is needed, and together they are enough. A change from outside the shell is not covered, as "Not protected" says. A source that wrongly declares its set independent of the prefix breaks reuse |
 | `WireVersions.tla` | Rule 6 where the adapter, the binary on disk and the running daemon are of different versions | A request has to be held to what the daemon named at the moment it is sent; deciding earlier is not enough. Announcing a body part by the verb is needed when a daemon can be older than the adapter believes. Tab is not covered by the handshake (see the rule 6 row for Tab below) |
-| `Asking.tla` | Rule 9 for the automatic popup: whenever the shell waits for a key and none is typed ahead, the screen holds the answer to a request for the current text. Weaker than the rule: the text before the cursor stands for the whole snapshot, and nothing is required where the adapter decides for the engine | Holds, provided Zsh runs the redraw hook after the last key of a burst. The insertion widget the adapter borrows while keys are typed ahead is then not needed for the property. The two resize rows below are violations |
+| `Asking.tla` | Rule 9 for the automatic popup: whenever the shell waits for a key and none is typed ahead, the screen holds the answer to a request for the current text. Weaker than the rule: the text before the cursor stands for the whole snapshot, and nothing is required where the adapter decides for the engine | Holds, provided Zsh runs the redraw hook after the last key of a burst. The insertion widget the adapter borrows while keys are typed ahead is then not needed for the property; without that, it covers only a burst that ends in an insertion, and only if borrowing it succeeds. The two resize rows below are violations |
 
 ## Other shells
 
@@ -198,11 +198,10 @@ pseudo-terminal, on one Linux machine:
 | xonsh 0.25 | The prompt_toolkit completer | The prompt_toolkit buffer | Cursor position not available |
 | Elvish 0.21 | `edit:wordify`, a completer the adapter chooses | `edit:current-command` | No single "complete this line" call, so command names were not covered |
 
-Each ran three or four scenarios once, on the subprocess path only, so neither
-the daemon nor an automatic popup was exercised, and none handled every reply
-code. Five of the six needed a helper program to read the cursor position, which
-is why that fact is optional and falls to the engine. The prototypes were not
-kept: they were 20 to 40 lines each, untested, and depended on that helper.
+Each ran on the subprocess path only, so neither the daemon nor an automatic
+popup was exercised, and none handled every reply code. Five of the six needed
+a helper program to read the cursor position, which is why that fact is
+optional and falls to the engine. The prototypes were not kept.
 
 ## Where the code differs today
 
@@ -224,7 +223,7 @@ found by reading and not confirmed by running.
 | 5 | A popup session the daemon ends on a read error, a truncated key or its 60 s idle timeout closes with no final line | read |
 | 6 | What the daemon said about abbreviation requests is read when the adapter starts and is not forgotten when a popup request fails, so such a request can rest on a handshake with a daemon that has since been replaced | read |
 | 6 | A daemon with the first revision of the file query knows the `render-files` verb and reads a request by its own revision, ignoring newer flags, if it takes the place of a newer daemon between the handshake and the request | read |
-| 6 | Tab passes the snapshot and the file arguments to the binary on disk on the strength of the daemon's handshake. A binary that does not know an argument exits with a usage error; the adapter then forgets what the daemon understands and runs the binary again without a daemon and without the snapshot, which works only if the snapshot was the one thing the binary did not know. Otherwise Tab is left to the shell's own completion | read |
+| 6 | Tab passes the snapshot and the file arguments to the binary on disk on the strength of the daemon's handshake. A binary that does not know an argument exits with a usage error; the adapter then forgets what the daemon understands and runs the binary again without a daemon and without the snapshot, which works only if the snapshot was the one thing the binary did not know. Otherwise Tab is left to the shell's own completion. Running `daemon stop` on install, as [`configuration.md`](configuration.md) requires, avoids this after a downgrade, not with a second installation, which shares the per-user socket | read |
 | 9 | With nothing but spaces before the cursor, or in a terminal under 4 rows or 8 columns, the adapter clears the popup itself and asks nothing. The first is the blank-buffer skip above; the size test repeats the engine's `Popup::fits_terminal`, which rule 3 keeps in the engine | read |
 | 9 | After a resize with a popup up, Zsh has erased the popup and the adapter forgets it without asking again, so the shell waits with no popup until the next key | confirmed |
 | 9 | When Enter expands an abbreviation and editing continues, the adapter clears the popup and remembers the expanded line as handled, so nothing is asked about it | read |

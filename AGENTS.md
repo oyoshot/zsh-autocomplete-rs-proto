@@ -16,7 +16,7 @@ Rust is intentional: implementing everything in Zsh is difficult to maintain wit
 
 ## Repository Map
 
-`src/` contains the Rust engine, CLI, daemon, and protocol; `shell/` contains the Zsh adapter. Tests live in `tests/` and `shell/tests/`, benchmarks in `benches/`, and disposable sessions in `dev/`. Treat `tmp/` as scratch, not primary source. See `docs/adapter-contract.md` for what belongs in the adapter and what in the engine, `docs/shell-adapters.md` for how existing adapter features were built, `docs/configuration.md` for behavior, and `docs/development.md` for native and container verification.
+`src/` contains the Rust engine, CLI, daemon, and protocol; `shell/` contains the Zsh adapter. Tests live in `tests/` and `shell/tests/`, benchmarks in `benches/`, and disposable sessions in `dev/`. Treat `tmp/` as scratch, not primary source. See `docs/adapter-contract.md` for what belongs in the adapter and what in the engine, `docs/shell-adapters.md` for the reasons behind existing adapter features, `docs/configuration.md` for behavior, and `docs/development.md` for native and container verification.
 
 ## Agent Workflow
 

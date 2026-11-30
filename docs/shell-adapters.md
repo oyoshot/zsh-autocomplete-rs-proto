@@ -50,9 +50,9 @@ Why the Zsh adapter establishes the target as it does:
   words, substitutions and patterns wherever the cursor is. Reserved words are
   rejected, function declarations and command lists do not pass, and
   continuation prompts offer no target. Redirections are not supported.
-- For Space, it offers a target only with the cursor at the end of the command
-  word and only at a primary prompt: in a recursive editor, `vared` or `select`
-  the input may be replacement text and not a command line.
+- It offers a target only at a primary prompt: in a recursive editor, `vared`
+  or `select` the input may be replacement text and not a command line. For
+  Space, the cursor also has to be at the end of the command word.
 - Before a Space query it checks `SUFFIX_ACTIVE`. A pending completion suffix
   goes straight to the insertion widget, because asking for completion context
   would consume that state even when nothing is edited.
@@ -62,9 +62,10 @@ adapter is reloaded. A transport failure disables edits for the current line;
 the adapter reconnects at the next new line, never while accepting or applying
 a selection. A session the daemon no longer has leaves the line as typed.
 
-Enter needs `edit_context=2` in the daemon's handshake and Space
-`space_expansion=1`, each together with its option in the configuration. With
-both off, no abbreviation work is done on Enter or Space.
+Both need `edit_context=2` in the daemon's handshake. The opt-ins in the
+configuration reach the adapter in the same handshake, as `enter_expansion=1`
+and `space_expansion=1`. With both off, no abbreviation work is done on Enter
+or Space.
 
 How the adapter shares `self-insert` and the line hooks with other plugins is
 in [design/zsh-integration-ownership.md](design/zsh-integration-ownership.md).

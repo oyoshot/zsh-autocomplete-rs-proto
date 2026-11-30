@@ -54,12 +54,6 @@ Direct invocation or function-body copies of private `_zacrs_*` functions are
 outside that contract. Their reachability cannot be established from ZLE state.
 No foreign aliases are deleted, retargeted or renamed.
 
-Ordinary insertion and expansion separators still delegate exactly once with
-the existing ZLE flags and status. Cursor markers consume the trigger without
-insertion. Native numeric counts, suffixes, search readers, recursive editors,
-unknown syntax, popup invalidation and suggestion cleanup keep their existing
-behavior. No IPC or Rust protocol changes are needed.
-
 ## Hooks and reload
 
 Register fixed line-init and pre-redraw callbacks once. The line-init callback
@@ -86,9 +80,11 @@ source guard refuses the mixed lifecycle before changing helpers or widgets.
 ## Cost
 
 A captured entry that has been disabled still forwards every inserted
-character, which measured about 25 µs per character when this was introduced
-(#166). The cost is deliberate: a fresh shell removes it without modifying
-another plugin's state.
+character. When this was introduced (#166) that measured about 40 µs per
+character over a shell that never enabled the feature, and about 25 µs over
+the adapter before it, which detached by rewriting the other plugin's alias.
+The cost is deliberate: a fresh shell removes it without modifying another
+plugin's state.
 
 `shell/tests/insertion_ownership.zsh` repeats the checks against the real
 plugins, with the arguments documented in [development.md](../development.md).
