@@ -58,19 +58,21 @@ assert_equal 1 "$_zacrs_daemon_available" 'the daemon stays in use for popups'
 # abbreviation requests, expansion stays off and the question stays open; once
 # it does, expansion is back.
 _zacrs_command_editor() { return 0; }
-typeset handshake="$old"
-_zacrs_ping_daemon() { REPLY="$handshake"; }
+# Not "handshake": the function under test has a local of that name.
+typeset daemon_says="$old"
+_zacrs_ping_daemon() { REPLY="$daemon_says"; }
 connections=0
 _zacrs_reset_enter_selection
 assert_equal -2 "$_zacrs_edit_transport_state" 'a daemon that still does not know them leaves the question open'
 assert_equal 0 "$connections" 'and is sent no abbreviation request'
-handshake="$new"
+daemon_says="$new"
 _zacrs_reset_enter_selection
 # The stand-in socket refuses the request, so only the attempt shows.
 assert_equal 1 "$connections" 'a daemon that knows them again is sent the request that starts a session'
 
 # With the capability, the request goes out.
 _zacrs_edit_transport_state=1
+_zacrs_daemon_available=1
 _zacrs_read_capabilities "$new"
 connections=0
 _zacrs_abbreviation_request reset || :
