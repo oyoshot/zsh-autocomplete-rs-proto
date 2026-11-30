@@ -2,8 +2,8 @@
 
 This is the rule for deciding where new behavior goes. It states the target,
 then lists where the current Zsh adapter and protocol differ from it.
-[`shell-adapters.md`](shell-adapters.md) records how individual features were
-built; this page is what a new feature is checked against.
+[`shell-adapters.md`](shell-adapters.md) gives the reasons behind the adapter
+features that exist; this page is what a new feature is checked against.
 
 ## Roles
 
@@ -112,8 +112,9 @@ each reason.
 
    A resize the shell can report to the adapter is a call like a key. A
    change the adapter is not called for, such as a trap changing the directory
-   while the shell is idle, is answered at the next call. A resize in a shell
-   that reports neither the change nor the size is outside the rule.
+   while the shell is idle, is answered at the next call. A change of the
+   screen that the shell does not report at all is outside the rule; see "Not
+   protected".
 
 ## Not protected
 
@@ -121,6 +122,14 @@ A change made outside the shell while the shell is busy, such as a directory
 replaced at the same path during a gather or while the picker is open. Comparing
 values cannot detect a change that is undone before the comparison, and the
 specification below finds a failure even with all of rule 8 in force.
+
+A change of the screen that the shell does not report to the adapter: output
+from another program over the popup, a terminal cleared by its emulator, a
+resize in a shell that reports neither the change nor the size, or a widget
+that erases the screen. Zsh gives a widget no sign that it is about to repaint.
+The Zsh adapter draws the popup again after `clear-screen` and `.clear-screen`,
+which it knows by name; a widget that erases the screen under another name
+leaves no popup until the line changes.
 
 ## Budgets on the input path
 
@@ -158,184 +167,25 @@ The contract says who decides. It does not yet give numbers or rules for:
 
 ## Checked against a model
 
-[`design/adapter-contract-spec/AdapterContract.tla`](design/adapter-contract-spec/AdapterContract.tla)
-is a TLA+ specification of the exchange. TLC explores every interleaving of
-typing, erasing, other edits, environment changes, slow gathers, Tab and daemon
-restarts for two word positions, two environments and prefixes of up to two
-characters over two letters. A violation is a popup drawn, or an edit applied,
-from candidates that belong to another word, prefix or environment, or that
-lack candidates.
+Three TLA+ specifications in
+[`design/adapter-contract-spec`](design/adapter-contract-spec) check parts of
+the rules. `sh docs/design/adapter-contract-spec/check.sh` runs every
+configuration with `tlc` and checks that each one holds, or breaks the property
+named for it; CI runs it when a specification or this page changes. The header
+of each module says what it assumes and what it leaves out. None is tied to the
+Rust or Zsh sources: the first two check the design, and the third a model of
+the redraw hook written by hand from the code.
 
-| Configuration | Environment may change | Result |
+| Specification | What it checks | What follows, within the model |
 |---|---|---|
-| `Rule8Quiet` | Only by a widget, which the redraw hook follows | Holds (72,385 states). A popup on screen also always matches the snapshot while the shell waits for a key |
-| `Rule8` | Also with no hook following: a trap while idle, a completer during a gather, a trap before an edit is applied | Holds (860,940 states) |
-| `WithoutEngineCompare` | As `Rule8`, without 8.1 for popups | Violated: a trap changes the directory, then Tab selects from the popup drawn before |
-| `WithoutPostGather` | As `Rule8`, without 8.2 | Violated: a completer changes the directory and the result is drawn as if it had not |
-| `WithoutEditCheck` | As `Rule8`, without 8.3 | Violated: the directory changes after the picker closes and the edit is still applied |
-| `OutsideChanges` | Also from outside the shell | Violated, as "Not protected" says |
-| `WrongDeclaration` | As `Rule8`, and a source may wrongly declare its set independent of the prefix | Violated: a reused set lacks candidates |
-
-Each part of rule 8 is therefore needed, and together they are enough, within
-the model. `sh docs/design/adapter-contract-spec/check.sh` runs every
-configuration on this page and checks that each holds, or breaks the property
-its row names. It needs `tlc`.
-CI runs it with the latest TLC release when a specification or this page
-changes.
-
-What the results rest on:
-
-- The shell handles no key while a hook, a gather or the picker runs. Keys
-  typed meanwhile are queued. This holds for Zsh widgets and hooks.
-- Code that changes the environment and restores it counts as not having
-  changed it.
-- The word position stands for everything else in the edit state: the other
-  words, the cursor and the text after it. The model does not look inside it.
-- Whether a set depends on the typed prefix is given to the model, not derived.
-  `WrongDeclaration` shows what follows when it is given wrongly.
-- Nothing ties the specification's actions to the Rust or Zsh sources. It checks
-  the design, not the code.
-
-### Versions that differ
-
-[`design/adapter-contract-spec/WireVersions.tla`](design/adapter-contract-spec/WireVersions.tla)
-checks rule 6 where the adapter, the binary on disk and the running daemon are
-of different versions. A version understands the structured body parts
-introduced up to it (the file query, then the snapshot, then one more that
-stands for the next). Installing a binary does not restart the daemon. The
-adapter decides what a request carries, may have a request fail and ask the
-daemon again, and then sends. TLC explores four versions of each, in every
-combination the configuration allows.
-
-"Older binaries appear" means a downgrade, or a second installation: shells
-that use different binaries share the socket and any of them may start the
-daemon, so the daemon can be older or newer than the binary a shell finds.
-
-| Configuration | Older binaries appear | Result |
-|---|---|---|
-| `WireUpgrades` | No | Holds (1,710 states), and says little: what the adapter knows is then never more than the daemon and the binary understand, so nothing is refused. It is the control for the rows below |
-| `WireDowngrade` | Yes | Holds (18,432 states): a daemon turns a request away for a part it lacks only if it changed after the handshake. Requests are turned away in this configuration, so the property is not empty |
-| `WireStalePlan` | Yes, and a request is held to what the daemon named only when it is decided | Violated: a request fails, the adapter asks again and an older daemon answers, and the request decided before still carries the part |
-| `WireNoCapability` | No, and the adapter sends whatever it knows how to | Violated: a daemon that has not changed since the handshake turns the request away |
-| `WireTokens` | Yes, and a body part is announced by a token on a plain verb | Violated: a daemon restarted from an older binary ignores the token and takes the body for one without the part |
-| `WireTokensUpgrades` | No, with tokens | Holds (1,710 states): tokens go wrong only when a daemon can be older than the adapter believes |
-| `WireDowngradeTab` | Yes | Violated: the binary on disk rejects arguments named in a handshake since which neither it nor the daemon has changed |
-| `WireAsksClient` | Yes, and the adapter also asks the binary what it understands | Holds (9,728 states). The code does not do this |
-
-What follows from the results, within the model:
-
-- A request has to be held to what the daemon named at the moment it is sent.
-  That is enough: deciding by the capability as well changes no result. Looking
-  only when the request is decided is not enough (`WireStalePlan`). The code
-  did that for the snapshot in the automatic popup until a review of this model
-  found it; file queries were already checked when sent.
-- Announcing a part by the verb is needed when a daemon can be older than the
-  adapter believes. That no daemon reads one part as another with verbs is how
-  the model defines misreading, not something it finds: it does not model the
-  order of the parts, a part revised under the same verb, or what the daemon
-  does with a body it has misread. In the code an older daemon would take the
-  part for the filter.
-- `WireDowngradeTab` is a limit of the code today. The capability comes from
-  the daemon's handshake, but Tab hands the values to the binary on disk as
-  arguments. `WireAsksClient` holds because the adapter then knows no more than
-  the binary understands.
-
-What the code does around that limit, from reading it: when Tab passes an
-argument the binary does not know, the binary exits with a usage error, the
-adapter forgets what the daemon understands, and Tab runs the binary again
-without a daemon. That second run leaves out the snapshot and the arguments
-that only a daemon session uses, and keeps the file arguments, so it works only
-if the snapshot was the one thing the binary did not know; otherwise Tab is
-left to the shell's own completion. Tab passes such an argument only when it
-has one to send: a snapshot has conditions of its own (see "Where the code
-differs today"), and file arguments need a file query. The model shows a single
-rejection; it checks no liveness, so whether the rejection recurs, which
-depends on a later redraw asking the daemon again, is outside it.
-[`configuration.md`](configuration.md) requires an install or a switch of
-binaries to run `daemon stop`. That avoids the state after a downgrade, not
-with a second installation, which shares the per-user socket.
-
-Not modelled: what a body contains and the order of its parts; a part revised
-under the same verb; refusals for other reasons, such as a malformed or
-oversized body; capabilities as independent flags (the model orders them); the
-`render` subcommand's binary protocol, which has no handshake; abbreviation
-requests; replies and which of them a sender has opted into; and whether every
-path in the daemon sends a reply (rule 5), which is a property of the code. No
-liveness is checked.
-
-### What the screen holds at rest
-
-[`design/adapter-contract-spec/Asking.tla`](design/adapter-contract-spec/Asking.tla)
-checks rule 9 for the automatic popup, in the form the code keeps it. Neither
-specification above requires the adapter to ask at all. This one follows
-the branches of `_zacrs_auto_popup`, the redraw hook of the Zsh adapter: what it
-remembers, when it puts a pass off for typed-ahead keys, and how the insertion
-widget it borrows meanwhile resumes one. TLC explores up to three keys typed
-ahead at any moment, arriving also while a request is being made, over three
-texts, one of which stands for nothing but spaces before the cursor.
-
-The property: whenever the shell waits for a key and none is typed ahead, the
-screen holds the answer to a request for the current text. It is weaker than
-rule 9:
-
-- The text before the cursor stands for the whole snapshot, and the size an
-  answer was for is not tracked beyond whether a popup fits.
-- Where the adapter decides for the engine, with only spaces before the cursor
-  or in a terminal too small, nothing is required. Those are differences
-  listed under "Where the code differs today".
-- A request that is not dropped for keys typed ahead is taken to end with the
-  engine's answer on the screen. A pass that ends without one, through a
-  failed request or draw, is outside the model.
-- A key leaves what is on the screen alone unless the hook then changes it.
-  A widget that erases the screen itself, as `clear-screen` does, is outside
-  the model; see the row for it under "Where the code differs today".
-
-| Configuration | Differs from the model of the code in | Result |
-|---|---|---|
-| `Asks` | Nothing | Holds (139 states) |
-| `AsksWithoutWidget` | Putting a pass off does not borrow the insertion widget | Holds (118 states) |
-| `AsksAnswers` | Nothing; the property is instead that no answer ever reaches the screen | Violated, as it must be: answers are reached. That the property fails where nothing asks is `AsksHookSkipped` |
-| `AsksBeforeFix` | A pass put off before it asked keeps the remembered text, as the code did | Violated: an answer is on the screen with keys typed ahead, one of them clears it and a later one brings the text back, which the hook takes for unchanged |
-| `AsksHookSkipped` | Zsh may skip the redraw hook after any key; every key is an insertion | Violated after one key: nothing else asks |
-| `AsksBorrowedSkipped` | Zsh may skip the hook while the insertion widget is borrowed | Violated: the last key typed ahead is not an insertion, so the borrowed widget does not run |
-| `AsksBorrowedSkippedInsertions` | The same, and every key is an insertion | Holds (136 states) |
-| `AsksGrows` | A terminal too small for a popup may grow | Violated: the text typed while it was small is remembered, and growing asks nothing |
-| `AsksResized` | A terminal a popup fits may change size | Violated: with a popup up, Zsh erases it, the adapter forgets it, and nothing asks until the next key |
-
-What follows from the results, within the model:
-
-- `AsksBeforeFix` is a fault the model found in the code. A test on a
-  pseudo-terminal reproduced it, and putting a pass off now forgets the text.
-  The request it makes afterwards is for a snapshot already asked about, whose
-  answer the adapter had taken off the screen.
-- `Asks` rests on Zsh running the redraw hook after the last key of a burst.
-  The same test shows the popup for the final text after bursts that end in a
-  deletion, a cursor movement and a word kill, on one Zsh version; the
-  borrowed widget runs only on insertions, so there the hook made the request.
-  The test does not count hook runs after the keys in between.
-- With that, the borrowed insertion widget is not needed for the property
-  (`AsksWithoutWidget`). Without it, the widget covers one case
-  (`AsksBorrowedSkippedInsertions`), and only if borrowing succeeds, which
-  the model assumes and the code does not guarantee when another plugin has
-  replaced the widget.
-- `AsksGrows` and `AsksResized` are the two resize rows under "Where the code
-  differs today". Zsh reports a resize to the adapter through `TRAPWINCH`,
-  which is the call rule 9 means; both take it that a resize runs no redraw
-  hook besides, as one run on a pseudo-terminal with Zsh 5.9.2 showed. A
-  resize while the engine's answer was "no popup" changes nothing in the
-  adapter, and the model, which does not track sizes, sees no fault there.
-
-The property is an invariant of the states where the shell waits, not a
-temporal property. That the shell comes to wait, which needs every request to
-end, is not part of the specification. What else it leaves out is listed at
-the top of the module: Tab and the other widgets that write what the hook
-remembers are not followed, and one count stands for the keys Zsh has not read
-and the keys the adapter has queued again, which the hook cannot see as typed
-ahead.
+| `AdapterContract.tla` | Rule 8: no popup is drawn and no edit applied from candidates that belong to another word, prefix or environment, under every interleaving of typing, other edits, environment changes, slow gathers, Tab and daemon restarts | Each of 8.1, 8.2 and 8.3 is needed, and together they are enough. A change from outside the shell is not covered, as "Not protected" says. A source that wrongly declares its set independent of the prefix breaks reuse |
+| `WireVersions.tla` | Rule 6 where the adapter, the binary on disk and the running daemon are of different versions | A request has to be held to what the daemon named at the moment it is sent; deciding earlier is not enough. Announcing a body part by the verb is needed when a daemon can be older than the adapter believes. Tab is not covered by the handshake (see the rule 6 row for Tab below) |
+| `Asking.tla` | Rule 9 for the automatic popup: whenever the shell waits for a key and none is typed ahead, the screen holds the answer to a request for the current text. Weaker than the rule: the text before the cursor stands for the whole snapshot, and nothing is required where the adapter decides for the engine | Holds, provided Zsh runs the redraw hook after the last key of a burst. The insertion widget the adapter borrows while keys are typed ahead is then not needed for the property. The two resize rows below are violations |
 
 ## Other shells
 
-The two tables above name no Zsh syntax. Six throwaway adapters each drove the
+The tables under "What the adapter sends" and "What the engine returns" name no
+Zsh syntax. Six throwaway adapters each drove the
 unchanged engine binary through Tab, a selection and the resulting edit in a
 pseudo-terminal, on one Linux machine:
 
@@ -374,9 +224,9 @@ found by reading and not confirmed by running.
 | 5 | A popup session the daemon ends on a read error, a truncated key or its 60 s idle timeout closes with no final line | read |
 | 6 | What the daemon said about abbreviation requests is read when the adapter starts and is not forgotten when a popup request fails, so such a request can rest on a handshake with a daemon that has since been replaced | read |
 | 6 | A daemon with the first revision of the file query knows the `render-files` verb and reads a request by its own revision, ignoring newer flags, if it takes the place of a newer daemon between the handshake and the request | read |
+| 6 | Tab passes the snapshot and the file arguments to the binary on disk on the strength of the daemon's handshake. A binary that does not know an argument exits with a usage error; the adapter then forgets what the daemon understands and runs the binary again without a daemon and without the snapshot, which works only if the snapshot was the one thing the binary did not know. Otherwise Tab is left to the shell's own completion | read |
 | 9 | With nothing but spaces before the cursor, or in a terminal under 4 rows or 8 columns, the adapter clears the popup itself and asks nothing. The first is the blank-buffer skip above; the size test repeats the engine's `Popup::fits_terminal`, which rule 3 keeps in the engine | read |
 | 9 | After a resize with a popup up, Zsh has erased the popup and the adapter forgets it without asking again, so the shell waits with no popup until the next key | confirmed |
-| 9 | A widget that erases the screen under a name of its own, calling `.clear-screen` or writing to the terminal, erases the popup and changes nothing the hook compares, so the shell waits with no popup until something does change. `clear-screen` itself is recognised by its name and the popup drawn again after the clear | read |
 | 9 | When Enter expands an abbreviation and editing continues, the adapter clears the popup and remembers the expanded line as handled, so nothing is asked about it | read |
 | 9 | When a terminal too small for a popup grows, the redraw hook asks nothing until something it compares changes: it compares the line, the cursor and the lookup environment, not the size | read |
 | Budgets | The cursor position is asked of the terminal on every changed key that draws | confirmed |
