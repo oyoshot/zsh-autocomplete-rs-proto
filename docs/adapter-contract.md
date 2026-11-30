@@ -104,8 +104,9 @@ each reason.
    for the current snapshot at the current terminal size: by "Draw", by
    "Clear", or by "Nothing" where one of those was already in place. The
    adapter has not changed it since. It leaves a request out only when that
-   already holds. Keys typed ahead put the request off until the last of
-   them; they do not cancel it. The adapter does not decide for the engine:
+   already holds. An adapter that can see keys typed ahead may put the
+   request off until the last of them; they do not cancel it. One that cannot
+   asks on each key. The adapter does not decide for the engine:
    where no popup is wanted, as on a blank line or in a terminal too small,
    the engine says "Clear".
 
@@ -282,9 +283,12 @@ rule 9:
 - Where the adapter decides for the engine, with only spaces before the cursor
   or in a terminal too small, nothing is required. Those are differences
   listed under "Where the code differs today".
-- A request that is made is taken to end with the engine's answer on the
-  screen. A pass that ends without one, through a failed request or draw, is
-  outside the model.
+- A request that is not dropped for keys typed ahead is taken to end with the
+  engine's answer on the screen. A pass that ends without one, through a
+  failed request or draw, is outside the model.
+- A key leaves what is on the screen alone unless the hook then changes it.
+  A widget that erases the screen itself, as `clear-screen` does, is outside
+  the model; see the row for it under "Where the code differs today".
 
 | Configuration | Differs from the model of the code in | Result |
 |---|---|---|
@@ -372,8 +376,9 @@ found by reading and not confirmed by running.
 | 6 | A daemon with the first revision of the file query knows the `render-files` verb and reads a request by its own revision, ignoring newer flags, if it takes the place of a newer daemon between the handshake and the request | read |
 | 9 | With nothing but spaces before the cursor, or in a terminal under 4 rows or 8 columns, the adapter clears the popup itself and asks nothing. The first is the blank-buffer skip above; the size test repeats the engine's `Popup::fits_terminal`, which rule 3 keeps in the engine | read |
 | 9 | After a resize with a popup up, Zsh has erased the popup and the adapter forgets it without asking again, so the shell waits with no popup until the next key | confirmed |
+| 9 | `clear-screen` erases the popup and changes nothing the hook compares, so the shell waits with no popup until something does change | read |
 | 9 | When Enter expands an abbreviation and editing continues, the adapter clears the popup and remembers the expanded line as handled, so nothing is asked about it | read |
-| 9 | When a terminal too small for a popup grows, nothing is asked until a key changes something the hook compares: it compares the line, the cursor and the lookup environment, not the size | read |
+| 9 | When a terminal too small for a popup grows, the redraw hook asks nothing until something it compares changes: it compares the line, the cursor and the lookup environment, not the size | read |
 | Budgets | The cursor position is asked of the terminal on every changed key that draws | confirmed |
 | Budgets | At an argument position where native completion finds nothing and no file request is valid, each changed key starts a subshell for a command-table gather that can only return something at command position | read |
 | — | A candidate sent as the bare line `END`, with no columns after it, is the end of the candidate list. The Zsh adapter sends columns with every candidate, but joins candidates with line breaks without checking their text for one, so a match containing a line `END` still ends the list | read |
