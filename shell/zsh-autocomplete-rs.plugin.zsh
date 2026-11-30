@@ -1334,6 +1334,9 @@ _zacrs_accept_line() {
     _zacrs_reset_cache
     zle reset-prompt
     if (( _keep_editing )); then
+        # The line stays, and it is not the one that was asked about: the
+        # redraw that follows asks about it.
+        _zacrs_prev_lbuffer=""
         zle -R
         return
     fi

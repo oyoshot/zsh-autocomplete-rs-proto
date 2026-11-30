@@ -77,6 +77,9 @@ _zacrs_apply() {
 _zacrs_line_pre_redraw() {
     # Avoid unrelated auto popups while observing real ZLE readiness.
     print -r -- "$BUFFER" > "$HOME/redrawn"
+    # What the plugin holds as already asked about. This stand-in never
+    # remembers a line, so only other widgets write it.
+    print -r -- "$_zacrs_prev_lbuffer" > "$HOME/remembered"
 }
 }
 if [[ "${ZACRS_TEST_DEFERRED:-0}" == 1 ]]; then
@@ -346,6 +349,9 @@ enter_line 'unalias gs'
 zpty -w -n zacrs_enter $'gcm\r\x19'
 wait_file "$HOME/editor" "git commit -m ''"
 wait_file "$HOME/cursor" 15
+# The expanded line stays for editing and has not been asked about: Enter
+# must not leave it marked as handled.
+wait_file "$HOME/remembered" ''
 enter_line EDITED
 wait_file "$HOME/executed" 'git:commit -m EDITED'
 
