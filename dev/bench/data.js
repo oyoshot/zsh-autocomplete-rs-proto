@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796043247327,
+  "lastUpdate": 1796045224392,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -33047,6 +33047,282 @@ window.BENCHMARK_DATA = {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 714,
             "range": "± 1",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f7c191ea4f5f80bc6b5a64d50e513c3399c9b655",
+          "message": "docs: keep what the code does not say, and drop the rest (#242)\n\n* docs: keep what the code does not say, and drop the rest\n\nThree documents had grown notes that belong in pull requests: how a\nfeature came to be, what a review found, numbers from one run.\n\nadapter-contract.md: the three model sections become one table of what\neach specification checks and what follows. Configuration by\nconfiguration results, state counts and the lists of what is not\nmodelled are in check.sh and in the module headers, and went stale here\nwhenever a model changed. The limit of Tab under a downgrade becomes a\nrow among the differences.\n\nRule 9 no longer asks for what the adapter cannot know. A change of the\nscreen that the shell does not report, a widget that erases it under a\nname of its own among them, moves from the differences to \"Not\nprotected\".\n\nzsh-integration-ownership.md keeps the rules for sharing self-insert and\nthe hooks. The commit it was written against, the hashes of the plugins\nused, a table from a benchmark driver that no longer exists and the\naccount of which tests were replaced are gone.\n\nshell-adapters.md is rewritten as reasons and constraints. It retold the\ncode, sentence by sentence, with the transport details and with what was\nleft for a later slice.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* docs: put back what the cut lost, and correct what it changed\n\nA review compared the three documents with what they were and with the\ncode. The rewrite of shell-adapters.md had made two statements wrong:\nthe primary-prompt condition holds for Enter as well as Space, and both\nneed edit_context=2, with the opt-ins arriving in the same handshake.\nThe cost kept in the ownership document had lost its baseline.\n\nThree things the code does not say had gone with the model sections and\nare back: that `daemon stop` does not help a second installation, what\nthe borrowed insertion widget still covers, and, in the module headers\nwhere they belong, what WireVersions leaves out and that Asking checks\nan invariant and not a temporal property.\n\nAGENTS.md described shell-adapters.md by the phrase the page no longer\nuses of itself.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T22:17:51+09:00",
+          "tree_id": "a5cf5d1ae2a74912bb884e07545dc2a602661d40",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/f7c191ea4f5f80bc6b5a64d50e513c3399c9b655"
+        },
+        "date": 1796045223276,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 8226,
+            "range": "± 90",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 79265,
+            "range": "± 898",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 1002320,
+            "range": "± 12572",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 260535,
+            "range": "± 1343",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 112523,
+            "range": "± 1612",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 81252,
+            "range": "± 432",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 30644,
+            "range": "± 121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 31018,
+            "range": "± 204",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 36574,
+            "range": "± 466",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 244268,
+            "range": "± 1120",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 249507,
+            "range": "± 9249",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 247709,
+            "range": "± 5080",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 258645,
+            "range": "± 2274",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 23173,
+            "range": "± 500",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 244561,
+            "range": "± 2876",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 2585327,
+            "range": "± 23491",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 191907,
+            "range": "± 2222",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 146185,
+            "range": "± 1433",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 809513,
+            "range": "± 6438",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 290664,
+            "range": "± 4827",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 310497,
+            "range": "± 8257",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 77105,
+            "range": "± 368062",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 143437,
+            "range": "± 45835",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 721277,
+            "range": "± 7182",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 500314,
+            "range": "± 8469",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 632,
+            "range": "± 29",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 121,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 30,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 107,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 34,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 103,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 40,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 55,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 62,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 366489,
+            "range": "± 4079",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 253952,
+            "range": "± 2044",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 133,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 861,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 8271,
+            "range": "± 56",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 810,
+            "range": "± 2",
             "unit": "ns/iter"
           }
         ]
