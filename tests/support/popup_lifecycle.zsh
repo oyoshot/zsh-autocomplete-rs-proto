@@ -132,9 +132,13 @@ assert_fresh_line() {
         || fail "stale state at line $expected: $(<"$HOME/state")"
     [[ "$(<"$HOME/other-count")" == "$expected" ]] \
         || fail "competing line-init hook count: $(<"$HOME/other-count"), expected $expected"
-    # The line starts before its prompt has been read from the terminal.
-    # Without the prompt in hand, everything read so far would count as
-    # written after it, the erasing of the old popup included.
+    # wait_file reads the terminal and then looks for the file, so the line
+    # can be known to have started with its prompt still unread. Without the
+    # prompt in hand, everything read so far would count as written after it,
+    # the erasing of the old popup included. Zsh writes the prompt before it
+    # runs the line-init hooks, so one more read also brings in whatever a
+    # hook wrote after the prompt.
+    drain_pty
     local attempt
     for attempt in {1..300}; do
         [[ "$pty_output" == *'└─▶ '* ]] && break
