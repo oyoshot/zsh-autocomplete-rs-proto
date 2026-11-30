@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796031129787,
+  "lastUpdate": 1796037081427,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -32219,6 +32219,282 @@ window.BENCHMARK_DATA = {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 590,
             "range": "± 4",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a04081be0dac6bcdefbfbcc539916b90de2ab372",
+          "message": "perf(shell): read the command tables in the shell instead of two subshells (#238)\n\n* feat: let the engine choose among the shell's command names\n\nWhen native completion returned nothing for a command word, the adapter\nsearched the shell's command tables itself, in two subshells: first for\nnames with the typed prefix, then, for a word of three characters or\nmore without a slash, for names sharing its first character, marked for\ntypo rescue. The order and the threshold were the adapter's, and the\nengine held the same threshold a second time.\n\nThe adapter now sends every name sharing the word's first character,\nread in-process, and the engine chooses: names the word begins are\nordinary matches and hide the rest; with none, a word of three\ncharacters or more is matched against near names, and a shorter one\nagainst no names. The common prefix shown and inserted comes from the\nnames the word begins.\n\nA daemon says it makes this choice with names=1. One that does not gets\nno names, because it would match all of them against the word.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* perf(shell): read the command tables in the shell, and send what was sent before\n\nThe first commit on this branch sent the engine every name sharing the\nword's first character and let it choose. Two reviews found what that\nbreaks: the engine takes a candidate list to be matched against the word\nalready, in single-candidate acceptance, in deciding whether native\ncompletion offered anything, in the cache and in the common prefix, and\nan older binary or daemon reads the unfiltered names as typo matches and\nmakes wrong edits. That change is undone here: the engine, the handshake\nand the documents are as they were.\n\nWhat stays is the cost. The adapter chose from the tables in two\nsubshells per key; it now reads them in the shell with one function, and\nsends the same rows in the same order as before. The choice, names with\nthe typed prefix first and near names for a word of three characters or\nmore, is still the adapter's, and stays listed as a difference.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(shell): keep two user options out of the command-table read\n\nA review ran the old and the new read side by side under 31 sets of\noptions. Two differed. With SH_WORD_SPLIT an empty table gave a row with\nno text, so a word that begins no name got four such rows and no typo\nrescue. With GLOB_SUBST a name containing a glob character was expanded\nas a pattern; the old code lost only its subshell to the resulting error,\nthe new one would have ended the widget.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* test: set the user options only around the collection\n\nThe case added with the last commit set SH_WORD_SPLIT and GLOB_SUBST for\nthe whole helper, so the helper's own expansion split the row it was\nlooking for and the test failed for that reason. The options now cover\nthe collection alone.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T20:01:55+09:00",
+          "tree_id": "3f91539b7a9171543dd226bdda4922cfd87124c6",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/a04081be0dac6bcdefbfbcc539916b90de2ab372"
+        },
+        "date": 1796037080385,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 8331,
+            "range": "± 51",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 79496,
+            "range": "± 1018",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 1002804,
+            "range": "± 19028",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 256278,
+            "range": "± 2953",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 111529,
+            "range": "± 2637",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 80044,
+            "range": "± 484",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 29454,
+            "range": "± 183",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 30222,
+            "range": "± 148",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 35287,
+            "range": "± 240",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 258820,
+            "range": "± 3996",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 258982,
+            "range": "± 4257",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 260131,
+            "range": "± 3701",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 273315,
+            "range": "± 4295",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 24245,
+            "range": "± 1107",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 260313,
+            "range": "± 3740",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 2610780,
+            "range": "± 36733",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 190880,
+            "range": "± 3826",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 146904,
+            "range": "± 1235",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 813948,
+            "range": "± 3276",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 294246,
+            "range": "± 4202",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 310673,
+            "range": "± 9887",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 78124,
+            "range": "± 364285",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 145697,
+            "range": "± 81098",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 717104,
+            "range": "± 5144",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 504388,
+            "range": "± 13538",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 633,
+            "range": "± 31",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 121,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 107,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 34,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 103,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 41,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 58,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 62,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 367582,
+            "range": "± 6361",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 258843,
+            "range": "± 1389",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 134,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 859,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 7924,
+            "range": "± 73",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 714,
+            "range": "± 8",
             "unit": "ns/iter"
           }
         ]
