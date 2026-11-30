@@ -133,11 +133,13 @@ _zacrs_command_context() {
     return 0
 }
 
-# Whether the word at the end of $1 is in command position, by the reading of
-# the line the engine is told.
+# Whether $2 is the command word at the end of $1, by the reading of the line
+# the engine is told. A word that is only part of what stands there, such as
+# the value in "FOO=value", is not.
 _zacrs_is_cmd_pos() {
     local REPLY _zacrs_command_context_is_command=0
-    _zacrs_command_context "$1" && (( _zacrs_command_context_is_command ))
+    _zacrs_command_context "$1" && (( _zacrs_command_context_is_command )) &&
+        [[ "$REPLY" == "$2" ]]
 }
 
 # Byte-length fields preserve multiline input without evaluation or encoders.

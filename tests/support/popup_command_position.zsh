@@ -1,6 +1,3 @@
-set -eu
-zmodload zsh/zpty
-
 cat > "$HOME/.zshrc" <<'ZSH'
 unsetopt MONITOR
 stty rows 24 cols 100
@@ -9,9 +6,16 @@ autoload -Uz add-zle-hook-widget
 gizmo() { : }
 source "$ZACRS_PLUGIN"
 # Native completion finds nothing, so the shell's command tables are asked.
+# It may still say which word it was completing.
+typeset -g _test_native_word=''
 _zacrs_compsys() {
     _zacrs_ctx_valid=0
     _zacrs_captured=()
+    if [[ -n "$_test_native_word" ]]; then
+        _zacrs_ctx_valid=1
+        _zacrs_ctx_prefix="$_test_native_word"
+        _zacrs_ctx_prefix_len=${#_test_native_word}
+    fi
 }
 zle -N _zacrs_compsys
 # Only the collection routine is under test; keep the automatic popup out.
@@ -20,6 +24,7 @@ _test_collect() {
     local prefix='' prefix_len=0 candidates_str=''
     local -a found
     BUFFER="$2"; CURSOR=${#BUFFER}
+    _test_native_word="${3:-}"
     _zacrs_collect_candidates
     # The source of the entry for the function defined above, if any.
     found=( ${${(M)${(f)candidates_str}:#gizmo$'\t'*}##*$'\t'} )
@@ -39,6 +44,11 @@ _test_cases() {
     _test_collect misspelt 'gizmx'
     _test_collect misspelt-after-background 'ls & gizmx'
     _test_collect misspelt-argument 'ls gizmx'
+    _test_collect after-operator 'ls |'
+    _test_collect after-or 'ls ||'
+    _test_collect assignment 'FOO=gizmx'
+    _test_collect assigned-value 'FOO=gizmx' gizmx
+    _test_collect misspelt-native-word 'ls & gizmx' gizmx
     BUFFER=''
     print -r -- done > "$HOME/done"
 }
@@ -71,7 +81,12 @@ next-argument:
 nothing-started:
 misspelt:function_rescue
 misspelt-after-background:function_rescue
-misspelt-argument:'
+misspelt-argument:
+after-operator:
+after-or:
+assignment:
+assigned-value:
+misspelt-native-word:function_rescue'
 [[ "$(<"$HOME/collected")" == "$expected" ]] ||
     fail "command tables answered at other positions: ${(qqq)$(<"$HOME/collected")}"
 
