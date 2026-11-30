@@ -1188,10 +1188,11 @@ _zacrs_auto_popup() {
 
     _zacrs_remember_redraw_state
 
-    # 空 or 空白のみ → コマンド未入力なのでスキップ
+    # Nothing but spaces before the cursor: no command has been started.
     [[ "$LBUFFER" != *[^[:space:]]* ]] && { _zacrs_reset_cache; _zacrs_clear_popup; return }
 
-    # DismissWithSpace 後の抑制: 非空 prefix 入力で解除 (naive prefix で十分)
+    # After a popup is dismissed with a space, wait for the next word to be
+    # started. Nothing sets _zacrs_suppressed at present.
     local naive_prefix="${LBUFFER##* }"
     if (( _zacrs_suppressed )); then
         if [[ -n "$naive_prefix" ]]; then
@@ -1201,12 +1202,11 @@ _zacrs_auto_popup() {
         fi
     fi
 
-    # context_key は引数位置で設定する。ZLE 編集セッションの世代により
-    # コマンド実行後の外部状態変化を古い候補キャッシュへ持ち越さない。
+    # context_key is set below when a snapshot goes with the request, which is
+    # what lets the daemon store and reuse the candidates.
     local context_key="" context_home="${HOME:-}" context_cwd="$PWD"
     local context_file_options="$_zacrs_file_option_key"
 
-    # 候補収集変数
     local candidates_str=""
     local prefix prefix_len
     prefix="$naive_prefix"
@@ -1225,8 +1225,8 @@ _zacrs_auto_popup() {
         context_key="$REPLY"
     fi
 
-    # Cache-first: デーモンにキャッシュのみで render を試みる（引数位置のみ）。
-    # 非空 prefix の再利用可否は daemon 側の prefix-aware cache が判定する。
+    # First ask the daemon to render from what it has stored. Whether a stored
+    # set serves this prefix is its decision.
     # The position the cache probe asked for also serves the render after a
     # gather: nothing in between moves the cursor, and keys typed meanwhile
     # show up in PENDING. A resize Zsh has noticed by then asks again. It
@@ -1244,11 +1244,11 @@ _zacrs_auto_popup() {
             _zacrs_prev_lbuffer=""
             return
         fi
-        # candidates 引数を空にして送信 → デーモンがキャッシュを探す
+        # No candidates are sent, so the daemon looks in its cache.
         _zacrs_daemon_send_render "$cursor_row" "$cursor_col" "$naive_prefix" "" "" "$context_key" "$is_cmd_pos" 0 "$command_context"
         local _cache_rc=$?
         if (( _cache_rc == 0 )); then
-            # キャッシュヒット: 描画完了
+            # Served from the cache.
             local fd=$_zacrs_send_render_fd
             local tty_len=$_zacrs_parsed_tty_len
             local tty_ok=1
@@ -1264,14 +1264,12 @@ _zacrs_auto_popup() {
             exec {fd}<&-
             return
         elif (( _cache_rc == 1 )); then
-            # EMPTY: 現在のキャッシュでは候補なし。
-            # 外部状態変化でキャッシュが古い可能性があるため、
-            # heavy path にフォールスルーして候補を再収集する。
+            # EMPTY: the stored set has nothing for this prefix. It may be out
+            # of date, so gather again below.
             :
         fi
-        # _cache_rc == 1: EMPTY      → heavy path (compsys + gather) へ
-        # _cache_rc == 3: CACHE_MISS → heavy path (compsys + gather) へ
-        # _cache_rc == 2: daemon unavailable → heavy path へ
+        # 1 (EMPTY), 3 (CACHE_MISS) and 2 (daemon unavailable) all go on to
+        # gather below.
     fi
 
     # Heavy path: compsys + gather (no cache available). The PENDING guards
@@ -1313,7 +1311,7 @@ _zacrs_auto_popup() {
             _zacrs_prev_file_options="$context_file_options"
         fi
     fi
-    # 候補あり: デーモンのキャッシュを更新しながら render
+    # Render, and let the daemon store the candidates.
     (( LINES == known_lines && COLUMNS == known_columns )) || known_row="" known_col=""
     _zacrs_render "$prefix" "$prefix_len" "$candidates_str" "" "$context_key" "$known_row" "$known_col"
 }
@@ -1325,7 +1323,7 @@ _zacrs_line_pre_redraw() {
     return 0
 }
 
-# === Widget wrappers: Enter/Ctrl-C でポップアップクリア ===
+# === Widget wrappers: Enter and Ctrl-C clear the popup ===
 
 _zacrs_accept_line() {
     local REPLY
@@ -1364,7 +1362,7 @@ _zacrs_send_break() {
 }
 (( ${_zacrs_widgets_initialized:-0} )) || zle -N send-break _zacrs_send_break
 
-# === ターミナルリサイズ対応 ===
+# === Terminal resize ===
 
 TRAPWINCH() {
     # A popup session resizes its own popup.
