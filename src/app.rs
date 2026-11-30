@@ -652,15 +652,22 @@ fn shared_parent_dir(candidates: &[Candidate]) -> String {
 }
 
 pub fn compute_common_prefix(candidates: &[Candidate], prefix: &str) -> String {
-    if candidates.is_empty() {
+    // Command-table names arrive unfiltered. Only those the word begins say
+    // what it can grow into; with none, it stays as typed.
+    let name_begun =
+        |candidate: &Candidate| candidate.is_typo_rescue() && candidate.text.starts_with(prefix);
+    if candidates.iter().any(Candidate::is_typo_rescue) && !candidates.iter().any(name_begun) {
         return prefix.to_string();
     }
-    let first = &candidates[0].text;
-    let mut len = common_prefix_len(
-        first,
-        candidates[1..].iter().map(|c| c.text.as_str()),
-        |a, b| a.eq_ignore_ascii_case(&b),
-    );
+    let begun = |candidate: &&Candidate| !candidate.is_typo_rescue() || name_begun(candidate);
+    let mut considered = candidates.iter().filter(begun);
+    let Some(first) = considered.next() else {
+        return prefix.to_string();
+    };
+    let first = &first.text;
+    let mut len = common_prefix_len(first, considered.map(|c| c.text.as_str()), |a, b| {
+        a.eq_ignore_ascii_case(&b)
+    });
     while len > 0 && !first.is_char_boundary(len) {
         len -= 1;
     }
@@ -833,6 +840,27 @@ mod tests {
     }
 
     // --- compute_common_prefix ---
+
+    #[test]
+    fn common_prefix_comes_from_the_command_names_the_word_begins() {
+        let names = |lines: &[&str]| -> Vec<Candidate> {
+            lines
+                .iter()
+                .map(|line| Candidate::parse_line(line))
+                .collect()
+        };
+        let table = names(&[
+            "gizmo\t\tfunction_rescue",
+            "gizmo-two\t\tfunction_rescue",
+            "gizzard\t\tfunction_rescue",
+        ]);
+        // All three share "giz", but the word begins none of them.
+        assert_eq!(compute_common_prefix(&table, "gd"), "gd");
+        assert_eq!(compute_common_prefix(&table, "gizmx"), "gizmx");
+        // It begins two, which agree on one more character.
+        assert_eq!(compute_common_prefix(&table, "gizm"), "gizmo");
+        assert_eq!(compute_common_prefix(&table, "g"), "giz");
+    }
 
     #[test]
     fn common_prefix_empty_candidates() {

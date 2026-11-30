@@ -1,60 +1,26 @@
-# zsh-autocomplete-rs: candidate gathering (fallback)
+# zsh-autocomplete-rs: what the adapter gathers besides native completion
 #
-# Fallback candidate source when compsys (_zacrs_compsys) returns no results.
-# Uses command/alias/builtin/function tables; Rust owns filesystem fallback.
-# Format: text\tdescription\tkind
+# The shell's command tables, sent when native completion returns nothing for
+# a command word (format: text\tdescription\tkind), and the facts of a file
+# query, which the engine answers.
 
-_zacrs_gather() {
-    local lbuffer="$1"
-    local prefix="${lbuffer##* }"
-    # The tables are searched for a word that has been started, in command
-    # position.
-    local is_first_word=0
-    [[ -n "$prefix" ]] && _zacrs_is_cmd_pos "$lbuffer" "$prefix" && is_first_word=1
-
-    # Command-position candidates
-    if (( is_first_word )); then
-        local cmd
-        for cmd in ${(k)commands[(I)${prefix}*]}; do
-            printf '%s\tcommand\tcommand\n' "$cmd"
-        done
-        for cmd in ${(k)aliases[(I)${prefix}*]}; do
-            printf '%s\talias\talias\n' "$cmd"
-        done
-        for cmd in ${(k)builtins[(I)${prefix}*]}; do
-            printf '%s\tbuiltin\tbuiltin\n' "$cmd"
-        done
-        for cmd in ${(k)functions[(I)${prefix}*]}; do
-            # Skip internal/private functions
-            [[ "$cmd" == _* ]] && continue
-            printf '%s\tfunction\tfunction\n' "$cmd"
-        done
-    fi
-}
-
-_zacrs_gather_command_rescue() {
-    local prefix="$1"
-    [[ ${#prefix} -lt 3 || "$prefix" == */* ]] && return
-
-    local initial="${prefix[1]}"
-    local name
-    for name in ${(k)commands}; do
-        [[ "${name[1]}" == "$initial" ]] || continue
-        printf '%s\tcommand\tcommand_rescue\n' "$name"
-    done
-    for name in ${(k)aliases}; do
-        [[ "${name[1]}" == "$initial" ]] || continue
-        printf '%s\talias\talias_rescue\n' "$name"
-    done
-    for name in ${(k)builtins}; do
-        [[ "${name[1]}" == "$initial" ]] || continue
-        printf '%s\tbuiltin\tbuiltin_rescue\n' "$name"
-    done
-    for name in ${(k)functions}; do
-        [[ "$name" == _* ]] && continue
-        [[ "${name[1]}" == "$initial" ]] || continue
-        printf '%s\tfunction\tfunction_rescue\n' "$name"
-    done
+# Set the caller's candidates_str to every command, alias, builtin and
+# function whose name starts with the character $1. The names are not matched
+# against the word: their kinds end in "_rescue", by which the engine knows
+# them, and it offers those the word begins or, failing that, near ones.
+_zacrs_command_names() {
+    local first="${(b)1}"
+    local -a names lines
+    names=( ${(k)commands[(I)$first*]} )
+    lines+=( ${^names}$'\tcommand\tcommand_rescue' )
+    names=( ${(k)aliases[(I)$first*]} )
+    lines+=( ${^names}$'\talias\talias_rescue' )
+    names=( ${(k)builtins[(I)$first*]} )
+    lines+=( ${^names}$'\tbuiltin\tbuiltin_rescue' )
+    # Functions that start with an underscore are internal.
+    names=( ${${(k)functions[(I)$first*]}:#_*} )
+    lines+=( ${^names}$'\tfunction\tfunction_rescue' )
+    candidates_str="${(pj:\n:)lines}"
 }
 
 # Verify the native word-end facts captured before providers could call compset.

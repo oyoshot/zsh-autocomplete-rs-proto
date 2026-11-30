@@ -132,8 +132,10 @@ Rust owns literal filesystem enumeration and constructs structured candidates
 without passing filenames through native completion's line-delimited TSV. The
 existing selection policy remains native completion first, filesystem and shell
 command-table fallback only after native completion produces no candidates.
-PATH, aliases, builtins, functions and command rescue remain in the adapter in
-this first slice. Arbitrary native completion, asynchronous scheduling and a
+The adapter reads PATH commands, aliases, builtins and functions from the
+shell's tables and sends the names that share the word's first character; the
+engine chooses among them (see "Command names" in
+[`adapter-contract.md`](adapter-contract.md)). Arbitrary native completion, asynchronous scheduling and a
 shared provider manager are later work.
 
 The Zsh adapter captures the native words and prefix before providers can
