@@ -1643,6 +1643,7 @@ impl DaemonServer {
             )
             .is_err()
         {
+            end_session_with_error(writer, "ERROR frame failed");
             self.fuzzy = Some(app.take_fuzzy());
             return;
         }
@@ -1711,6 +1712,7 @@ impl DaemonServer {
                                 .send_frame(writer, &app, FramePrefix::Clear(&[]), false, None)
                                 .is_err()
                             {
+                                end_session_with_error(writer, "ERROR frame failed");
                                 break;
                             }
                         }
@@ -1732,6 +1734,7 @@ impl DaemonServer {
                                 .send_filtered_frame(writer, &mut app, clear_bytes)
                                 .is_err()
                             {
+                                end_session_with_error(writer, "ERROR frame failed");
                                 break;
                             }
                         }
@@ -1755,6 +1758,7 @@ impl DaemonServer {
                                 .send_filtered_frame(writer, &mut app, clear_bytes)
                                 .is_err()
                             {
+                                end_session_with_error(writer, "ERROR frame failed");
                                 break;
                             }
                         }
@@ -1872,6 +1876,7 @@ impl DaemonServer {
                         )),
                     };
                     if self.send_frame(writer, &app, before, false, None).is_err() {
+                        end_session_with_error(writer, "ERROR frame failed");
                         break;
                     }
                 }
@@ -1903,10 +1908,19 @@ impl DaemonServer {
     }
 }
 
-/// The last line of a popup session that ends because a request could not be
-/// read. Every request gets a reply line, and so does the wait for one.
+const SESSION_TIMED_OUT: &str = "ERROR session timed out";
+
+/// The last line of a popup session that ends without a result: a request
+/// could not be read, or a frame could not be made. Every request gets a
+/// reply line, and so does the wait for one. A client that is gone does not
+/// read it; the write then fails and is ignored.
 fn end_session_with_error<W: Write>(writer: &mut W, line: &str) {
-    warn!(line, "popup session ended");
+    if line == SESSION_TIMED_OUT {
+        // A picker left open is routine.
+        info!(line, "popup session ended");
+    } else {
+        warn!(line, "popup session ended");
+    }
     let _ = writeln!(writer, "{line}");
     let _ = writer.flush();
 }
@@ -1914,7 +1928,9 @@ fn end_session_with_error<W: Write>(writer: &mut W, line: &str) {
 fn session_read_error(error: &io::Error) -> &'static str {
     match error.kind() {
         // What a read timeout is called differs between platforms.
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "ERROR session timed out",
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => SESSION_TIMED_OUT,
+        // A line that is not UTF-8.
+        io::ErrorKind::InvalidData => "ERROR invalid session request",
         _ => "ERROR session read failed",
     }
 }
@@ -4167,6 +4183,10 @@ mod tests {
                 std::io::ErrorKind::ConnectionReset,
                 "ERROR session read failed",
             ),
+            (
+                std::io::ErrorKind::InvalidData,
+                "ERROR invalid session request",
+            ),
         ] {
             let client = FailingClient {
                 sent: Cursor::new(Vec::new()),
@@ -4198,6 +4218,51 @@ mod tests {
             let output = session_output(client);
             assert!(output.ends_with("ERROR truncated key\n"), "{output:?}");
         }
+    }
+
+    /// A writer that cannot take a frame and takes everything else.
+    struct RefusesFrames(Vec<u8>);
+
+    impl Write for RefusesFrames {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.starts_with(b"FRAME") {
+                return Err(std::io::ErrorKind::Other.into());
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_session_that_cannot_send_a_frame_says_so() {
+        let mut server = test_server();
+        let mut reader = BufReader::new(Cursor::new(Vec::new()));
+        let mut writer = RefusesFrames(Vec::new());
+        server.handle_complete(
+            &mut reader,
+            &mut writer,
+            CompleteParams {
+                filesystem: Arc::default(),
+                prefix: "fo".to_string(),
+                cursor_row: 5,
+                cursor_col: 2,
+                term_cols: 80,
+                term_rows: 24,
+                prev_popup_row: None,
+                prev_popup_height: None,
+                command_position: false,
+                command_context: None,
+                accept_single: false,
+                reuse_popup: false,
+                shift_tab_sequence: None,
+            },
+            "foobar\tcommand\tcommand\nfoobaz\tcommand\tcommand\n",
+        );
+        assert_eq!(String::from_utf8_lossy(&writer.0), "ERROR frame failed\n");
     }
 
     #[test]
