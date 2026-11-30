@@ -102,17 +102,6 @@ _zacrs_current_context_key() {
     REPLY=1
 }
 
-# Check if the last word in buffer is in command position
-# (first word, or immediately after | || && ;)
-# Args: $1=buffer $2=prefix (last word)
-# Returns: 0 if command position, 1 otherwise
-_zacrs_is_cmd_pos() {
-    [[ "$1" == "$2" ]] && return 0
-    local -a _toks=( ${(z)1} )
-    (( ${#_toks} >= 2 )) && [[ "${_toks[-2]}" == ('|'|'||'|'&&'|';') ]] && return 0
-    return 1
-}
-
 # Return the current simple-command context through the cursor, normalized to
 # one space between parsed words. Separators start a new simple command. A
 # trailing blank is preserved so patterns such as "cargo *" match a new
@@ -142,6 +131,17 @@ _zacrs_command_context() {
         (( ${#_segment} <= 1 )) && _zacrs_command_context_is_command=1
     fi
     return 0
+}
+
+# Whether $2 is the command word at the end of $1, by the reading of the line
+# the engine is told. A word that is only part of what stands there, such as
+# the value in "FOO=value", is not. Nor is one the line does not end in as
+# typed, such as the inside of a closed quote: a selection replaces as many
+# characters as the word has.
+_zacrs_is_cmd_pos() {
+    local REPLY _zacrs_command_context_is_command=0
+    [[ "$1" == *"$2" ]] && _zacrs_command_context "$1" &&
+        (( _zacrs_command_context_is_command )) && [[ "$REPLY" == "$2" ]]
 }
 
 # Byte-length fields preserve multiline input without evaluation or encoders.

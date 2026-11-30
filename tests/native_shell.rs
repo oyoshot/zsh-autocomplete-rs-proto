@@ -508,6 +508,26 @@ fn zsh_key_that_gathers_asks_for_the_cursor_position_once() {
 }
 
 #[test]
+fn zsh_collection_retries_a_lazy_completer_for_the_popup_and_for_tab() {
+    for daemon in ["1", "0"] {
+        run_popup_script(
+            include_str!("support/popup_collect_retry.zsh"),
+            &[("ZACRS_TEST_DAEMON", daemon)],
+        );
+    }
+}
+
+#[test]
+fn zsh_command_tables_answer_at_the_command_position_the_engine_is_told() {
+    run_popup_script(include_str!("support/popup_command_position.zsh"), &[]);
+}
+
+#[test]
+fn zsh_burst_of_keys_ends_with_a_pass_for_the_final_text() {
+    run_popup_script(include_str!("support/popup_burst_settles.zsh"), &[]);
+}
+
+#[test]
 fn zsh_daemon_found_for_an_older_cli_keeps_its_capabilities() {
     run_popup_script(include_str!("support/popup_old_cli_handshake.zsh"), &[]);
 }
