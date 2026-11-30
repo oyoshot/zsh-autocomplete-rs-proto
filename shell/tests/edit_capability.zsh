@@ -54,6 +54,8 @@ assert_equal 0 "$connections" 'and the daemon is not contacted'
 assert_equal -2 "$_zacrs_edit_transport_state" 'the next new line asks the daemon again'
 assert_equal 1 "$_zacrs_daemon_available" 'the daemon stays in use for popups'
 
+typeset real_ping="$functions[_zacrs_ping_daemon]"
+
 # At the next new line the daemon is asked again. While it still names no
 # abbreviation requests, expansion stays off and the question stays open; once
 # it does, expansion is back.
@@ -77,5 +79,50 @@ _zacrs_read_capabilities "$new"
 connections=0
 _zacrs_abbreviation_request reset || :
 assert_equal 1 "$connections" 'a daemon that named them is contacted'
+
+# A daemon that never knew these requests has taken the place of one that
+# did, and no request failed in between: the adapter still believes the first
+# handshake. A real socket and a stand-in for such a daemon, which answers a
+# ping without naming the capability and anything else as an unknown request.
+unfunction zsocket zmodload
+zmodload zsh/net/socket
+typeset socket_dir="$(mktemp -d /tmp/zx.XXXXXX)"
+_zacrs_socket_path="$socket_dir/s"
+functions[_zacrs_ping_daemon]="$real_ping"
+zsh -fc '
+    zmodload zsh/net/socket
+    zsocket -l "$1"; integer listener=$REPLY client
+    : > "$2"
+    while zsocket -a $listener; do
+        client=$REPLY
+        IFS= read -r -u $client line
+        print -r -- "$line" >> "$2"
+        if [[ "$line" == ping* ]]; then
+            print -r -u $client -- "OK filesystem=2 100"
+        else
+            print -r -u $client -- "ERROR unknown request"
+        fi
+        exec {client}>&-
+    done
+' zsh "$_zacrs_socket_path" "$socket_dir/log" &!
+typeset -i server=$!
+{
+    while [[ ! -e "$socket_dir/log" ]]; do sleep 0.01; done
+    _zacrs_edit_transport_state=1
+    _zacrs_daemon_available=1
+    _zacrs_daemon_edit=1
+    request_status=0
+    _zacrs_abbreviation_request reset || request_status=$?
+    assert_equal 1 "$request_status" 'a request the daemon does not know fails'
+    assert_equal 0 "$_zacrs_daemon_edit" 'and its answer is taken for the daemon not knowing such requests'
+    assert_equal -2 "$_zacrs_edit_transport_state" 'which is asked about again at the next new line, not held against expansion until a reload'
+    _zacrs_reset_enter_selection
+    assert_equal -2 "$_zacrs_edit_transport_state" 'the stand-in still does not name them'
+    typeset -a refused=( ${(M)${(f)"$(<"$socket_dir/log")"}:#abbreviation*} )
+    assert_equal 1 "${#refused}" 'and was sent the one request it refused'
+} always {
+    kill $server 2>/dev/null || :
+    rm -rf -- "$socket_dir"
+}
 
 (( failures == 0 ))
