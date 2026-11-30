@@ -1271,7 +1271,7 @@ impl DaemonServer {
                 self.maybe_reload_config();
                 let _ = writeln!(
                     writer,
-                    "OK enter_expansion={} edit_context=2 filesystem=2 names=1 snapshot=1 space_expansion={}",
+                    "OK enter_expansion={} edit_context=2 filesystem=2 snapshot=1 space_expansion={}",
                     u8::from(self.config.expand_abbreviation_on_enter),
                     u8::from(self.config.expand_abbreviation_on_space)
                 );

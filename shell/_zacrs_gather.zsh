@@ -1,25 +1,24 @@
-# zsh-autocomplete-rs: what the adapter gathers besides native completion
+# zsh-autocomplete-rs: candidate gathering (fallback)
 #
-# The shell's command tables, sent when native completion returns nothing for
-# a command word (format: text\tdescription\tkind), and the facts of a file
-# query, which the engine answers.
+# Fallback candidate sources when compsys (_zacrs_compsys) returns no results:
+# the command/alias/builtin/function tables here, and the facts of a file
+# query, which Rust answers.
 
-# Set the caller's candidates_str to every command, alias, builtin and
-# function whose name starts with the character $1. The names are not matched
-# against the word: their kinds end in "_rescue", by which the engine knows
-# them, and it offers those the word begins or, failing that, near ones.
+# Set the caller's candidates_str to the names in the shell's command tables
+# that match the pattern $1, one "text\tdescription\tkind" line each, with $2
+# appended to the kind. Read in this shell: a subshell per key costs more than
+# the tables do.
 _zacrs_command_names() {
-    local first="${(b)1}"
     local -a names lines
-    names=( ${(k)commands[(I)$first*]} )
-    lines+=( ${^names}$'\tcommand\tcommand_rescue' )
-    names=( ${(k)aliases[(I)$first*]} )
-    lines+=( ${^names}$'\talias\talias_rescue' )
-    names=( ${(k)builtins[(I)$first*]} )
-    lines+=( ${^names}$'\tbuiltin\tbuiltin_rescue' )
+    names=( ${(k)commands[(I)$1]} )
+    lines+=( ${^names}$'\tcommand\tcommand'$2 )
+    names=( ${(k)aliases[(I)$1]} )
+    lines+=( ${^names}$'\talias\talias'$2 )
+    names=( ${(k)builtins[(I)$1]} )
+    lines+=( ${^names}$'\tbuiltin\tbuiltin'$2 )
     # Functions that start with an underscore are internal.
-    names=( ${${(k)functions[(I)$first*]}:#_*} )
-    lines+=( ${^names}$'\tfunction\tfunction_rescue' )
+    names=( ${${(k)functions[(I)$1]}:#_*} )
+    lines+=( ${^names}$'\tfunction\tfunction'$2 )
     candidates_str="${(pj:\n:)lines}"
 }
 

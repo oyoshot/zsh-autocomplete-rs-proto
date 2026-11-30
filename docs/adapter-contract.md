@@ -30,8 +30,7 @@ could have, the decision belongs in the engine and the adapter sends the inputs.
 |---|---|---|---|
 | Edit state | yes | `BUFFER`, `CURSOR`, editor kind | One snapshot per request |
 | Word being completed | yes | Native completion (`IPREFIX`, `PREFIX`, `words`, `CURRENT`) | The adapter does not split on spaces itself |
-| Candidates | yes | Native completion | Text, and description and kind where the shell has them |
-| Command names | no | The shell's tables of commands, aliases, builtins and functions | Sent when native completion returns nothing for a command word: every name that shares the word's first character, not matched against the word. The engine offers those the word begins or, for a word of three characters or more, near ones |
+| Candidates | yes | Native completion, shell tables | Text, and description and kind where the shell has them |
 | Lookup environment | yes | `PWD`, `HOME`, the options that change completion | Sent as values, not folded into a key the engine cannot read |
 | Command context | no | Native lexer | Command words through the cursor, and whether the cursor is on the command word |
 | Whether a candidate set is independent of the typed prefix | no | Declared by the source of the set; native completers cannot declare it | See "First use" |
@@ -362,8 +361,7 @@ found by reading and not confirmed by running.
 
 | Rule | Difference | Status |
 |---|---|---|
-| Roles | The adapter decides when the fallback sources are tried: files and command names only after native completion has returned nothing. It also decides the blank-buffer skip and "always accept a single candidate on Tab" | read |
-| 6 | Command names are told from other candidates by a kind ending in `_rescue`, a token in the candidate list and not a part the verb announces. A daemon without `names=1` would match all of them against the word, so the adapter sends it none, and a word native completion does not know gets no popup until that daemon is restarted. The subprocess has no handshake and is taken to be as new as the adapter | read |
+| Roles | Source order (native, then files, then command tables), the three-character threshold for typo rescue, the blank-buffer skip and "always accept a single candidate on Tab" are decided in the adapter | read |
 | Roles | The adapter decides when native completion is run a second time: when the first run returns nothing and either a chained selection just happened or nothing follows the last space, which is not always where the word starts | confirmed |
 | 1 | Command position has two definitions, and candidate kinds need both to agree: the native context, and a handwritten tokenizer that splits the line at `\|`, `\|&`, `\|\|`, `&&`, `&`, `;` and line breaks. The tokenizer alone is what the engine is told and what the command-table fallback and typo rescue go by. It does not take the word after an assignment (`FOO=1 gi`), after an opening `(` or after `if` for a command word. Nor the word after a precommand such as `sudo`, which is intended for kinds: such a name runs as an external program | confirmed |
 | 1 | The typed word is the native one after a gather and "text after the last space" for the cache probe and for popup reuse. The engine splits the snapshot the same way to name a cache entry, and stores a gathered set only when the two words agree, so a word that starts elsewhere (after `>`, `;` or a quote) is never cached | confirmed |

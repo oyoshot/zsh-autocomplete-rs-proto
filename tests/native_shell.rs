@@ -518,12 +518,12 @@ fn zsh_collection_retries_a_lazy_completer_for_the_popup_and_for_tab() {
 }
 
 #[test]
-fn zsh_command_names_are_sent_at_the_command_position_the_engine_is_told() {
+fn zsh_command_tables_answer_at_the_command_position_the_engine_is_told() {
     run_popup_script(include_str!("support/popup_command_position.zsh"), &[]);
 }
 
 #[test]
-fn zsh_engine_chooses_among_the_command_names_the_adapter_sends() {
+fn zsh_command_tables_offer_names_begun_or_near_and_leave_tab_to_zsh_otherwise() {
     for daemon in ["1", "0"] {
         run_popup_script(
             include_str!("support/popup_command_names.zsh"),

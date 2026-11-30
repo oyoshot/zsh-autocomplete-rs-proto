@@ -4,8 +4,9 @@ stty rows 24 cols 100
 zmodload zsh/zle
 autoload -Uz add-zle-hook-widget
 gizmo() { : }
+alias gizal=true
 source "$ZACRS_PLUGIN"
-# Native completion finds nothing, so the shell's command tables are sent.
+# Native completion finds nothing, so the shell's command tables are asked.
 # It may still say which word it was completing.
 typeset -g _test_native_word=''
 _zacrs_compsys() {
@@ -28,7 +29,7 @@ _test_collect() {
     _zacrs_collect_candidates
     # The source of the entry for the function defined above, if any.
     found=( ${${(M)${(f)candidates_str}:#gizmo$'\t'*}##*$'\t'} )
-    print -r -- "$1:${found:+sent}" >> "$HOME/collected"
+    print -r -- "$1:${(j:,:)found}" >> "$HOME/collected"
 }
 _test_cases() {
     _test_collect first-word 'giz'
@@ -51,11 +52,17 @@ _test_cases() {
     _test_collect open-quote '"gizmx' gizmx
     _test_collect closed-quote '"gizmx"' gizmx
     _test_collect closed-quote-after-and 'ls && "gizmx"' gizmx
-    _test_collect two-characters 'gx'
-    _test_collect path './giz'
-    # A daemon that does not choose among the names gets none.
-    local _zacrs_daemon_available=1 _zacrs_daemon_names=0
-    _test_collect older-daemon 'giz'
+    # Each table's rows, as the engine reads them: text, description, kind.
+    local prefix='' prefix_len=0 candidates_str=''
+    BUFFER='giza'; CURSOR=4; _test_native_word=''
+    _zacrs_collect_candidates
+    print -r -- "$candidates_str" > "$HOME/alias-rows"
+    BUFFER='prin'; CURSOR=4
+    _zacrs_collect_candidates
+    print -r -- "$candidates_str" > "$HOME/builtin-rows"
+    BUFFER='zs'; CURSOR=2
+    _zacrs_collect_candidates
+    print -r -- "$candidates_str" > "$HOME/command-rows"
     BUFFER=''
     print -r -- done > "$HOME/done"
 }
@@ -71,37 +78,41 @@ start_shell
 send_keys $'\x19'
 wait_file done done
 
-# The names in the command tables are sent for a word that has been started
-# in command position, whatever its length or spelling: which of them are
-# offered is the engine's choice. "Command position" is read as the engine is
-# told it. The reading used here before did not know "&" or
+# The command tables answer for a word that has been started in command
+# position, and a misspelt one is rescued there. "Command position" is read as
+# the engine is told it. The reading used here before did not know "&" or
 # "|&", missed a first word after a space, and took the position after a
 # finished command word for the command's own. It also rescued a word inside
 # a closed quote, whose selection then replaced the wrong characters.
-expected='first-word:sent
-after-pipe:sent
-after-semicolon:sent
-after-background:sent
-after-pipe-both:sent
-after-leading-space:sent
+expected='first-word:function
+after-pipe:function
+after-semicolon:function
+after-background:function
+after-pipe-both:function
+after-leading-space:function
 argument:
 argument-after-pipe:
 next-argument:
 nothing-started:
-misspelt:sent
-misspelt-after-background:sent
+misspelt:function_rescue
+misspelt-after-background:function_rescue
 misspelt-argument:
 after-operator:
 after-or:
 assigned-value:
-misspelt-native-word:sent
+misspelt-native-word:function_rescue
 open-quote:
 closed-quote:
-closed-quote-after-and:
-two-characters:sent
-path:
-older-daemon:'
+closed-quote-after-and:'
 [[ "$(<"$HOME/collected")" == "$expected" ]] ||
-    fail "command names were sent at other positions: ${(qqq)$(<"$HOME/collected")}"
+    fail "command tables answered at other positions: ${(qqq)$(<"$HOME/collected")}"
 
-print -r -- 'ok: command names are sent where the engine is told the command position is'
+typeset tab=$'\t'
+[[ "$(<"$HOME/alias-rows")" == "gizal${tab}alias${tab}alias" ]] ||
+    fail "alias rows: ${(qqq)$(<"$HOME/alias-rows")}"
+[[ $'\n'"$(<"$HOME/builtin-rows")"$'\n' == *$'\n'"print${tab}builtin${tab}builtin"$'\n'* ]] ||
+    fail "builtin rows: ${(qqq)$(<"$HOME/builtin-rows")}"
+[[ $'\n'"$(<"$HOME/command-rows")"$'\n' == *$'\n'"zsh${tab}command${tab}command"$'\n'* ]] ||
+    fail "command rows: ${(qqq)$(<"$HOME/command-rows")}"
+
+print -r -- 'ok: the command tables answer where the engine is told the command position is'

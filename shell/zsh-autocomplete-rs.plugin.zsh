@@ -60,8 +60,6 @@ typeset -gi _zacrs_chain_retry=0
 typeset -g _zacrs_daemon_available=0
 typeset -gi _zacrs_daemon_filesystem=0
 typeset -gi _zacrs_daemon_snapshot=0
-# The daemon chooses among command-table names sent unfiltered.
-typeset -gi _zacrs_daemon_names=0
 # The fields _zacrs_current_context_key last recorded.
 typeset -ga _zacrs_snapshot=()
 typeset -g _zacrs_snapshot_frame=""
@@ -241,16 +239,13 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         _zacrs_daemon_available=0
         _zacrs_daemon_filesystem=0
         _zacrs_daemon_snapshot=0
-        _zacrs_daemon_names=0
         _zacrs_daemon_next_retry=$(( SECONDS + 1 ))
     }
 
     _zacrs_read_filesystem_capability() {
         _zacrs_daemon_filesystem=0
         _zacrs_daemon_snapshot=0
-        _zacrs_daemon_names=0
         [[ " $1 " == *' filesystem=2 '* ]] && _zacrs_daemon_filesystem=1
-        [[ " $1 " == *' names=1 '* ]] && _zacrs_daemon_names=1
         [[ " $1 " == *' snapshot=1 '* ]] && _zacrs_daemon_snapshot=1
         return 0
     }
@@ -950,8 +945,29 @@ _zacrs_keep_unread_stale() {
 
 # === Shared completion helpers ===
 
+# Choose the fallback source once native completion has produced nothing.
+# Writes the caller's prefix, prefix_len and candidates_str, and expects the
+# caller to have reset _zacrs_filesystem_requested. Returns 0 when the shell
+# command tables supplied the candidates.
+_zacrs_fallback_candidates() {
+    if _zacrs_filesystem_query_current; then
+        _zacrs_filesystem_requested=1
+        prefix="$_zacrs_filesystem_prefix"
+        prefix_len=${#_zacrs_filesystem_prefix}
+        return 1
+    fi
+    # The tables are searched for a word that has been started, in command
+    # position. The word is a pattern here, as it is to the shell.
+    local word="${LBUFFER##* }"
+    [[ -n "$word" ]] && _zacrs_is_cmd_pos "$LBUFFER" "$word" || return 1
+    _zacrs_command_names "${word}*" ""
+    [[ -n "$candidates_str" ]] || return 1
+    prefix="$word"
+    prefix_len=${#word}
+}
+
 # Collect candidates for the word at the cursor, for the automatic popup and
-# for Tab alike: native completion, then what the engine may fall back on.
+# for Tab alike: native completion, then the fallback sources.
 # Caller must declare: local prefix prefix_len candidates_str
 # (zsh dynamic scoping lets us write to these from here, and lets a completer
 # see this function's locals, hence their names)
@@ -983,20 +999,12 @@ _zacrs_collect_candidates() {
             break
         fi
     done
-    # With nothing from native completion, files are the engine's to list
-    # where a file query is valid.
-    if [[ -z "$candidates_str" ]] && _zacrs_filesystem_query_current; then
-        _zacrs_filesystem_requested=1
-        prefix="$_zacrs_filesystem_prefix"
-        prefix_len=${#_zacrs_filesystem_prefix}
-    fi
-    # For a command word the shell's tables may hold what native completion
-    # did not return. Which of the names are offered is the engine's choice.
-    # A daemon that does not make it gets none: it would match all of them.
-    if [[ -z "$candidates_str" && -n "$prefix" && "$prefix" != */* ]] &&
-        (( _zacrs_daemon_names || ! _zacrs_daemon_available )) &&
-        _zacrs_is_cmd_pos "$LBUFFER" "$prefix"; then
-        _zacrs_command_names "$prefix[1]"
+    [[ -n "$candidates_str" ]] || _zacrs_fallback_candidates || :
+    if [[ -z "$candidates_str" && ${#prefix} -ge 3 && "$prefix" != */* ]] \
+        && _zacrs_is_cmd_pos "$LBUFFER" "$prefix"; then
+        # Names that share the word's first character, marked for the engine
+        # to match by typo.
+        _zacrs_command_names "${(b)prefix[1]}*" _rescue
     fi
 }
 

@@ -233,9 +233,12 @@ impl FuzzyMatcher {
             };
         }
 
-        let names = CommandNames::choose(candidates, query, fuzzy_scope);
-        let fuzzy_scope = names.scope.as_deref().or(fuzzy_scope);
-        let max_typos = names.max_typos;
+        let max_typos =
+            if query.chars().count() >= 3 && has_typo_rescue_candidates(candidates, fuzzy_scope) {
+                typo_rescue_max_typos(query)
+            } else {
+                0
+            };
         let matches = self.filter_frizbee_matches(candidates, query, fuzzy_scope, max_typos);
         if matches.is_empty() {
             let overshoot =
@@ -330,48 +333,17 @@ impl FuzzyMatcher {
     }
 }
 
-/// What a query makes of the shell's command-table names. An adapter sends
-/// them unfiltered, as the names sharing the word's first character, under
-/// kinds ending in `_rescue`.
-struct CommandNames {
-    /// The candidates left to match, where that is fewer than the caller's.
-    scope: Option<Vec<usize>>,
-    max_typos: u16,
+fn has_typo_rescue_candidates(candidates: &[Candidate], fuzzy_scope: Option<&[usize]>) -> bool {
+    match fuzzy_scope {
+        Some(scope) => scope
+            .iter()
+            .any(|&candidate_idx| candidates[candidate_idx].is_typo_rescue()),
+        None => candidates.iter().any(Candidate::is_typo_rescue),
+    }
 }
 
-impl CommandNames {
-    /// Names the query begins are ordinary matches and hide the rest. With
-    /// none, a query of three characters or more is matched against near
-    /// names, and a shorter one against no names at all.
-    fn choose(candidates: &[Candidate], query: &str, fuzzy_scope: Option<&[usize]>) -> Self {
-        let any = |wanted: &dyn Fn(&Candidate) -> bool| match fuzzy_scope {
-            Some(scope) => scope.iter().any(|&index| wanted(&candidates[index])),
-            None => candidates.iter().any(wanted),
-        };
-        let mut choice = Self {
-            scope: None,
-            max_typos: 0,
-        };
-        if !any(&Candidate::is_typo_rescue) {
-            return choice;
-        }
-        let begun = |name: &Candidate| name.is_typo_rescue() && name.text.starts_with(query);
-        let any_begun = any(&begun);
-        let length = query.chars().count();
-        if !any_begun && length >= 3 {
-            choice.max_typos = if length >= 5 { 2 } else { 1 };
-            return choice;
-        }
-        let kept = |index: &usize| {
-            let candidate = &candidates[*index];
-            !candidate.is_typo_rescue() || (any_begun && begun(candidate))
-        };
-        choice.scope = Some(match fuzzy_scope {
-            Some(scope) => scope.iter().copied().filter(kept).collect(),
-            None => (0..candidates.len()).filter(kept).collect(),
-        });
-        choice
-    }
+fn typo_rescue_max_typos(query: &str) -> u16 {
+    if query.chars().count() >= 5 { 2 } else { 1 }
 }
 
 impl FuzzyMatcher {
@@ -861,62 +833,6 @@ fn sort_scored_matches(results: &mut [ScoredMatch], candidates: &[Candidate], or
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn names(query: &str, lines: &[&str], scope: Option<&[usize]>) -> (Vec<String>, MatchMode) {
-        let candidates: Vec<Candidate> = lines.iter().map(|l| Candidate::parse_line(l)).collect();
-        let result = FuzzyMatcher::new().filter_with_mode(&candidates, query, scope);
-        let mut texts: Vec<String> = result
-            .matches
-            .iter()
-            .map(|row| candidates[row.candidate_idx].text.clone())
-            .collect();
-        texts.sort();
-        (texts, result.mode)
-    }
-
-    const TABLE: &[&str] = &[
-        "git\tcommand\tcommand_rescue",
-        "git-lfs\tcommand\tcommand_rescue",
-        "gitk\tcommand\tcommand_rescue",
-        "gist\talias\talias_rescue",
-        "grep\tcommand\tcommand_rescue",
-        "gq\t\tabbreviation",
-    ];
-
-    #[test]
-    fn command_names_the_query_begins_hide_the_near_ones() {
-        let (texts, mode) = names("git", TABLE, None);
-        assert_eq!(texts, ["git", "git-lfs", "gitk"]);
-        assert_eq!(mode.max_typos, 0);
-        // Not every name the letters occur in: only those it begins.
-        assert_eq!(
-            names("gi", TABLE, None).0,
-            ["gist", "git", "git-lfs", "gitk"]
-        );
-        assert_eq!(names("g", TABLE, None).0.len(), 6);
-    }
-
-    #[test]
-    fn near_command_names_need_three_characters() {
-        let (texts, mode) = names("gti", TABLE, None);
-        assert!(texts.contains(&"git".to_string()), "{texts:?}");
-        assert_eq!(mode.max_typos, 1);
-        // Two characters that begin no name match no name, by typo or by
-        // the letters occurring in it; other candidates are matched as ever.
-        let (texts, mode) = names("gp", TABLE, None);
-        assert_eq!(texts, Vec::<String>::new());
-        assert_eq!(mode.max_typos, 0);
-        assert_eq!(names("gq", TABLE, None).0, ["gq"]);
-    }
-
-    #[test]
-    fn command_names_are_chosen_within_the_scope_given() {
-        // Without "git", "git-lfs" and "gitk" in scope nothing begins "git".
-        let (texts, mode) = names("git", TABLE, Some(&[3, 4, 5]));
-        assert_eq!(texts, ["gist"]);
-        assert_eq!(mode.max_typos, 1);
-        assert_eq!(names("gi", TABLE, Some(&[0, 4, 5])).0, ["git"]);
-    }
 
     #[test]
     fn folded_files_and_smart_case_rows_keep_separate_matching_rules() {
