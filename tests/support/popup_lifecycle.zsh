@@ -132,6 +132,16 @@ assert_fresh_line() {
         || fail "stale state at line $expected: $(<"$HOME/state")"
     [[ "$(<"$HOME/other-count")" == "$expected" ]] \
         || fail "competing line-init hook count: $(<"$HOME/other-count"), expected $expected"
+    # The line starts before its prompt has been read from the terminal.
+    # Without the prompt in hand, everything read so far would count as
+    # written after it, the erasing of the old popup included.
+    local attempt
+    for attempt in {1..300}; do
+        [[ "$pty_output" == *'└─▶ '* ]] && break
+        sleep 0.01
+        drain_pty
+    done
+    [[ "$pty_output" == *'└─▶ '* ]] || fail "waiting for the prompt of line $expected"
     local after_prompt="${pty_output##*└─▶ }"
     [[ "$after_prompt" != *$'\e[2K'* ]] || fail 'erased a row after displaying the new prompt'
 }
