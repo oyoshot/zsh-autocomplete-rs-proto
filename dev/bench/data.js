@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796007256706,
+  "lastUpdate": 1796011430346,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -31667,6 +31667,282 @@ window.BENCHMARK_DATA = {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 710,
             "range": "± 2",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "039315b24eab58d04939855c6e606a46a4405248",
+          "message": "docs(contract): say what the screen holds at rest, and check it against a model (#236)\n\n* docs(contract): say when the adapter must ask, and check it against a model\n\nRule 8 and the two specifications say that nothing wrong is shown. An\nadapter that never asked would satisfy them. Rule 9 states the other half:\nwhenever the shell waits for a key with none typed ahead, the adapter has\nasked about the current snapshot, and it may leave a request out only for\na reason of transport.\n\nAsking.tla follows the Zsh adapter's redraw hook and checks that for the\nautomatic popup. It holds for the code as it is, is violated for the code\nbefore #235, and shows what the result rests on: Zsh running the redraw\nhook after every key.\n\nThree differences from rule 9 join the list of where the code differs.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* docs(contract): state rule 9 by what the screen holds, and model that\n\nThree reviews found the first wording wrong. It let the adapter skip a\nsnapshot it had already asked about, which is exactly what the fault\nfixed in #235 did, while the model required a popup on the screen: the\nrule and its check said different things.\n\nRule 9 now says that at rest the last answer carried out is the engine's\nfor the current snapshot and terminal size, and has not been undone. The\nmodel tracks the answer standing on the screen instead of a popup, drops\na variable that carried nothing, lets a stored answer be drawn with keys\npending as the code does, and follows TRAPWINCH: a resize with a popup up\nis a second way the code leaves the shell at rest with nothing shown.\n\nThe text no longer says the model equals the code, that abbreviations\nonly add requests, or that the test counts hook runs. The row about\nZsh running the hook was an assumption, not a difference, and moved.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* docs(contract): say what counts as a call and which replies settle the screen\n\nA second pair of reviews found rule 9 still loose. It did not say whether\na resize is a call, so the two resize configurations could not be called\nviolations; it named \"the last answer carried out\", which a Gather or an\nEdit also is; and the first budget row allowed no request after a resize.\n\nThe model no longer forgets the remembered text on a resize when no popup\nwas up, as TRAPWINCH does not, and gains a configuration without the\nborrowed widget so that the claim about it is a checked result. The text\nlists every way the property is weaker than the rule, and the table gains\nthe Enter expansion that leaves the line unasked.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* docs(contract): four statements a third review found too strong\n\nRule 9 required putting a request off on a fact the adapter may lack. A\nrequest dropped for typed-ahead keys does not end with its answer on the\nscreen. The growing-terminal row spoke for Tab as well as the hook. And\na widget that erases the screen, clear-screen, loses the popup with the\nhook running and nothing changed: it is outside the model and is now a\nrow among the differences.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T12:54:54+09:00",
+          "tree_id": "3a7340b98dd639028be4e73bee62a13dce97d51d",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/039315b24eab58d04939855c6e606a46a4405248"
+        },
+        "date": 1796011429626,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 5017,
+            "range": "± 309",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 64427,
+            "range": "± 2858",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 733677,
+            "range": "± 22387",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 189744,
+            "range": "± 6319",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 86913,
+            "range": "± 6972",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 60644,
+            "range": "± 3535",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 19789,
+            "range": "± 854",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 20266,
+            "range": "± 1288",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 22303,
+            "range": "± 369",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 152983,
+            "range": "± 5669",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 150676,
+            "range": "± 1265",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 157326,
+            "range": "± 8478",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 160412,
+            "range": "± 7311",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 14028,
+            "range": "± 479",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 151165,
+            "range": "± 824",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 1699068,
+            "range": "± 64734",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 117597,
+            "range": "± 446",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 88606,
+            "range": "± 3673",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 563832,
+            "range": "± 14157",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 227102,
+            "range": "± 13962",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 229471,
+            "range": "± 7825",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 71777,
+            "range": "± 176237",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 118126,
+            "range": "± 17432",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 512715,
+            "range": "± 26307",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 299812,
+            "range": "± 3301",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 394,
+            "range": "± 26",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 20,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 100,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 19,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 77,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 76,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 20,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 37,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 40,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 281332,
+            "range": "± 3165",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 193320,
+            "range": "± 870",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 88,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 615,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 5504,
+            "range": "± 299",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 445,
+            "range": "± 35",
             "unit": "ns/iter"
           }
         ]
