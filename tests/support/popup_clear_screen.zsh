@@ -34,17 +34,19 @@ probe() {
 
 # The whole popup has to come after the clear: one drawn before it is erased
 # with the rest of the screen.
+# wait_popup_after_clear <clears>: after that many clears, the last of them
+# is followed by a popup.
 wait_popup_after_clear() {
-    local attempt after
+    local attempt clear=$'\e[2J'
+    local -a parts
     for attempt in {1..300}; do
         drain_pty
-        if [[ "$pty_output" == *$'\e[2J'* ]]; then
-            after="${pty_output##*$'\e[2J'}"
-            [[ "$after" == *'┌'*'cpu'*'└'* ]] && return 0
-        fi
+        # The output between the clears, so one part more than there are.
+        parts=( "${(@ps:$clear:)pty_output}" )
+        (( ${#parts} > $1 )) && [[ "${parts[-1]}" == *'┌'*'cpu'*'└'* ]] && return 0
         sleep 0.01
     done
-    fail 'waiting for the popup to be drawn after the screen is cleared'
+    fail "waiting for a popup after $1 clear(s): saw $(( ${#parts} - 1 ))"
 }
 
 start_shell
@@ -59,8 +61,23 @@ typeset key
 for key in $'\x0c' $'\x0f'; do
     pty_output=''
     send_keys "$key"
-    wait_popup_after_clear
+    wait_popup_after_clear 1
     probe 'ls|1'
 done
+
+# Two clears typed ahead: the first pass is put off, and the one that runs
+# is for a line the plugin takes for changed.
+pty_output=''
+send_keys $'\x0c\x0c'
+wait_popup_after_clear 2
+probe 'ls|1'
+
+# The line and the clear typed ahead together, with no popup up before.
+send_keys $'\x15'
+probe '|0'
+pty_output=''
+send_keys $'ls\x0c'
+wait_popup_after_clear 1
+probe 'ls|1'
 
 print -r -- 'ok: the popup is drawn again after the screen is cleared'
