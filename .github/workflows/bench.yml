@@ -10,8 +10,12 @@ permissions:
   contents: write
   pull-requests: write
 
+# A newer push to a pull request supersedes its older run. Each push to main
+# gets a group of its own, so none of them is cancelled. Main runs that finish
+# together race to push gh-pages; the benchmark action fetches again and
+# retries when its push is rejected, and adds results in the order runs finish.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 jobs:
