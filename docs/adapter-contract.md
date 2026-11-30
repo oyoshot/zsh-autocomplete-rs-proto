@@ -97,18 +97,22 @@ each reason.
    The adapter may also remember the last snapshot it sent, in order not to
    send the same request twice. It does not use a remembered snapshot to decide
    whether a popup or a cached set is still good; that is 8.1.
-9. **At rest, the screen holds the engine's answer for what is there now.**
+9. **At rest, the screen holds the engine's decision for what is there now.**
    This binds an adapter that is called on every key. When a call into it ends
-   and the shell waits for a key with none typed ahead, the last answer it
-   carried out was the engine's answer for the current snapshot at the current
-   terminal size, and it has not undone that answer since. It leaves a request
-   out only when that already holds. Keys typed ahead put the request off
-   until the last of them; they do not cancel it. The adapter does not answer
-   for the engine: where no popup is wanted, as on a blank line or in a
-   terminal too small, the engine says "Clear".
+   and the shell waits for a key with none typed ahead, the popup on the
+   screen, or its absence, is what the engine decided in reply to a request
+   for the current snapshot at the current terminal size: by "Draw", by
+   "Clear", or by "Nothing" where one of those was already in place. The
+   adapter has not changed it since. It leaves a request out only when that
+   already holds. Keys typed ahead put the request off until the last of
+   them; they do not cancel it. The adapter does not decide for the engine:
+   where no popup is wanted, as on a blank line or in a terminal too small,
+   the engine says "Clear".
 
-   A change that no call follows, such as a trap changing the directory while
-   the shell is idle, is answered at the next call.
+   A resize the shell can report to the adapter is a call like a key. A
+   change the adapter is not called for, such as a trap changing the directory
+   while the shell is idle, is answered at the next call. A resize in a shell
+   that reports neither the change nor the size is outside the rule.
 
 ## Not protected
 
@@ -121,7 +125,7 @@ specification below finds a failure even with all of rule 8 in force.
 
 | Situation | Daemon round trips | Processes started |
 |---|---|---|
-| Snapshot unchanged since the last request, whose answer is still on the screen | 0 | 0 |
+| Snapshot and terminal size unchanged since the last request, whose answer is still on the screen | 0 | 0 |
 | Snapshot changed, engine can answer | 1 | 0 |
 | Snapshot changed, gather needed | 2 | 0, apart from what native completion starts |
 
@@ -263,7 +267,7 @@ liveness is checked.
 [`design/adapter-contract-spec/Asking.tla`](design/adapter-contract-spec/Asking.tla)
 checks rule 9 for the automatic popup, in the form the code keeps it. Neither
 specification above requires the adapter to ask at all. This one follows
-`_zacrs_auto_popup`, the redraw hook of the Zsh adapter, step by step: what it
+the branches of `_zacrs_auto_popup`, the redraw hook of the Zsh adapter: what it
 remembers, when it puts a pass off for typed-ahead keys, and how the insertion
 widget it borrows meanwhile resumes one. TLC explores up to three keys typed
 ahead at any moment, arriving also while a request is being made, over three
@@ -271,20 +275,28 @@ texts, one of which stands for nothing but spaces before the cursor.
 
 The property: whenever the shell waits for a key and none is typed ahead, the
 screen holds the answer to a request for the current text. It is weaker than
-rule 9 in one way. Where the adapter answers for the engine, with only spaces
-before the cursor or in a terminal too small, nothing is required; those are
-differences listed under "Where the code differs today".
+rule 9:
+
+- The text before the cursor stands for the whole snapshot, and the size an
+  answer was for is not tracked beyond whether a popup fits.
+- Where the adapter decides for the engine, with only spaces before the cursor
+  or in a terminal too small, nothing is required. Those are differences
+  listed under "Where the code differs today".
+- A request that is made is taken to end with the engine's answer on the
+  screen. A pass that ends without one, through a failed request or draw, is
+  outside the model.
 
 | Configuration | Differs from the model of the code in | Result |
 |---|---|---|
 | `Asks` | Nothing | Holds (139 states) |
-| `AsksAnswers` | Nothing; the property is instead that no answer ever reaches the screen | Violated, as it must be: the control that `Asks` is not satisfied by never answering |
-| `AsksBeforeFix` | A pass put off before it asked keeps the remembered text, as the code did | Violated: keys are typed ahead while an answer is on the screen, the first clears it and a later one brings the text back, which the hook takes for unchanged |
+| `AsksWithoutWidget` | Putting a pass off does not borrow the insertion widget | Holds (118 states) |
+| `AsksAnswers` | Nothing; the property is instead that no answer ever reaches the screen | Violated, as it must be: answers are reached. That the property fails where nothing asks is `AsksHookSkipped` |
+| `AsksBeforeFix` | A pass put off before it asked keeps the remembered text, as the code did | Violated: an answer is on the screen with keys typed ahead, one of them clears it and a later one brings the text back, which the hook takes for unchanged |
 | `AsksHookSkipped` | Zsh may skip the redraw hook after any key; every key is an insertion | Violated after one key: nothing else asks |
 | `AsksBorrowedSkipped` | Zsh may skip the hook while the insertion widget is borrowed | Violated: the last key typed ahead is not an insertion, so the borrowed widget does not run |
 | `AsksBorrowedSkippedInsertions` | The same, and every key is an insertion | Holds (136 states) |
 | `AsksGrows` | A terminal too small for a popup may grow | Violated: the text typed while it was small is remembered, and growing asks nothing |
-| `AsksResized` | A terminal a popup fits may change size | Violated: Zsh erases the popup, the adapter forgets it, and nothing asks until the next key |
+| `AsksResized` | A terminal a popup fits may change size | Violated: with a popup up, Zsh erases it, the adapter forgets it, and nothing asks until the next key |
 
 What follows from the results, within the model:
 
@@ -297,21 +309,25 @@ What follows from the results, within the model:
   deletion, a cursor movement and a word kill, on one Zsh version; the
   borrowed widget runs only on insertions, so there the hook made the request.
   The test does not count hook runs after the keys in between.
-- With that, the borrowed insertion widget is not needed for the property:
-  `Asks` holds without it. Without it, the widget covers one case
+- With that, the borrowed insertion widget is not needed for the property
+  (`AsksWithoutWidget`). Without it, the widget covers one case
   (`AsksBorrowedSkippedInsertions`), and only if borrowing succeeds, which
   the model assumes and the code does not guarantee when another plugin has
   replaced the widget.
 - `AsksGrows` and `AsksResized` are the two resize rows under "Where the code
-  differs today". Both take it that a resize runs no redraw hook, as one run
-  on a pseudo-terminal with Zsh 5.9.2 showed.
+  differs today". Zsh reports a resize to the adapter through `TRAPWINCH`,
+  which is the call rule 9 means; both take it that a resize runs no redraw
+  hook besides, as one run on a pseudo-terminal with Zsh 5.9.2 showed. A
+  resize while the engine's answer was "no popup" changes nothing in the
+  adapter, and the model, which does not track sizes, sees no fault there.
 
 The property is an invariant of the states where the shell waits, not a
 temporal property. That the shell comes to wait, which needs every request to
 end, is not part of the specification. What else it leaves out is listed at
-the top of the module; the widest gaps are that a request is taken to end with
-its answer on the screen, so a failed draw is outside it, and that Tab and the
-other widgets that write what the hook remembers are not followed.
+the top of the module: Tab and the other widgets that write what the hook
+remembers are not followed, and one count stands for the keys Zsh has not read
+and the keys the adapter has queued again, which the hook cannot see as typed
+ahead.
 
 ## Other shells
 
@@ -336,7 +352,7 @@ kept: they were 20 to 40 lines each, untested, and depended on that helper.
 
 ## Where the code differs today
 
-From a read of the adapter and protocol on 2026-11-28. Items marked "read" were
+From reads of the adapter and protocol between 2026-11-28 and 2026-11-30. Items marked "read" were
 found by reading and not confirmed by running.
 
 | Rule | Difference | Status |
@@ -355,7 +371,8 @@ found by reading and not confirmed by running.
 | 6 | What the daemon said about abbreviation requests is read when the adapter starts and is not forgotten when a popup request fails, so such a request can rest on a handshake with a daemon that has since been replaced | read |
 | 6 | A daemon with the first revision of the file query knows the `render-files` verb and reads a request by its own revision, ignoring newer flags, if it takes the place of a newer daemon between the handshake and the request | read |
 | 9 | With nothing but spaces before the cursor, or in a terminal under 4 rows or 8 columns, the adapter clears the popup itself and asks nothing. The first is the blank-buffer skip above; the size test repeats the engine's `Popup::fits_terminal`, which rule 3 keeps in the engine | read |
-| 9 | After a resize Zsh has erased the popup and the adapter forgets it without asking again, so the shell waits with no popup until the next key | confirmed |
+| 9 | After a resize with a popup up, Zsh has erased the popup and the adapter forgets it without asking again, so the shell waits with no popup until the next key | confirmed |
+| 9 | When Enter expands an abbreviation and editing continues, the adapter clears the popup and remembers the expanded line as handled, so nothing is asked about it | read |
 | 9 | When a terminal too small for a popup grows, nothing is asked until a key changes something the hook compares: it compares the line, the cursor and the lookup environment, not the size | read |
 | Budgets | The cursor position is asked of the terminal on every changed key that draws | confirmed |
 | Budgets | At an argument position where native completion finds nothing and no file request is valid, each changed key starts a subshell for a command-table gather that can only return something at command position | read |
