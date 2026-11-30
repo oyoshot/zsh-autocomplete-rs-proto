@@ -1649,8 +1649,14 @@ impl DaemonServer {
 
         loop {
             let mut msg_line = String::new();
-            if reader.read_line(&mut msg_line).is_err() || msg_line.is_empty() {
-                break; // Connection closed
+            match reader.read_line(&mut msg_line) {
+                // The client closed the connection: there is no one to tell.
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => {
+                    end_session_with_error(writer, session_read_error(&error));
+                    break;
+                }
             }
             let msg_line = msg_line.trim_end();
 
@@ -1664,7 +1670,10 @@ impl DaemonServer {
                     if byte_count > MAX_INLINE_KEY_BYTES {
                         let drained = match drain_key_payload(reader, byte_count) {
                             Ok(bytes) => bytes,
-                            Err(_) => break,
+                            Err(_) => {
+                                end_session_with_error(writer, "ERROR truncated key");
+                                break;
+                            }
                         };
                         let _ = write_apply_result(
                             writer,
@@ -1684,6 +1693,7 @@ impl DaemonServer {
                     }
                     let mut key_buf = vec![0u8; byte_count];
                     if std::io::Read::read_exact(reader, &mut key_buf).is_err() {
+                        end_session_with_error(writer, "ERROR truncated key");
                         break;
                     }
 
@@ -1890,6 +1900,22 @@ impl DaemonServer {
                 Response::Error(format!("clear failed: {}", e))
             }
         }
+    }
+}
+
+/// The last line of a popup session that ends because a request could not be
+/// read. Every request gets a reply line, and so does the wait for one.
+fn end_session_with_error<W: Write>(writer: &mut W, line: &str) {
+    warn!(line, "popup session ended");
+    let _ = writeln!(writer, "{line}");
+    let _ = writer.flush();
+}
+
+fn session_read_error(error: &io::Error) -> &'static str {
+    match error.kind() {
+        // What a read timeout is called differs between platforms.
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "ERROR session timed out",
+        _ => "ERROR session read failed",
     }
 }
 
@@ -4083,6 +4109,101 @@ mod tests {
         let (done, apply) = read_done(&mut reader);
         assert_eq!(done.strip_suffix('\n').unwrap_or(&done), expected_done);
         assert_eq!(apply.strip_suffix('\n').unwrap_or(&apply), expected_apply);
+    }
+
+    /// Everything a popup session writes, given what its client sends. The
+    /// bytes of a frame end without a line break, so the session's last line
+    /// follows them directly.
+    fn session_output<R: std::io::Read>(client: R) -> String {
+        let mut server = test_server();
+        let mut reader = BufReader::new(client);
+        let mut writer = Vec::new();
+        server.handle_complete(
+            &mut reader,
+            &mut writer,
+            CompleteParams {
+                filesystem: Arc::default(),
+                prefix: "fo".to_string(),
+                cursor_row: 5,
+                cursor_col: 2,
+                term_cols: 80,
+                term_rows: 24,
+                prev_popup_row: None,
+                prev_popup_height: None,
+                command_position: false,
+                command_context: None,
+                accept_single: false,
+                reuse_popup: false,
+                shift_tab_sequence: None,
+            },
+            "foobar\tcommand\tcommand\nfoobaz\tcommand\tcommand\n",
+        );
+        let output = String::from_utf8_lossy(&writer).into_owned();
+        assert!(output.starts_with("FRAME "), "{output:?}");
+        output
+    }
+
+    /// A client whose next read fails, after it has sent `sent`.
+    struct FailingClient {
+        sent: Cursor<Vec<u8>>,
+        kind: std::io::ErrorKind,
+    }
+
+    impl std::io::Read for FailingClient {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.sent.read(buf)? {
+                0 => Err(std::io::Error::from(self.kind)),
+                read => Ok(read),
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_that_cannot_read_its_next_request_says_so() {
+        for (kind, line) in [
+            (std::io::ErrorKind::WouldBlock, "ERROR session timed out"),
+            (std::io::ErrorKind::TimedOut, "ERROR session timed out"),
+            (
+                std::io::ErrorKind::ConnectionReset,
+                "ERROR session read failed",
+            ),
+        ] {
+            let client = FailingClient {
+                sent: Cursor::new(Vec::new()),
+                kind,
+            };
+            let output = session_output(client);
+            assert!(
+                output.ends_with(&format!("{line}\n")),
+                "{kind:?}: {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_whose_key_is_cut_short_says_so() {
+        // Three bytes announced and two sent, then the same for a key too
+        // long to be read as one.
+        for sent in [
+            b"KEY 3\nab".to_vec(),
+            format!("KEY {}\nab", super::MAX_INLINE_KEY_BYTES + 1).into_bytes(),
+        ] {
+            let output = session_output(Cursor::new(sent.clone()));
+            assert!(output.ends_with("ERROR truncated key\n"), "{output:?}");
+            // The same when the wait for the rest times out.
+            let client = FailingClient {
+                sent: Cursor::new(sent),
+                kind: std::io::ErrorKind::WouldBlock,
+            };
+            let output = session_output(client);
+            assert!(output.ends_with("ERROR truncated key\n"), "{output:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_whose_client_left_has_no_one_to_tell() {
+        let output = session_output(Cursor::new(Vec::new()));
+        assert!(!output.contains("ERROR"), "{output:?}");
     }
 
     #[test]
