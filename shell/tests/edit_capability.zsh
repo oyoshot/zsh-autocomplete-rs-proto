@@ -107,7 +107,11 @@ zsh -fc '
 ' zsh "$_zacrs_socket_path" "$socket_dir/log" &!
 typeset -i server=$!
 {
-    while [[ ! -e "$socket_dir/log" ]]; do sleep 0.01; done
+    typeset -i waited=0
+    while [[ ! -e "$socket_dir/log" ]]; do
+        (( ++waited <= 500 )) || { print -u2 -r -- 'not ok: the stand-in daemon did not start'; exit 1; }
+        sleep 0.01
+    done
     _zacrs_edit_transport_state=1
     _zacrs_daemon_available=1
     _zacrs_daemon_edit=1
