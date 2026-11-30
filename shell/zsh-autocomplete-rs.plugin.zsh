@@ -1141,6 +1141,10 @@ _zacrs_auto_popup() {
         # next frame to avoid flicker.
         # Just invalidate the snapshot so Tab reuse check uses fresh data.
         _zacrs_reset_popup_snapshot
+    elif (( _zacrs_popup_visible )) && [[ "$LASTWIDGET" == (.|)clear-screen ]]; then
+        # The screen was cleared, and the popup with it, though nothing
+        # compared above changed: draw it again.
+        _zacrs_reset_popup_snapshot
     else
         return
     fi
