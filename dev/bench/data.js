@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795966953539,
+  "lastUpdate": 1796007256706,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -31391,6 +31391,282 @@ window.BENCHMARK_DATA = {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 622,
             "range": "± 1",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d14033497aa49bd8fdfa721bcf4196691916075a",
+          "message": "fix(shell): bring the popup back when typed-ahead keys undo each other (#235)\n\n* fix(shell): bring the popup back when typed-ahead keys undo each other\n\nWith a popup up, a key and the key that undoes it arriving together (a\ncharacter and Backspace, say) left the line without a popup until the\nnext key. The redraw after the first key saw more input typed ahead,\ncleared the popup and put its pass off, but kept the text the last pass\nwas for. The second key brought the line back to exactly that text, so\nthe next redraw took the line for unchanged and did nothing.\n\nA pass that is put off now forgets that text, as a pass whose result is\ndropped after gathering already did.\n\nFound by model checking: a TLA+ model of when the adapter asks (to\nfollow) reported the trace, and the new test reproduces it in real ZLE.\nThe test also covers bursts that end in an insertion, a deletion, a\ncursor movement and a word kill.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* refactor(shell): one function puts a pass off, and the test holds the completer\n\nReview and /simplify on this branch.\n\nBoth type-ahead branches of the redraw hook now did the same three\nthings: clear the popup, forget the text of the last pass, and arrange\nto resume. They are steps of `_zacrs_defer_redraw`, which only those two\ncall. The bug was the two branches disagreeing on the second step.\n\nThe test did not show what it claimed. Its check that a pass was put off\nwas satisfied by typing the command itself, so it did not prove the\nburst landed in the gather, and with the fix in place the reset after a\ngather was no longer covered. The completer now waits on a file the test\ncontrols, so the keys are in the terminal's buffer before the gather\nends, with no timing involved. A burst of one key that changes nothing\ncovers the branch after the gather. Each case uses a word position of\nits own: the daemon had answered a repeated position from its cache,\nwhich skipped the gather the case was about.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(shell): keep `_zacrs_defer_redraw` as it was for its other callers\n\nFolding the clear and the forgetting into `_zacrs_defer_redraw` changed\nwhat it does for callers outside the redraw hook: a lifecycle test, a\ntype-ahead test and the key benchmark call it to set up a deferred\nstate, and expect the popup and the remembered text to stay. In macOS CI\nthe lifecycle test then probed while the extra pass it now caused was\nstill gathering, and saw no popup.\n\nThe shared steps move to `_zacrs_put_off_pass`, which the hook's two\ntype-ahead branches call. A candidate name the spell checker reads as a\ntypo is renamed.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T11:44:54+09:00",
+          "tree_id": "40f8a25d44ccad02c43909de125a1cd8ac964b75",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/d14033497aa49bd8fdfa721bcf4196691916075a"
+        },
+        "date": 1796007255714,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 7335,
+            "range": "± 118",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 84768,
+            "range": "± 2532",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 1215632,
+            "range": "± 24170",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 277465,
+            "range": "± 2098",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 124581,
+            "range": "± 628",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 84684,
+            "range": "± 2585",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 29071,
+            "range": "± 313",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 29341,
+            "range": "± 405",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 33430,
+            "range": "± 803",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 234578,
+            "range": "± 1793",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 234797,
+            "range": "± 1810",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 237757,
+            "range": "± 772",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 244539,
+            "range": "± 2243",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 21598,
+            "range": "± 146",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 235062,
+            "range": "± 1857",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 2559427,
+            "range": "± 23195",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 175983,
+            "range": "± 809",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 134143,
+            "range": "± 1477",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 817729,
+            "range": "± 7326",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 323543,
+            "range": "± 12294",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 320427,
+            "range": "± 1960",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 106403,
+            "range": "± 158058",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 178143,
+            "range": "± 55262",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 910762,
+            "range": "± 24422",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 459634,
+            "range": "± 19519",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 576,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 122,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 97,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 93,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 34,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 50,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 56,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 409783,
+            "range": "± 2284",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 279884,
+            "range": "± 4488",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 119,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 837,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 7540,
+            "range": "± 228",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 710,
+            "range": "± 2",
             "unit": "ns/iter"
           }
         ]
