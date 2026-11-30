@@ -9,6 +9,10 @@
 # appended to the kind. Read in this shell: a subshell per key costs more than
 # the tables do.
 _zacrs_command_names() {
+    # With SH_WORD_SPLIT an empty table would still give a row, and with
+    # GLOB_SUBST a name with a glob character would be expanded as a pattern,
+    # which here, outside a subshell, would end the caller on no match.
+    setopt local_options no_sh_word_split no_glob_subst
     local -a names lines
     names=( ${(k)commands[(I)$1]} )
     lines+=( ${^names}$'\tcommand\tcommand'$2 )

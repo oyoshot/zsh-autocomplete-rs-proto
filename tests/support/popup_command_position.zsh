@@ -52,6 +52,12 @@ _test_cases() {
     _test_collect open-quote '"gizmx' gizmx
     _test_collect closed-quote '"gizmx"' gizmx
     _test_collect closed-quote-after-and 'ls && "gizmx"' gizmx
+    # The user's options do not change what the tables give.
+    () {
+        setopt local_options sh_word_split glob_subst
+        _test_collect misspelt-with-options 'gizmx'
+        _test_collect first-word-with-options 'giz'
+    }
     # Each table's rows, as the engine reads them: text, description, kind.
     local prefix='' prefix_len=0 candidates_str=''
     BUFFER='giza'; CURSOR=4; _test_native_word=''
@@ -103,7 +109,9 @@ assigned-value:
 misspelt-native-word:function_rescue
 open-quote:
 closed-quote:
-closed-quote-after-and:'
+closed-quote-after-and:
+misspelt-with-options:function_rescue
+first-word-with-options:function'
 [[ "$(<"$HOME/collected")" == "$expected" ]] ||
     fail "command tables answered at other positions: ${(qqq)$(<"$HOME/collected")}"
 
