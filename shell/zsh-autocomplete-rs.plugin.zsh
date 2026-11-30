@@ -1328,7 +1328,13 @@ _zacrs_accept_line() {
             _zacrs_record_enter_selection
         fi
     fi
-    _zacrs_prev_lbuffer="$LBUFFER"
+    if (( _keep_editing )); then
+        # The line stays, and it is not the one that was asked about: forget
+        # it, so that the redraw that follows takes it for changed.
+        _zacrs_prev_lbuffer=""
+    else
+        _zacrs_prev_lbuffer="$LBUFFER"
+    fi
     _zacrs_record_prev_editor_state "$BUFFER" $CURSOR
     _zacrs_chain_retry=0
     _zacrs_reset_cache
