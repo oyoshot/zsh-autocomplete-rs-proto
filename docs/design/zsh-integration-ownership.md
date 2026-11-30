@@ -1,6 +1,6 @@
-# Zsh integration ownership (#166)
+# Zsh integration ownership
 
-Implemented against main `8db8fa755be2dde2fc6d8d500115d5601ae5a271`.
+How the Zsh adapter shares `self-insert` and the line hooks with other plugins.
 Automatic Space and Enter expansion remain optional. Rust keeps expansion and
 selection policy; the adapter keeps native context and widget invocation.
 
@@ -54,12 +54,6 @@ Direct invocation or function-body copies of private `_zacrs_*` functions are
 outside that contract. Their reachability cannot be established from ZLE state.
 No foreign aliases are deleted, retargeted or renamed.
 
-Ordinary insertion and expansion separators still delegate exactly once with
-the existing ZLE flags and status. Cursor markers consume the trigger without
-insertion. Native numeric counts, suffixes, search readers, recursive editors,
-unknown syntax, popup invalidation and suggestion cleanup keep their existing
-behavior. No IPC or Rust protocol changes are needed.
-
 ## Hooks and reload
 
 Register fixed line-init and pre-redraw callbacks once. The line-init callback
@@ -80,80 +74,20 @@ including across reloads. Later registrations by other plugins still need to
 respect the standard helper's limitation; zacrs does not patch their dispatcher.
 Accept/cancel widgets and Tab are installed initially and preserved on reload.
 
-The former tests requiring automatic reclamation of independently replaced hooks
-are intentionally superseded by ownership checks. Tests retain exactly-once
-order, cancellation/failure status, recursive editing and saved-chain coverage.
 Upgrade from the old mutable-delegate adapter requires a fresh shell: an early
 source guard refuses the mixed lifecycle before changing helpers or widgets.
 
-## Validation
+## Cost
 
-On Linux / Zsh 5.9.2, the old adapter reproduces #166 with actual FSH loaded after
-it: `No such widget '._zacrs_saved_self_insert'`. The new adapter passes the same
-fixture, including before/after load order, repeated reload, disable/re-enable,
-retained aliases, ordinary insertion and marker offsets 0/middle/end. Actual
-FSH highlighting and actual autosuggestions state are checked. These plugin
-fixtures isolate transport; the existing daemon-backed suite separately covers
-native editing/context and real expansion policy, including compiled adapters.
+A captured entry that has been disabled still forwards every inserted
+character. When this was introduced (#166) that measured about 40 µs per
+character over a shell that never enabled the feature, and about 25 µs over
+the adapter before it, which detached by rewriting the other plugin's alias.
+The cost is deliberate: a fresh shell removes it without modifying another
+plugin's state.
 
-Actual plugin source SHA-256 values used locally:
-
-- FSH: `19167193747abbbf68d5b4248b2d2e3b90777d910b1f4c5f1918bf227676b03c`
-- autosuggestions v0.7.1: `eec7ba8f7a71414ace0ea0fab0908d005b24cf65d83b169c0ff97815d3cfc51a`
-
-Run `shell/tests/insertion_ownership.zsh` with the plugin arguments documented in
-[development.md](../development.md) to repeat these checks. The default shell
-suite uses a representative binder reproducing the exposed-builtin-alias error,
-without downloading plugins. Native macOS execution remains a CI check; it was
-not performed locally.
-
-## Performance
-
-The following historical measurements used the former `dev/bench-zle.py` driver
-(now replaced by `cargo bench --bench zle_bench`), one debug binary built by
-Rust 1.99.1, Zsh 5.9.2, Ryzen 7 9800X3D, Linux 6.18.58.1 / WSL2.
-Baseline shell files are from `8db8fa7`.
-Each state has 3 warmups and 15 measured shells per revision; baseline/candidate
-alternate within each repetition. HOME, configuration and runtime are private.
-Daemon startup is excluded: all startups reuse the same binary's daemon.
-Plain adapters only; compiled startup and real-plugin latency were not benchmarked.
-
-Startup ends at a real line-init readiness marker and includes compinit. Queued
-workloads measure PTY write through an ending ZLE probe, including terminal output
-and control-key overhead. Ordinary input uses 1,000 characters plus Ctrl-U;
-Space workloads use 100 repetitions of `"gs" Space Ctrl-U` or `gs Space Ctrl-U`.
-The deferred batch explicitly arms the existing batching integration before
-1,000 characters. Completion drawing is suppressed; these measurements do not
-establish request-to-visible-candidate latency. Hot-disabled startup includes
-source, a representative outer wrapper capture, disabling config, and reload.
-
-Values below are median [second-smallest, second-largest] of 15 samples, a rough
-10th–90th percentile range. Key workloads are microseconds per character for
-ordinary/batch input and per entire sequence for Space workloads.
-
-| State | Workload | Main | Changed |
-| --- | --- | --- | --- |
-| off | Startup (ms) | 97.15 [95.51, 103.50] | 96.82 [95.46, 100.68] |
-| off | Ordinary (µs/char) | 102.70 [101.39, 105.84] | 103.41 [102.13, 106.24] |
-| off | Quoted Space sequence (µs) | 592.45 [578.76, 648.07] | 598.04 [586.06, 615.74] |
-| off | Expansion sequence (µs) | 394.97 [388.84, 413.36] | 396.47 [387.67, 409.97] |
-| off | Deferred batch (µs/char) | 124.04 [122.67, 129.20] | 124.22 [122.29, 130.14] |
-| on | Startup (ms) | 98.27 [97.02, 100.72] | 97.75 [96.57, 103.08] |
-| on | Ordinary (µs/char) | 134.94 [132.34, 139.90] | 136.23 [133.82, 140.60] |
-| on | Quoted Space sequence (µs) | 1270.57 [1243.55, 1320.19] | 1299.64 [1256.58, 1323.48] |
-| on | Expansion sequence (µs) | 1525.75 [1502.90, 1555.25] | 1552.25 [1512.70, 1603.18] |
-| on | Deferred batch (µs/char) | 137.91 [133.80, 143.00] | 139.42 [134.93, 143.79] |
-| hot-disabled | Startup (ms) | 99.93 [97.54, 102.74] | 102.39 [98.60, 117.78] |
-| hot-disabled | Ordinary (µs/char) | 118.71 [117.29, 122.08] | 143.30 [140.36, 147.32] |
-| hot-disabled | Quoted Space sequence (µs) | 681.51 [661.93, 707.14] | 796.02 [787.51, 831.76] |
-| hot-disabled | Expansion sequence (µs) | 440.59 [433.68, 469.03] | 513.08 [504.73, 532.88] |
-| hot-disabled | Deferred batch (µs/char) | 142.59 [139.56, 147.60] | 142.96 [140.09, 150.25] |
-
-Enabled ordinary input changes by about 1.3 µs/character and expansion sequences
-by about 27 µs, with overlapping ranges. Captured-but-disabled forwarding costs
-about 25 µs/character compared with main's alias-rewriting detach. This retained
-cost is deliberate: a fresh shell removes it without modifying foreign state.
-No general speedup or candidate-display latency improvement is claimed.
+`shell/tests/insertion_ownership.zsh` repeats the checks against the real
+plugins, with the arguments documented in [development.md](../development.md).
 
 ## References
 
