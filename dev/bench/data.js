@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796037081427,
+  "lastUpdate": 1796042272538,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -32495,6 +32495,282 @@ window.BENCHMARK_DATA = {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 714,
             "range": "± 8",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5c427cfe0395e12a28480feddd37b100116b9a36",
+          "message": "fix(shell): draw the popup again after clear-screen (#239)\n\n* fix(shell): draw the popup again after clear-screen\n\nclear-screen erases the popup and changes nothing the redraw hook\ncompares: not the line, the cursor or the lookup environment. The hook\ntook the redraw after it for one with nothing to do, and the shell waited\nwith no popup until the line changed.\n\nThe hook now starts a pass when a popup was up and the last widget was\nclear-screen, under either of its names. It adds no widget and no hook. A\nwidget that clears the screen under a name of its own is still not seen,\nand stays listed against rule 9.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(shell): write the clear before drawing the popup again\n\nA review rebuilt the screen with a terminal emulator and found the first\ncommit did nothing a user could see. clear-screen only queues the clear;\nZsh writes it in the refresh after the redraw hook. The popup drawn in\nthe hook came first and was erased with everything else, and the cursor\nquery was answered with the row from before the clear.\n\nThe hook now has Zsh write the clear first, and forgets the popup's old\nrows as the resize trap does, before the pass. The test accepted the\nclear and the popup in either order; it now wants the whole popup after\nthe clear.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(shell): write the clear before any pass that follows clear-screen\n\nThe clear was written first only where the line had not changed and a\npopup was up. A second look with a terminal emulator found two bursts\nthat take the other branch and still lost the popup: two clears typed\nahead, where the first pass is put off and forgets the line, and a line\ntyped ahead together with a clear. The second was already so before this\nbranch.\n\nThe hook now writes the clear whenever the last widget was clear-screen\nand a pass is about to run. The test covers both bursts.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(shell): erase the popup's rows before forgetting them\n\nThe last commit forgot the popup's rows after clear-screen without\nerasing them, on the grounds that the screen is cleared anyway. A widget\nthe user has put under that name need not clear anything: one that\nempties the line left the whole popup on the screen. The rows are now\nerased first, which costs one write on a real clear.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T21:29:06+09:00",
+          "tree_id": "1833eab22f1dfc060ac0e731cdb0ed87a28e2d97",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/5c427cfe0395e12a28480feddd37b100116b9a36"
+        },
+        "date": 1796042271357,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 6839,
+            "range": "± 179",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 64087,
+            "range": "± 399",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 763445,
+            "range": "± 10150",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 205297,
+            "range": "± 1513",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 88710,
+            "range": "± 2581",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 64873,
+            "range": "± 821",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 24118,
+            "range": "± 128",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 23576,
+            "range": "± 593",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 28781,
+            "range": "± 162",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 183669,
+            "range": "± 1548",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 185144,
+            "range": "± 1333",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 189401,
+            "range": "± 2188",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 192483,
+            "range": "± 1866",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 17203,
+            "range": "± 361",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 184577,
+            "range": "± 1252",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 1969243,
+            "range": "± 21203",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 151361,
+            "range": "± 689",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 116711,
+            "range": "± 338",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 633150,
+            "range": "± 3945",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 221181,
+            "range": "± 2345",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 266412,
+            "range": "± 1699",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 61220,
+            "range": "± 263606",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 114913,
+            "range": "± 201667",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 557681,
+            "range": "± 16512",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 382457,
+            "range": "± 2225",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 591,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 93,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 24,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 85,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 82,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 24,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 33,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 44,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 48,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 279990,
+            "range": "± 2144",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 190801,
+            "range": "± 1400",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 106,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 743,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 6978,
+            "range": "± 71",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 616,
+            "range": "± 2",
             "unit": "ns/iter"
           }
         ]
