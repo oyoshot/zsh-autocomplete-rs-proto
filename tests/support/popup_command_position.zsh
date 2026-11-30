@@ -26,7 +26,10 @@ _test_collect() {
     local -a found
     BUFFER="$2"; CURSOR=${#BUFFER}
     _test_native_word="${3:-}"
+    setopt local_options
+    (( ${4:-0} )) && setopt sh_word_split glob_subst
     _zacrs_collect_candidates
+    unsetopt sh_word_split glob_subst
     # The source of the entry for the function defined above, if any.
     found=( ${${(M)${(f)candidates_str}:#gizmo$'\t'*}##*$'\t'} )
     print -r -- "$1:${(j:,:)found}" >> "$HOME/collected"
@@ -53,11 +56,8 @@ _test_cases() {
     _test_collect closed-quote '"gizmx"' gizmx
     _test_collect closed-quote-after-and 'ls && "gizmx"' gizmx
     # The user's options do not change what the tables give.
-    () {
-        setopt local_options sh_word_split glob_subst
-        _test_collect misspelt-with-options 'gizmx'
-        _test_collect first-word-with-options 'giz'
-    }
+    _test_collect misspelt-with-options 'gizmx' '' 1
+    _test_collect first-word-with-options 'giz' '' 1
     # Each table's rows, as the engine reads them: text, description, kind.
     local prefix='' prefix_len=0 candidates_str=''
     BUFFER='giza'; CURSOR=4; _test_native_word=''
