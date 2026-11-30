@@ -22,6 +22,11 @@ _test_probe() { print -r -- "$BUFFER|$_zacrs_popup_visible" > "$HOME/probe"; }
 zle -N _test_probe
 bindkey '^Y' _test_probe
 bindkey '^O' .clear-screen
+# A widget of the same name that clears nothing and empties the line.
+_test_fake_clear() { BUFFER=''; }
+_test_replace_clear() { zle -N clear-screen _test_fake_clear; }
+zle -N _test_replace_clear
+bindkey '^T' _test_replace_clear
 PROMPT='> '
 RPROMPT=''
 ZSH
@@ -79,5 +84,14 @@ pty_output=''
 send_keys $'ls\x0c'
 wait_popup_after_clear 1
 probe 'ls|1'
+
+# A widget named clear-screen that clears nothing: the popup's rows are still
+# on the screen and have to be erased, not just forgotten.
+send_keys $'\x14'
+pty_output=''
+send_keys $'\x0c'
+probe '|0'
+[[ "$pty_output" == *$'\e[2K'* ]] || fail 'left the popup rows of a line that was emptied'
+[[ "$pty_output" != *$'\e[2J'* ]] || fail 'the stand-in widget cleared the screen after all'
 
 print -r -- 'ok: the popup is drawn again after the screen is cleared'
