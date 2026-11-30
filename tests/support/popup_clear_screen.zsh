@@ -32,6 +32,21 @@ probe() {
     wait_file probe "$1"
 }
 
+# The whole popup has to come after the clear: one drawn before it is erased
+# with the rest of the screen.
+wait_popup_after_clear() {
+    local attempt after
+    for attempt in {1..300}; do
+        drain_pty
+        if [[ "$pty_output" == *$'\e[2J'* ]]; then
+            after="${pty_output##*$'\e[2J'}"
+            [[ "$after" == *'┌'*'cpu'*'└'* ]] && return 0
+        fi
+        sleep 0.01
+    done
+    fail 'waiting for the popup to be drawn after the screen is cleared'
+}
+
 start_shell
 send_keys 'ls'
 wait_output 'the popup before the screen is cleared' '┌' 'cpu' '└'
@@ -44,8 +59,7 @@ typeset key
 for key in $'\x0c' $'\x0f'; do
     pty_output=''
     send_keys "$key"
-    wait_output 'the screen to be cleared' $'\e[2J'
-    wait_output 'the popup after the screen is cleared' '┌' 'cpu' '└'
+    wait_popup_after_clear
     probe 'ls|1'
 done
 
