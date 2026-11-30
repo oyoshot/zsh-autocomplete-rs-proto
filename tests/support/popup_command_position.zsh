@@ -46,9 +46,11 @@ _test_cases() {
     _test_collect misspelt-argument 'ls gizmx'
     _test_collect after-operator 'ls |'
     _test_collect after-or 'ls ||'
-    _test_collect assignment 'FOO=gizmx'
     _test_collect assigned-value 'FOO=gizmx' gizmx
     _test_collect misspelt-native-word 'ls & gizmx' gizmx
+    _test_collect open-quote '"gizmx' gizmx
+    _test_collect closed-quote '"gizmx"' gizmx
+    _test_collect closed-quote-after-and 'ls && "gizmx"' gizmx
     BUFFER=''
     print -r -- done > "$HOME/done"
 }
@@ -68,7 +70,8 @@ wait_file done done
 # position, and a misspelt one is rescued there. "Command position" is read as
 # the engine is told it. The reading used here before did not know "&" or
 # "|&", missed a first word after a space, and took the position after a
-# finished command word for the command's own.
+# finished command word for the command's own. It also rescued a word inside
+# a closed quote, whose selection then replaced the wrong characters.
 expected='first-word:function
 after-pipe:function
 after-semicolon:function
@@ -84,9 +87,11 @@ misspelt-after-background:function_rescue
 misspelt-argument:
 after-operator:
 after-or:
-assignment:
 assigned-value:
-misspelt-native-word:function_rescue'
+misspelt-native-word:function_rescue
+open-quote:
+closed-quote:
+closed-quote-after-and:'
 [[ "$(<"$HOME/collected")" == "$expected" ]] ||
     fail "command tables answered at other positions: ${(qqq)$(<"$HOME/collected")}"
 

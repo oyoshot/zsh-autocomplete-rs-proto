@@ -135,11 +135,13 @@ _zacrs_command_context() {
 
 # Whether $2 is the command word at the end of $1, by the reading of the line
 # the engine is told. A word that is only part of what stands there, such as
-# the value in "FOO=value", is not.
+# the value in "FOO=value", is not. Nor is one the line does not end in as
+# typed, such as the inside of a closed quote: a selection replaces as many
+# characters as the word has.
 _zacrs_is_cmd_pos() {
     local REPLY _zacrs_command_context_is_command=0
-    _zacrs_command_context "$1" && (( _zacrs_command_context_is_command )) &&
-        [[ "$REPLY" == "$2" ]]
+    [[ "$1" == *"$2" ]] && _zacrs_command_context "$1" &&
+        (( _zacrs_command_context_is_command )) && [[ "$REPLY" == "$2" ]]
 }
 
 # Byte-length fields preserve multiline input without evaluation or encoders.
