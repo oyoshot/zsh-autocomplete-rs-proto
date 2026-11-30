@@ -12,9 +12,10 @@ _zacrs_gather() {
         return
     fi
 
-    # Determine if prefix is in command position (first word, or after | ; && ||)
+    # The tables are searched for a word that has been started, in command
+    # position.
     local is_first_word=0
-    _zacrs_is_cmd_pos "$lbuffer" "$prefix" && is_first_word=1
+    [[ -n "$prefix" ]] && _zacrs_is_cmd_pos "$lbuffer" && is_first_word=1
 
     # Command-position candidates
     if (( is_first_word )); then

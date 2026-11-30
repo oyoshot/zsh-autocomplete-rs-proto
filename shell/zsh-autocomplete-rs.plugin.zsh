@@ -997,7 +997,7 @@ _zacrs_collect_candidates() {
     done
     [[ -n "$candidates_str" ]] || _zacrs_fallback_candidates || :
     if [[ -z "$candidates_str" && ${#prefix} -ge 3 && "$prefix" != */* ]] \
-        && _zacrs_is_cmd_pos "$LBUFFER" "$prefix"; then
+        && _zacrs_is_cmd_pos "$LBUFFER"; then
         candidates_str="$(_zacrs_gather_command_rescue "$prefix")"
     fi
 }

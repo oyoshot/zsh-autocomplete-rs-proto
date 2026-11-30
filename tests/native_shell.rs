@@ -518,6 +518,11 @@ fn zsh_collection_retries_a_lazy_completer_for_the_popup_and_for_tab() {
 }
 
 #[test]
+fn zsh_command_tables_answer_at_the_command_position_the_engine_is_told() {
+    run_popup_script(include_str!("support/popup_command_position.zsh"), &[]);
+}
+
+#[test]
 fn zsh_burst_of_keys_ends_with_a_pass_for_the_final_text() {
     run_popup_script(include_str!("support/popup_burst_settles.zsh"), &[]);
 }
