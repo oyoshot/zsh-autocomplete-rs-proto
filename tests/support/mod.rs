@@ -9,6 +9,7 @@ pub fn install_zsh_plugin(root: &Path, compiled: bool) -> PathBuf {
     fs::create_dir_all(&directory).unwrap();
     for name in [
         "zsh-autocomplete-rs.plugin.zsh",
+        "zsh-autocomplete-rs.proxy.zsh",
         "_zacrs_util.zsh",
         "_zacrs_gather.zsh",
         "_zacrs_compsys.zsh",

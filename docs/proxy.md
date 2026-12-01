@@ -1,14 +1,35 @@
 # The proxy (experimental)
 
 `zsh-autocomplete-rs proxy -- zsh` runs the shell on a pseudo-terminal and
-stands between it and the terminal. It is hidden from `--help`, started by
-hand, and exists to try the idea in issue #246: the automatic popup is shown by
+stands between it and the terminal. It is hidden from `--help` and exists to try the idea in issue #246: the automatic popup is shown by
 a process that sees everything the shell draws and hears of a resize itself.
 Nothing changes for a shell that is not started this way.
 
 Under the proxy the adapter still gathers candidates and has the daemon render
 the popup. It does not write to the terminal. It reports to the proxy, and the
 proxy shows the frame.
+
+## Starting it from `.zshrc`
+
+Source `zsh-autocomplete-rs.proxy.zsh` first in `.zshrc`:
+
+```zsh
+source /path/to/zsh-autocomplete-rs.proxy.zsh
+```
+
+An interactive shell on a terminal then starts the proxy with a second shell
+under it and waits. That second shell reads `.zshrc` again, finds itself under
+the proxy, and goes on to the rest of the file. When it exits, the waiting
+shell exits with its status.
+
+The proxy is a child of the waiting shell, not a replacement for it. If the
+proxy dies, the waiting shell says so and goes on through `.zshrc` as a shell
+without the proxy: the session is still there, without what was in the shell
+that went with the proxy. The proxy tells an exit from its own death by writing
+the status to a file (`--done-file`); an exit status alone cannot, since
+`exit 137` and a kill look the same.
+
+Set `ZACRS_NO_PROXY` to anything to start no proxy.
 
 ## What the proxy does
 
@@ -70,8 +91,9 @@ the new cursor and size with the options it was shown with, and only if
 
 ## Not done
 
-- The proxy is not started from the shell's startup files, and a proxy that
-  dies takes the session with it.
+- A proxy that dies takes the shell under it along: its history of the
+  session, its variables and its jobs. The shell that waited goes on.
+- Started from `.zshrc`, every terminal has one shell more, which only waits.
 - No key is taken from the shell. The picker opened by Tab draws itself as
   before; the adapter tells the proxy to take the popup away first.
 - Without a daemon the adapter shows no automatic popup under the proxy.

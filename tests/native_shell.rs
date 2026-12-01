@@ -431,6 +431,16 @@ fn zsh_under_the_proxy_gets_the_popup_back_after_a_resize_without_a_key() {
 }
 
 #[test]
+fn zsh_started_under_the_proxy_from_zshrc_survives_the_proxy() {
+    for case in ["exit", "killed"] {
+        run_popup_script(
+            include_str!("support/popup_proxy_start.zsh"),
+            &[("ZACRS_TEST_CASE", case)],
+        );
+    }
+}
+
+#[test]
 fn zsh_terminal_too_small_for_the_popup_falls_back_to_native_completion() {
     // The last size is the smallest terminal that fits, where a popup must
     // still appear.

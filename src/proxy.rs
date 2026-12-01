@@ -10,9 +10,9 @@
 //! terminal; see [`overlay`] for what is done with it and [`stream`] for how
 //! the adapter is heard.
 //!
-//! What this prototype does not do yet: it is started by hand, not from the
-//! shell's startup files; no key is taken from the shell, so the picker
-//! draws itself as before; without a daemon the adapter shows no popup.
+//! What this prototype does not do yet: no key is taken from the shell, so
+//! the picker draws itself as before; without a daemon the adapter shows no
+//! popup. `shell/zsh-autocomplete-rs.proxy.zsh` starts it from `.zshrc`.
 
 pub mod overlay;
 pub mod stream;
@@ -265,8 +265,11 @@ fn copy_settings(settings: &termios::Termios, tty: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Runs `shell` under the proxy and returns its exit status.
-pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
+/// Runs `shell` under the proxy and returns its exit status. The status is
+/// also written to `done_file` when the proxy ends in order: whoever started
+/// the proxy can then tell a shell that exited from a proxy that died, which
+/// an exit status alone does not say.
+pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
     let shell = if shell.is_empty() {
         vec![std::env::var_os("SHELL").unwrap_or_else(|| "sh".into())]
     } else {
@@ -514,5 +517,9 @@ pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
         Some(status) => status,
         None => child.wait()?,
     };
-    Ok(i32::try_from(status.exit_code()).unwrap_or(1))
+    let code = i32::try_from(status.exit_code()).unwrap_or(1);
+    if let Some(done_file) = done_file {
+        std::fs::write(done_file, code.to_string())?;
+    }
+    Ok(code)
 }

@@ -412,13 +412,15 @@ fn main() {
                 process::exit(1);
             }
         },
-        Command::Proxy { shell } => match zsh_autocomplete_rs::proxy::run(shell) {
-            Ok(code) => process::exit(code),
-            Err(e) => {
-                eprintln!("error: {}", e);
-                process::exit(1);
+        Command::Proxy { done_file, shell } => {
+            match zsh_autocomplete_rs::proxy::run(shell, done_file.as_deref()) {
+                Ok(code) => process::exit(code),
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
             }
-        },
+        }
         Command::Daemon { action } => match action {
             DaemonAction::Retire => {
                 if let Err(error) = daemon::stop() {
