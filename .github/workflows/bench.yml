@@ -40,9 +40,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      # Pull requests restore main's cache; saving their own would only crowd it
+      # out of the 10 GB the repository gets.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: bench-build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run benchmarks
         env:
           CRITERION_HOME: ${{ runner.temp }}/criterion
