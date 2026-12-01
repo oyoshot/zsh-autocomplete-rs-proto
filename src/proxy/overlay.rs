@@ -477,6 +477,11 @@ impl Overlay {
     /// about where its cursor is now, because a terminal moves its content on
     /// a resize in ways the mirror does not follow.
     pub fn on_resize(&mut self, rows: u16, cols: u16) -> Vec<u8> {
+        // A signal without a new size (a multiplexer attaching, for one) makes
+        // the shell redraw nothing: the popup is still up and still right.
+        if (rows, cols) == self.mirror.size() {
+            return Vec::new();
+        }
         // The terminal has rearranged its content, and the shell is about to
         // redraw from the prompt down. What is left of the popup goes then.
         self.shown = None;
@@ -1091,6 +1096,19 @@ mod tests {
         let (_, (cursor, size)) = s.overlay.replay_wanted().expect("a request to send");
         assert_eq!((cursor, size), ((1, 4), (6, 20)));
         assert!(s.to_shell.is_empty(), "the answer is not for the shell");
+    }
+
+    #[test]
+    fn a_resize_to_the_same_size_leaves_the_popup_as_it_is() {
+        let mut s = Session::new(8, 30);
+        s.shell_writes(b"P> g");
+        s.shell_writes(&git_under(0));
+        assert!(s.overlay.on_resize(8, 30).is_empty());
+        assert!(s.overlay.popup().is_some());
+        // It is still known to be there, and goes when the adapter says so.
+        s.shell_writes(&report(b"clear"));
+        s.assert_terminal_is_the_mirror();
+        assert_eq!(s.screen(), "P> g");
     }
 
     #[test]
