@@ -448,6 +448,7 @@ _zacrs_daemon_send_render() {
     fi
     # A daemon that does not know the verb hangs up after the first line. The
     # missing reply says so; the failed writes must not reach the edit line.
+    # Any other failure to write is hidden with them and shows the same way.
     {
         _zacrs_send_render_header $fd "$render_cmd" "$_ctx_key"
         [[ "$render_cmd" != render-files* ]] ||

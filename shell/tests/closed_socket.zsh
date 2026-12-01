@@ -48,6 +48,8 @@ zsh -fc '
     done
 ' zsh "$_zacrs_socket_path" "$socket_dir/log" &!
 typeset -i server=$!
+# Not an always block, which an exit inside it would skip.
+trap 'kill $server 2>/dev/null; rm -rf -- "$socket_dir"' EXIT
 {
     typeset -i waited=0
     while [[ ! -e "$socket_dir/log" ]]; do
@@ -71,9 +73,6 @@ typeset -i server=$!
     _zacrs_abbreviation_request accept "$large" 2> "$socket_dir/edit.err" || request_status=$?
     assert_equal 1 "$request_status" 'an abbreviation request the daemon hangs up on fails'
     assert_equal '' "$(<"$socket_dir/edit.err")" 'and writes nothing to the terminal'
-} always {
-    kill $server 2>/dev/null || :
-    rm -rf -- "$socket_dir"
 }
 
 (( failures == 0 ))
