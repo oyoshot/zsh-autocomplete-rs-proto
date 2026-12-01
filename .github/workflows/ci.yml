@@ -40,9 +40,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      # Pull requests restore main's cache; saving their own would only crowd it
+      # out of the 10 GB the repository gets.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   machete:
@@ -72,6 +75,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Generate MSRV-compatible lockfile
         run: cargo generate-lockfile
       - run: cargo check --lib --bins
@@ -107,6 +111,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-build-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Zsh
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y zsh
