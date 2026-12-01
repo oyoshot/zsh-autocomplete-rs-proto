@@ -15,7 +15,7 @@ permissions:
 # together race to push gh-pages; the benchmark action fetches again and
 # retries when its push is rejected, and adds results in the order runs finish.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
