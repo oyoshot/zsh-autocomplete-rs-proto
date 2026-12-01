@@ -50,6 +50,16 @@ typeset -g _zacrs_prev_file_options=""
 typeset -gi _zacrs_prev_primary_editor=0
 typeset -g _zacrs_suppressed=0
 typeset -g _zacrs_popup_visible=0
+# Experimental (issue #246): under `zsh-autocomplete-rs proxy` the popup is
+# shown by the proxy, which sees what the shell draws and when the terminal
+# is resized. The adapter then reports to it through an escape sequence in the
+# shell's own output and draws nothing itself.
+typeset -gi _zacrs_proxy=0
+[[ -n "${ZACRS_PROXY:-}" ]] && _zacrs_proxy=1
+typeset -g _zacrs_proxy_request=""
+_zacrs_proxy_report() {
+    printf '\e]59269672;%s\a' "$1" > /dev/tty
+}
 typeset -g _zacrs_popup_row=0
 typeset -g _zacrs_popup_height=0
 typeset -g _zacrs_popup_cursor_row=0
@@ -437,6 +447,14 @@ _zacrs_daemon_send_render() {
     (( _cands_present )) && render_cmd+=" candidates_present=1"
     render_cmd+=" popup_key=$$"
     [[ -n "$_sel" ]] && render_cmd+=" selected=$_sel"
+    if (( _zacrs_proxy )); then
+        # The same request without its place and its candidates, which the
+        # daemon keeps under popup_key. The proxy sends it again when the
+        # line moves or the terminal changes size.
+        _zacrs_proxy_request="${render_cmd#render $_cr $_cc $COLUMNS $LINES}"
+        _zacrs_proxy_request="${_zacrs_proxy_request/ candidates_present=1}"
+        _zacrs_proxy_request=$'request\x1f'"$_zacrs_socket_path"$'\x1f'"${_zacrs_proxy_request# }"$'\x1f'"$_pfx"
+    fi
     if (( _cands_present && _zacrs_filesystem_requested )); then
         local flag
         local -a reply
@@ -498,6 +516,8 @@ _zacrs_daemon_draw_atomic() {
     local REPLY
     _zacrs_popup_clear_rows
     local _da_buf=$'\e[?2026h\e[?25l\e7'"$REPLY"
+    # The proxy removes the old popup itself and wants the frame alone.
+    (( _zacrs_proxy )) && _da_buf=''
     # One sysread performs a single read(2) of at most its buffer size
     # (8 KiB by default), so a large frame arrives in several reads. Read
     # exactly tty_len bytes, and never draw a partial frame: it would leave
@@ -510,9 +530,20 @@ _zacrs_daemon_draw_atomic() {
         _da_buf+=$_da_chunk
         (( _da_left -= _da_count ))
     done
+    local _da_scrolled=$(( _da_cursor_row - _zacrs_parsed_cursor_row ))
+    if (( _zacrs_proxy )); then
+        # Hand the frame over between two marks, with where it is and how far
+        # the engine scrolled to make room for it.
+        # Before it, what was asked.
+        (( _da_scrolled > 0 )) || _da_scrolled=0
+        printf '\e]59269672;%s\a\e]59269672;frame-begin;%d;%d;%d\a%s\e]59269672;frame-end\a' \
+            "$_zacrs_proxy_request" \
+            $_zacrs_parsed_popup_row $_zacrs_parsed_popup_height $_da_scrolled "$_da_buf" > /dev/tty
+        _zacrs_commit_render_header
+        return 0
+    fi
     # The cursor moves up with the rows the frame scrolls.
     _da_buf+=$'\e8'
-    local _da_scrolled=$(( _da_cursor_row - _zacrs_parsed_cursor_row ))
     (( _da_scrolled > 0 )) && _da_buf+=$'\e['"$_da_scrolled"'A'
     printf '%s' "$_da_buf"$'\e[?25h\e[?2026l' > /dev/tty
     _zacrs_commit_render_header
@@ -579,6 +610,9 @@ _zacrs_render() {
 
     # Fallback: subprocess (clear stale popup before spawning)
     _zacrs_clear_popup
+    # The subprocess draws on the terminal itself, which the proxy would take
+    # for the shell's own output. Not supported under the proxy yet.
+    (( _zacrs_proxy )) && return
     local -a render_args
     render_args=(render --prefix "$prefix" --cursor-row "$cursor_row" --cursor-col "$cursor_col")
     (( is_cmd_pos )) && render_args+=(--command-position)
@@ -624,9 +658,13 @@ _zacrs_clear_popup() {
         _zacrs_reset_popup_snapshot
         return 0
     fi
-    local REPLY
-    _zacrs_popup_clear_rows
-    printf '%s' $'\e[?2026h\e[?25l\e7'"$REPLY"$'\e8\e[?25h\e[?2026l' > /dev/tty
+    if (( _zacrs_proxy )); then
+        _zacrs_proxy_report clear
+    else
+        local REPLY
+        _zacrs_popup_clear_rows
+        printf '%s' $'\e[?2026h\e[?25l\e7'"$REPLY"$'\e8\e[?25h\e[?2026l' > /dev/tty
+    fi
     _zacrs_popup_visible=0
     _zacrs_last_render_cursor_col=0
     _zacrs_reset_popup_snapshot
@@ -645,6 +683,7 @@ _zacrs_parse_selection_reply() {
 }
 
 _zacrs_finish_popup_session() {
+    (( _zacrs_proxy && _zacrs_popup_visible )) && _zacrs_proxy_report clear
     _zacrs_popup_visible=0
     _zacrs_popup_row=0
     _zacrs_popup_height=0
@@ -777,6 +816,9 @@ _zacrs_apply() {
 
 _zacrs_invoke_daemon() {
     local REPLY
+    # The picker draws on the terminal itself; the proxy must not draw the
+    # automatic popup over it.
+    (( _zacrs_proxy )) && _zacrs_proxy_report clear
     local prefix="$1" prefix_len="$2" candidates_str="$3"
     local cursor_row="$4" cursor_col="$5" reuse_visible="${6:-0}" context_key="${7:-}" accept_single="${8:-0}" candidates_present="${9:-0}"
     local shift_tab_hex=""
@@ -861,6 +903,9 @@ _zacrs_invoke_daemon() {
 
 _zacrs_invoke() {
     local REPLY
+    # The picker draws on the terminal itself; the proxy must not draw the
+    # automatic popup over it.
+    (( _zacrs_proxy )) && _zacrs_proxy_report clear
     local prefix="$1" prefix_len="$2" candidates_str="$3"
     local cursor_row="$4" cursor_col="$5" accept_single="${6:-0}"
     local shift_tab_hex=""
@@ -1365,6 +1410,8 @@ _zacrs_send_break() {
 # === Terminal resize ===
 
 TRAPWINCH() {
+    # The proxy hears of the resize itself and shows the popup again.
+    (( _zacrs_proxy )) && return 0
     # A popup session resizes its own popup.
     (( _zacrs_popup_session_active || ! _zacrs_popup_visible )) && return 0
     # A SIGWINCH without a new size (a multiplexer attaching, for one) makes

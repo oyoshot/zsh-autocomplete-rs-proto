@@ -9,7 +9,12 @@ _zacrs_get_cursor_pos() {
     local MATCH MBEGIN MEND
     local -a match mbegin mend
     typeset -g _zacrs_cursor_stale=""
-    echo -ne '\e[6n' > /dev/tty
+    if (( ${_zacrs_proxy:-0} )); then
+        # The proxy answers from its model of the screen, in the terminal's form.
+        _zacrs_proxy_report 'cursor?'
+    else
+        echo -ne '\e[6n' > /dev/tty
+    fi
     # Read byte-by-byte until the full DSR pattern \e[row;colR is found.
     # Unlike `read -d R`, this is not confused by buffered keystrokes
     # that happen to contain 'R' or '['.  Bytes preceding the ESC are

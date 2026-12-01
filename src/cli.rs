@@ -103,6 +103,13 @@ pub enum Command {
         #[arg(long)]
         cursor_row: u16,
     },
+    /// Experimental: run a shell with the popup drawn from outside it
+    #[command(hide = true)]
+    Proxy {
+        /// The shell and its arguments; `$SHELL` when left out
+        #[arg(last = true)]
+        shell: Vec<std::ffi::OsString>,
+    },
     /// Daemon management
     Daemon {
         #[command(subcommand)]
