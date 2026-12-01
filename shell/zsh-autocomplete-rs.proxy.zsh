@@ -17,7 +17,10 @@
     # was killed.
     local done="${TMPPREFIX:-/tmp/zsh}-zacrs-proxy-$$" code=''
     : >| "$done" || return 0
-    "$bin" proxy --done-file "$done" -- zsh -i
+    # The shell under the proxy is the one the user sees. It counts itself
+    # as one level deeper than this one, so start it one level up: its
+    # SHLVL is then what this shell's would have been.
+    SHLVL=$(( SHLVL - 1 )) "$bin" proxy --done-file "$done" -- zsh -i
     code="$(<"$done")"
     command rm -f -- "$done"
     [[ "$code" == <-> ]] && exit "$code"

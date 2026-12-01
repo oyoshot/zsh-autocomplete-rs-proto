@@ -2,6 +2,7 @@
 # terminal.
 cat > "$HOME/.zshrc" <<'ZSH'
 print -r -- "$$" >> "$HOME/shells"
+[[ -e "$HOME/first-level" ]] || print -r -- "$SHLVL" > "$HOME/first-level"
 # Each shell leaves its exit status behind; the first is the one that waits.
 zshexit() { print -r -- "$?" > "$HOME/status.$$" }
 source "${ZACRS_PLUGIN:h}/zsh-autocomplete-rs.proxy.zsh"
@@ -17,6 +18,7 @@ _zacrs_compsys() {
 zle -N _zacrs_compsys
 _test_ready() {
     print -r -- "$_zacrs_proxy:$PPID" > "$HOME/state"
+    print -r -- "$SHLVL" > "$HOME/level"
     print -r -- ready > "$HOME/ready"
 }
 add-zle-hook-widget line-init _test_ready
@@ -30,6 +32,9 @@ wait_file ready ready
 [[ "$(<"$HOME/state")" == 1:* ]] || fail "the shell is not under the proxy: $(<"$HOME/state")"
 (( ${#${(f)"$(<"$HOME/shells")"}} == 2 )) || fail "expected the shell that waits and the one under the proxy"
 waiting_status="status.${${(f)"$(<"$HOME/shells")"}[1]}"
+# The shell the user sees is no deeper than one started without the proxy.
+[[ "$(<"$HOME/level")" == "$(<"$HOME/first-level")" ]] ||
+    fail "SHLVL is $(<"$HOME/level") under the proxy, $(<"$HOME/first-level") in the shell that waits"
 print -r -- 'ok: sourcing the file from .zshrc puts the shell under the proxy'
 
 case "$ZACRS_TEST_CASE" in

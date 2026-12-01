@@ -19,7 +19,8 @@ source /path/to/zsh-autocomplete-rs.proxy.zsh
 
 An interactive shell on a terminal then starts the proxy with a second shell
 under it and waits. That second shell reads `.zshrc` again, finds itself under
-the proxy, and goes on to the rest of the file. When it exits, the waiting
+the proxy, and goes on to the rest of the file. Its `SHLVL` is that of the
+waiting shell, so a prompt that shows nesting shows none. When it exits, the waiting
 shell exits with its status.
 
 The proxy is a child of the waiting shell, not a replacement for it. If the
