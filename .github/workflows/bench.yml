@@ -22,8 +22,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      # Save only from main. Pull requests restore main's cache, and their own
-      # would only crowd it out of the 10 GB the repository gets.
+      # Pull requests restore main's cache; saving their own would only crowd it
+      # out of the 10 GB the repository gets.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: bench-build
