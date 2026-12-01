@@ -179,8 +179,11 @@ _zacrs_abbreviation_request() {
     fd=$REPLY
     local LC_ALL=C
     {
-        print -r -u $fd -- "abbreviation $$ $operation $#"
-        _zacrs_write_framed_fields $fd "$@"
+        # As in _zacrs_daemon_send_render: a failed write shows in the reply.
+        {
+            print -r -u $fd -- "abbreviation $$ $operation $#"
+            _zacrs_write_framed_fields $fd "$@"
+        } 2>/dev/null
         IFS= read -r -t 1 -u $fd _zacrs_abbreviation_header || { _zacrs_abbreviation_transport_failed; return 1; }
         if [[ "$_zacrs_abbreviation_header" == 'ERROR unknown request'* ]]; then
             # Another daemon has taken the place of the one that named these

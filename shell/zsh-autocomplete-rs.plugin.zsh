@@ -266,7 +266,7 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         for request in 'ping shell' ping; do
             zsocket "$_zacrs_socket_path" 2>/dev/null || return 1
             fd=$REPLY
-            print -r -u $fd -- "$request"
+            print -r -u $fd -- "$request" 2>/dev/null
             resp=''
             IFS= read -r -t 1 -u $fd resp
             exec {fd}<&-
@@ -437,24 +437,28 @@ _zacrs_daemon_send_render() {
     (( _cands_present )) && render_cmd+=" candidates_present=1"
     render_cmd+=" popup_key=$$"
     [[ -n "$_sel" ]] && render_cmd+=" selected=$_sel"
+    local flag
+    local -a reply
     if (( _cands_present && _zacrs_filesystem_requested )); then
-        local flag
-        local -a reply
         _zacrs_filesystem_flags
         render_cmd="render-files ${render_cmd#render }"
         for flag in "${reply[@]}"; do
             render_cmd+=" filesystem_$flag=1"
         done
-        _zacrs_send_render_header $fd "$render_cmd" "$_ctx_key"
-        _zacrs_write_framed_fields $fd "$_zacrs_filesystem_base" "$_zacrs_filesystem_lookup" "$_zacrs_filesystem_prefix"
-    else
-        _zacrs_send_render_header $fd "$render_cmd" "$_ctx_key"
     fi
-    printf '%s\n' "$_pfx" >&$fd
-    if [[ -n "$_cands" ]]; then
-        printf '%s\n' "$_cands" >&$fd
-    fi
-    print -u $fd "END"
+    # A daemon that does not know the verb hangs up after the first line. The
+    # missing reply says so; the failed writes must not reach the edit line.
+    # Any other failure to write is hidden with them and shows the same way.
+    {
+        _zacrs_send_render_header $fd "$render_cmd" "$_ctx_key"
+        [[ "$render_cmd" != render-files* ]] ||
+            _zacrs_write_framed_fields $fd "$_zacrs_filesystem_base" "$_zacrs_filesystem_lookup" "$_zacrs_filesystem_prefix"
+        printf '%s\n' "$_pfx" >&$fd
+        if [[ -n "$_cands" ]]; then
+            printf '%s\n' "$_cands" >&$fd
+        fi
+        print -u $fd "END"
+    } 2>/dev/null
     local header
     IFS= read -r -u $fd header
     if [[ "$header" == OK* ]]; then
