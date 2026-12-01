@@ -290,6 +290,9 @@ pub struct Overlay {
     input_held: Vec<u8>,
     /// Why the last attempt to draw ended as it did, for the debug log.
     outcome: &'static str,
+    /// What the terminal last answered and what was done with it, for the
+    /// debug log.
+    answered: Option<String>,
 }
 
 impl Overlay {
@@ -311,6 +314,7 @@ impl Overlay {
             answer_due: None,
             input_held: Vec::new(),
             outcome: "nothing handed over",
+            answered: None,
         }
     }
 
@@ -326,11 +330,17 @@ impl Overlay {
         self.outcome
     }
 
+    /// What the terminal answered since this was last called.
+    pub fn take_answered(&mut self) -> Option<String> {
+        self.answered.take()
+    }
+
     /// Takes bytes the shell wrote and returns what to write where.
     pub fn on_output(&mut self, data: &[u8]) -> Output {
         // Where the last read ended inside a sequence or a character, this
         // one starts inside it, and nothing of ours may come first.
         let starts_clean = self.scanner.at_boundary();
+        let was_alternate = self.mirror.alternate_screen();
         let scanned = self.scanner.feed(data);
         let mut erase = Vec::new();
         let erased = self.erase(&mut erase);
@@ -357,6 +367,13 @@ impl Overlay {
                 },
                 Segment::Report(report) => self.on_report(&report, &mut body, &mut shell),
             }
+        }
+        if was_alternate && !self.mirror.alternate_screen() {
+            // The shell's own screen is back. What happened to it meanwhile,
+            // a resize for one, the mirror may not have followed: ask.
+            self.holding = true;
+            self.answer_due = None;
+            self.ask_due = true;
         }
         self.settle_answer();
         let mut draw = Vec::new();
@@ -478,9 +495,11 @@ impl Overlay {
     /// a resize in ways the mirror does not follow.
     pub fn on_resize(&mut self, rows: u16, cols: u16) -> Vec<u8> {
         // A signal without a new size (a multiplexer attaching, for one) makes
-        // the shell redraw nothing: the popup is still up and still right.
+        // the shell redraw nothing, so the popup is still up. The size may
+        // have gone and come back in between, though, and moved the line:
+        // keep the popup, and ask.
         if (rows, cols) == self.mirror.size() {
-            return Vec::new();
+            return self.ask_cursor();
         }
         // The terminal has rearranged its content, and the shell is about to
         // redraw from the prompt down. What is left of the popup goes then.
@@ -548,7 +567,13 @@ impl Overlay {
             self.questions -= 1;
             // Only the answer to the last question is about the size the
             // mirror has now, and only while the popup still waits for it.
-            if self.questions == 0 && self.holding && !self.ask_due {
+            let wanted = self.questions == 0 && self.holding && !self.ask_due;
+            self.answered = Some(format!(
+                "the terminal's cursor is on row {row}, asked with the mirror's at {:?}, {}",
+                self.asked_at,
+                if wanted { "taken" } else { "not wanted" }
+            ));
+            if wanted {
                 self.answer_due = Some(row);
                 self.settle_answer();
                 out.terminal = self.redraw();
@@ -602,6 +627,12 @@ impl Overlay {
         let Some(row) = self.answer_due.take() else {
             return;
         };
+        if self.mirror.alternate_screen() {
+            // The answer is about the shell's own screen, which is not the
+            // one shown any more. Ask again when it is back.
+            self.ask_due = true;
+            return;
+        }
         self.holding = false;
         // The answer is for the moment of the question; the shell may have
         // written since. Move the mirror by the difference in rows. The
@@ -1099,16 +1130,64 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_to_the_same_size_leaves_the_popup_as_it_is() {
+    fn a_resize_to_the_same_size_keeps_the_popup_and_asks_where_the_line_is() {
         let mut s = Session::new(8, 30);
         s.shell_writes(b"P> g");
         s.shell_writes(&git_under(0));
-        assert!(s.overlay.on_resize(8, 30).is_empty());
+        assert_eq!(s.overlay.on_resize(8, 30), CURSOR_QUERY);
+        // The shell redraws nothing, and the popup is still known to be up.
         assert!(s.overlay.popup().is_some());
-        // It is still known to be there, and goes when the adapter says so.
+        s.terminal_sends(b"\x1b[1;5R");
+        assert_eq!(s.screen(), "P> g\n   [git]");
         s.shell_writes(&report(b"clear"));
         s.assert_terminal_is_the_mirror();
         assert_eq!(s.screen(), "P> g");
+    }
+
+    #[test]
+    fn a_line_that_moved_while_the_size_came_back_is_found_again() {
+        let mut s = Session::new(8, 30);
+        s.shell_writes(b"P> g");
+        s.shell_writes(&requested("g", 0));
+        // The terminal has the line one row lower than the mirror.
+        s.terminal.process(b"\x1b[2J\x1b[2;1HP> g");
+        s.overlay.on_resize(8, 30);
+        s.terminal_sends(b"\x1b[2;5R");
+        assert_eq!(s.overlay.mirror().cursor(), (1, 4));
+        // The frame was for the row above: it is asked for again.
+        assert!(s.overlay.popup().is_none());
+        let (_, (cursor, _)) = s.overlay.replay_wanted().expect("a request to send");
+        assert_eq!(cursor, (1, 4));
+    }
+
+    #[test]
+    fn the_terminal_is_asked_when_the_shells_own_screen_is_back() {
+        let mut s = Session::new(8, 30);
+        s.shell_writes(b"one\r\nP> vim\r\n");
+        let out = s.overlay.on_output(b"\x1b[?1049h\x1b[H~");
+        assert!(!out.terminal.ends_with(CURSOR_QUERY));
+        let out = s.overlay.on_output(b"\x1b[?1049l");
+        assert!(out.terminal.ends_with(CURSOR_QUERY), "{:?}", out.terminal);
+        // The terminal has the line a row lower than the mirror.
+        s.shell_writes(b"P> g");
+        s.shell_writes(&git_under(2));
+        assert!(s.overlay.popup().is_none(), "no popup before the answer");
+        s.terminal_sends(b"\x1b[4;1R");
+        assert_eq!(s.overlay.mirror().cursor(), (3, 4));
+    }
+
+    #[test]
+    fn an_answer_that_comes_on_the_alternate_screen_is_asked_for_again() {
+        let mut s = Session::new(8, 30);
+        s.shell_writes(b"one\r\nP> ");
+        assert_eq!(s.overlay.on_resize(8, 20), CURSOR_QUERY);
+        s.shell_writes(b"\x1b[?1049h\x1b[5;1H");
+        s.terminal_sends(b"\x1b[2;4R");
+        // Nothing of the program's screen is moved.
+        assert_eq!(s.overlay.mirror().cursor(), (4, 0));
+        let out = s.overlay.on_output(b"\x1b[?1049l");
+        assert!(out.terminal.ends_with(CURSOR_QUERY), "{:?}", out.terminal);
+        assert_eq!(s.overlay.mirror().cursor(), (1, 3));
     }
 
     #[test]

@@ -407,8 +407,8 @@ pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
                 to_terminal.write_all(&input.terminal)?;
                 pending.extend(input.shell);
                 input_held = overlay.input_held().then(Instant::now);
-                if !input.terminal.is_empty() {
-                    log.event(|| "the terminal said where its cursor is".into(), &overlay);
+                if let Some(answered) = overlay.take_answered() {
+                    log.event(|| answered, &overlay);
                 }
             }
 
