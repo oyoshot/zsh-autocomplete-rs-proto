@@ -2,13 +2,16 @@
 //! the adapter reported to the proxy.
 //!
 //! The adapter reports through an escape sequence in the shell's own output:
-//! `OSC 59269672 ; <text> BEL` (or `ST`). The number is "zacrs" read in base
-//! 36, so that it does not meet a sequence some terminal gives a meaning to.
+//! `OSC 59269672 ; <key> ; <text> BEL` (or `ST`). The number is "zacrs" read
+//! in base 36, so that it does not meet a sequence some terminal gives a
+//! meaning to. The key is one the proxy made up and gave the shell: anything
+//! a program prints goes through here too, and a report without the key, such
+//! as one in a file shown with `cat`, is not the adapter's.
 //! Reports are taken out of the stream; every other byte comes out unchanged
 //! and in order, however the stream is cut into reads.
 
-/// The start of a report's payload: the OSC number and its separator.
-const REPORT_PREFIX: &[u8] = b"59269672;";
+/// The OSC number of a report and its separator. The key follows.
+const REPORT_NUMBER: &[u8] = b"59269672;";
 /// A report longer than this is dropped.
 const MAX_REPORT: usize = 64 * 1024;
 
@@ -76,6 +79,8 @@ impl Scanned {
 }
 
 pub struct Scanner {
+    /// What a report's payload starts with: the number and the key.
+    prefix: Vec<u8>,
     state: State,
     /// The previous byte was an ESC inside a string.
     string_esc: bool,
@@ -86,15 +91,14 @@ pub struct Scanner {
     utf8_pending: u8,
 }
 
-impl Default for Scanner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Scanner {
-    pub fn new() -> Self {
+    /// A scanner that takes reports carrying `key` for the adapter's.
+    pub fn new(key: &[u8]) -> Self {
+        let mut prefix = REPORT_NUMBER.to_vec();
+        prefix.extend_from_slice(key);
+        prefix.push(b';');
         Self {
+            prefix,
             state: State::Ground,
             string_esc: false,
             held: Vec::new(),
@@ -149,6 +153,10 @@ impl Scanner {
                     self.state = State::OscUndecided;
                 }
                 ESC => scanned.push(ESC),
+                // A terminal carries out a control character and goes on
+                // with the sequence. Passed on ahead of the held ESC, it
+                // leaves the terminal in the same place.
+                0x00..=0x1f if byte != CAN && byte != SUB => scanned.push(byte),
                 _ => {
                     scanned.append(&mut self.held);
                     scanned.push(byte);
@@ -171,9 +179,9 @@ impl Scanner {
             }
             State::OscUndecided => {
                 let payload = self.held.len() - 2;
-                if payload < REPORT_PREFIX.len() && byte == REPORT_PREFIX[payload] {
+                if payload < self.prefix.len() && byte == self.prefix[payload] {
                     self.held.push(byte);
-                    if payload + 1 == REPORT_PREFIX.len() {
+                    if payload + 1 == self.prefix.len() {
                         self.held.clear();
                         self.report.clear();
                         self.report_overflow = false;
@@ -251,10 +259,13 @@ impl Scanner {
     }
 }
 
-/// The bytes of a report, for tests and for the adapter's documentation.
-pub fn report(payload: &[u8]) -> Vec<u8> {
+/// The bytes of a report with `key`, as the adapter writes one.
+#[cfg(test)]
+pub fn report(key: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut bytes = b"\x1b]".to_vec();
-    bytes.extend_from_slice(REPORT_PREFIX);
+    bytes.extend_from_slice(REPORT_NUMBER);
+    bytes.extend_from_slice(key);
+    bytes.push(b';');
     bytes.extend_from_slice(payload);
     bytes.push(BEL);
     bytes
@@ -264,8 +275,10 @@ pub fn report(payload: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    const KEY: &[u8] = b"k3y";
+
     fn feed_all(chunks: &[&[u8]]) -> (Vec<u8>, Vec<Vec<u8>>, bool) {
-        let mut scanner = Scanner::new();
+        let mut scanner = Scanner::new(KEY);
         let mut bytes = Vec::new();
         let mut reports = Vec::new();
         for chunk in chunks {
@@ -281,9 +294,9 @@ mod tests {
 
     fn sample() -> Vec<u8> {
         let mut input = b"P> \x1b[1mgi\x1b[0m".to_vec();
-        input.extend(report(b"word=gi"));
+        input.extend(report(KEY, b"word=gi"));
         input.extend(b"\x1b]0;title\x07\x1b]8;;http://x\x1b\\link");
-        input.extend(report(b"idle"));
+        input.extend(report(KEY, b"idle"));
         input.extend("日本語\x1bP+q\x1b\\\x1b(B\r\n".as_bytes());
         input
     }
@@ -312,10 +325,10 @@ mod tests {
     #[test]
     fn bytes_and_reports_keep_their_order() {
         let mut input = b"a".to_vec();
-        input.extend(report(b"one"));
+        input.extend(report(KEY, b"one"));
         input.extend(b"b\x1b[mc");
-        input.extend(report(b"two"));
-        let scanned = Scanner::new().feed(&input);
+        input.extend(report(KEY, b"two"));
+        let scanned = Scanner::new(KEY).feed(&input);
         assert_eq!(
             scanned.segments,
             vec![
@@ -330,14 +343,14 @@ mod tests {
 
     #[test]
     fn a_report_may_end_in_st() {
-        let (bytes, reports, _) = feed_all(&[b"a\x1b]59269672;idle\x1b\\b"]);
+        let (bytes, reports, _) = feed_all(&[b"a\x1b]59269672;k3y;idle\x1b\\b"]);
         assert_eq!(bytes, b"ab");
         assert_eq!(reports, vec![b"idle".to_vec()]);
     }
 
     #[test]
-    fn another_number_starting_alike_is_not_a_report() {
-        let input = b"\x1b]5926;x\x07\x1b]592696720;y\x07";
+    fn another_number_or_another_key_is_not_a_report() {
+        let input = b"\x1b]5926;x\x07\x1b]592696720;y\x07\x1b]59269672;other;idle\x07\x1b]59269672;idle\x07";
         let (bytes, reports, _) = feed_all(&[input]);
         assert_eq!(bytes, input);
         assert!(reports.is_empty());
@@ -345,7 +358,7 @@ mod tests {
 
     #[test]
     fn a_report_cut_short_is_dropped_and_the_next_sequence_survives() {
-        let (bytes, reports, boundary) = feed_all(&[b"\x1b]59269672;wor\x1b[1mX"]);
+        let (bytes, reports, boundary) = feed_all(&[b"\x1b]59269672;k3y;wor\x1b[1mX"]);
         assert_eq!(bytes, b"\x1b[1mX");
         assert!(reports.is_empty());
         assert!(boundary);
@@ -353,13 +366,15 @@ mod tests {
 
     #[test]
     fn the_boundary_is_between_sequences_and_between_characters() {
-        let cases: [(&[u8], bool); 8] = [
+        let cases: [(&[u8], bool); 10] = [
             (b"abc", true),
             (b"abc\x1b", false),
             (b"abc\x1b[1", false),
             (b"abc\x1b[1m", true),
             (b"\x1b]0;title", false),
-            (b"\x1b]59269672;wo", false),
+            (b"\x1b]59269672;k3y;wo", false),
+            (b"\x1b\x07", false),
+            (b"\x1b\x07[1m", true),
             (b"\xe6\x97", false),
             (b"\xe6\x97\xa5", true),
         ];
@@ -370,7 +385,7 @@ mod tests {
 
     #[test]
     fn an_oversized_report_is_dropped() {
-        let mut input = b"\x1b]59269672;".to_vec();
+        let mut input = b"\x1b]59269672;k3y;".to_vec();
         input.extend(std::iter::repeat_n(b'x', MAX_REPORT + 1));
         input.push(BEL);
         input.extend(b"ok");

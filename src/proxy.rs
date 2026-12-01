@@ -1,38 +1,52 @@
-//! Experimental: a process between the terminal and the shell that draws the
+//! Experimental: a process between the terminal and the shell that shows the
 //! automatic popup itself (issue #246).
 //!
 //! The shell runs on a pseudo-terminal. Every byte goes through this process
 //! in both directions. It sees everything the shell draws and hears about a
 //! resize directly, which the adapter inside the shell cannot.
 //!
+//! The adapter still gathers candidates and has the engine render the popup.
+//! Under the proxy it hands the frame over instead of writing it to the
+//! terminal; see [`overlay`] for what is done with it and [`stream`] for how
+//! the adapter is heard.
+//!
 //! What this prototype does not do yet: it is started by hand, not from the
-//! shell's startup files; candidates are command names read from `PATH`, not
-//! gathered by the adapter; no key is taken from the shell.
+//! shell's startup files; no key is taken from the shell, so the picker
+//! draws itself as before; without a daemon the adapter shows no popup.
 
 pub mod overlay;
 pub mod stream;
 
-use crate::app::App;
-use crate::candidate::Candidate;
-use crate::config::{Config, Theme};
-use crate::fuzzy::FuzzyMatcher;
-use crate::ui;
-use filedescriptor::{FileDescriptor, POLLIN, pollfd};
-use overlay::{Engine, Frame, Overlay, Rect, Replay};
+use filedescriptor::{FileDescriptor, POLLIN, POLLOUT, pollfd};
+use overlay::{Overlay, Replay};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use signal_hook::consts::SIGWINCH;
+use rustix::termios;
+use signal_hook::consts::{SIGCHLD, SIGHUP, SIGTERM, SIGWINCH};
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Set in the shell's environment, so that a shell inside does not start
-/// another proxy and the adapter knows whom it reports to.
+/// Set in the shell's environment to the name of the terminal the proxy made
+/// for it. The adapter reports to the proxy only on that terminal: a shell
+/// that inherits the variable somewhere else, in a terminal emulator started
+/// from this one for example, has nobody listening.
 pub const ENV_ACTIVE: &str = "ZACRS_PROXY";
-/// How long the terminal has to say where its cursor is after a resize.
+/// Set in the shell's environment to the key the adapter's reports carry.
+pub const ENV_KEY: &str = "ZACRS_PROXY_KEY";
+/// Set to a file to have the proxy write what it does there.
+const ENV_LOG: &str = "ZACRS_PROXY_LOG";
+/// How long the terminal has to say where its cursor is.
 const CURSOR_REPLY_TIMEOUT: Duration = Duration::from_millis(300);
+/// How long after that an answer is still taken for one and not for a key.
+const CURSOR_REPLY_LATE: Duration = Duration::from_secs(3);
+/// How long the start of what may be the terminal's answer is kept from the
+/// shell while the rest has not come.
+const INPUT_HELD: Duration = Duration::from_millis(20);
 /// How long the shell has to be quiet before a request is sent again for a
 /// popup that went when its line moved.
 const REPLAY_QUIET: Duration = Duration::from_millis(30);
@@ -41,97 +55,11 @@ const REPLAY_QUIET: Duration = Duration::from_millis(30);
 const REPLAY_TIMEOUT: Duration = Duration::from_millis(200);
 /// A frame larger than this is not read.
 const MAX_FRAME: usize = 2 * 1024 * 1024;
-/// Candidates handed to the engine for one word at most.
-const MAX_CANDIDATES: usize = 2000;
-
-/// Stand-in for the adapter's gathering: the names of the files in `PATH`.
-struct PathCommands {
-    names: Vec<String>,
-}
-
-impl PathCommands {
-    fn load() -> Self {
-        let mut names: Vec<String> = std::env::var_os("PATH")
-            .iter()
-            .flat_map(std::env::split_paths)
-            .filter_map(|dir| std::fs::read_dir(dir).ok())
-            .flatten()
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        Self { names }
-    }
-
-    /// The engine expects candidates the source has already narrowed to the
-    /// word, as native completion does.
-    fn starting_with(&self, word: &str) -> Vec<Candidate> {
-        let from = self.names.partition_point(|name| name.as_str() < word);
-        self.names[from..]
-            .iter()
-            .take_while(|name| name.starts_with(word))
-            .take(MAX_CANDIDATES)
-            .map(|name| Candidate::parse_line(&format!("{name}\t\tcommand")))
-            .collect()
-    }
-}
-
-/// The engine's own popup, decided and rendered as it is for the adapter.
-struct PopupEngine {
-    commands: PathCommands,
-    theme: Theme,
-    max_rows: usize,
-    fuzzy: Option<FuzzyMatcher>,
-}
-
-impl Engine for PopupEngine {
-    fn frame(
-        &mut self,
-        word: &str,
-        (row, col): (u16, u16),
-        (rows, cols): (u16, u16),
-    ) -> Option<Frame> {
-        if !ui::popup::is_safe_prefix(word) {
-            return None;
-        }
-        let candidates = self.commands.starting_with(word);
-        if candidates.is_empty() {
-            return None;
-        }
-        let mut app = App::new_with_matcher(
-            candidates,
-            word.to_string(),
-            row,
-            col,
-            cols,
-            rows,
-            self.fuzzy.take().unwrap_or_default(),
-        )
-        .with_max_rows(self.max_rows);
-        let frame = (|| {
-            if app.filtered_indices().is_empty() || !app.popup_fits() {
-                return None;
-            }
-            let (_, scroll) = ui::render::scroll_for_popup(&mut app);
-            let (bytes, popup) = ui::render::render_popup_to_bytes(&app, &self.theme).ok()?;
-            Some(Frame {
-                scroll,
-                bytes,
-                rect: Rect {
-                    row: popup.row,
-                    col: popup.col,
-                    width: popup.width,
-                    height: popup.height,
-                },
-            })
-        })();
-        self.fuzzy = Some(app.take_fuzzy());
-        frame
-    }
-}
-
-/// Set to a file to have the proxy write what it does there.
-const ENV_LOG: &str = "ZACRS_PROXY_LOG";
+/// A reply whose first line is longer than this is not the engine's.
+const MAX_HEADER: usize = 4096;
+/// Input for the shell kept while it does not read. Beyond this the terminal
+/// is not read either, so that what is typed or pasted waits there.
+const MAX_PENDING_INPUT: usize = 64 * 1024;
 
 struct Log(Option<std::fs::File>);
 
@@ -146,12 +74,14 @@ impl Log {
         }))
     }
 
-    fn event<E: Engine>(&mut self, what: &str, overlay: &Overlay<E>) {
+    /// `what` is only worked out when there is a log.
+    fn event(&mut self, what: impl FnOnce() -> String, overlay: &Overlay) {
         if let Some(file) = &mut self.0 {
             let mirror = overlay.mirror();
             let _ = writeln!(
                 file,
-                "{what}: size={:?} cursor={:?} before={:?} popup={:?} -> {}",
+                "{}: size={:?} cursor={:?} before={:?} popup={:?} -> {}",
+                what(),
                 mirror.size(),
                 mirror.cursor(),
                 mirror.text_before_cursor(),
@@ -178,10 +108,43 @@ impl Drop for RawMode {
     }
 }
 
-fn readable(fd: &impl AsRawFd) -> pollfd {
+/// One end of a pipe a signal handler writes a byte to, so that the loop
+/// hears of the signal like of anything else it waits for.
+struct Signals {
+    reader: UnixStream,
+    ids: Vec<signal_hook::SigId>,
+}
+
+impl Signals {
+    fn on(signals: &[i32]) -> io::Result<Self> {
+        let (reader, writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        writer.set_nonblocking(true)?;
+        let ids = signals
+            .iter()
+            .map(|&signal| signal_hook::low_level::pipe::register(signal, writer.try_clone()?))
+            .collect::<io::Result<_>>()?;
+        Ok(Self { reader, ids })
+    }
+
+    fn drain(&mut self) {
+        let mut buffer = [0u8; 64];
+        while matches!(self.reader.read(&mut buffer), Ok(n) if n > 0) {}
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+fn waiting(fd: &impl AsRawFd, events: i16) -> pollfd {
     pollfd {
         fd: fd.as_raw_fd(),
-        events: POLLIN,
+        events,
         revents: 0,
     }
 }
@@ -209,8 +172,8 @@ fn replay(
     cursor: (u16, u16),
     size: (u16, u16),
 ) -> io::Result<Option<EngineFrame>> {
-    let stream = UnixStream::connect(&replay.socket)?;
-    stream.set_read_timeout(Some(REPLAY_TIMEOUT))?;
+    let deadline = Instant::now() + REPLAY_TIMEOUT;
+    let mut stream = UnixStream::connect(&replay.socket)?;
     stream.set_write_timeout(Some(REPLAY_TIMEOUT))?;
     let mut request = format!(
         "render {} {} {} {} popup_again=1",
@@ -224,17 +187,50 @@ fn replay(
     request.push(b'\n');
     request.extend(&replay.prefix);
     request.extend(b"\nEND\n");
-    (&stream).write_all(&request)?;
-    let mut reader = BufReader::new(&stream);
-    let mut header = String::new();
-    reader.read_line(&mut header)?;
-    let Some((row, height, cursor_row, length)) = parse_frame_header(&header) else {
-        return Ok(None);
-    };
-    let mut bytes = vec![0; length];
-    reader.read_exact(&mut bytes)?;
-    Ok(Some((row, height, cursor_row, bytes)))
+    stream.write_all(&request)?;
+
+    // The whole reply has one deadline, however it is cut into reads.
+    let mut reply = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut frame: Option<(u16, u16, u16, Range)> = None;
+    loop {
+        if frame.is_none() {
+            match reply.iter().position(|&byte| byte == b'\n') {
+                Some(end) => {
+                    let header = String::from_utf8_lossy(&reply[..end]);
+                    let Some((row, height, cursor_row, length)) = parse_frame_header(&header)
+                    else {
+                        return Ok(None);
+                    };
+                    frame = Some((row, height, cursor_row, end + 1..end + 1 + length));
+                }
+                None if reply.len() > MAX_HEADER => return Ok(None),
+                None => {}
+            }
+        }
+        if let Some((row, height, cursor_row, bytes)) = &frame
+            && reply.len() >= bytes.end
+        {
+            return Ok(Some((
+                *row,
+                *height,
+                *cursor_row,
+                reply[bytes.clone()].to_vec(),
+            )));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut chunk)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => reply.extend(&chunk[..n]),
+        }
+    }
 }
+
+type Range = std::ops::Range<usize>;
 
 /// Reads `OK popup_row=.. popup_height=.. cursor_row=.. tty_len=..`.
 fn parse_frame_header(header: &str) -> Option<(u16, u16, u16, usize)> {
@@ -255,38 +251,47 @@ fn parse_frame_header(header: &str) -> Option<(u16, u16, u16, usize)> {
     Some((row?, height?, cursor_row?, length?))
 }
 
-/// Finds the terminal's answer to a cursor question, `ESC [ row ; col R`, and
-/// returns where it is and the zero-based position it gives.
-fn find_cursor_report(input: &[u8]) -> Option<(std::ops::Range<usize>, (u16, u16))> {
-    let mut from = 0;
-    while let Some(at) = input[from..].windows(2).position(|w| w == b"\x1b[") {
-        let start = from + at;
-        let body = &input[start + 2..];
-        let end = body
-            .iter()
-            .position(|b| !(b.is_ascii_digit() || *b == b';'))?;
-        if body[end] == b'R'
-            && let Ok(text) = std::str::from_utf8(&body[..end])
-            && let Some((row, col)) = text.split_once(';')
-            && let (Ok(row), Ok(col)) = (row.parse::<u16>(), col.parse::<u16>())
-            && row > 0
-            && col > 0
-        {
-            return Some((start..start + 2 + end + 1, (row - 1, col - 1)));
-        }
-        from = start + 2;
-    }
-    None
-}
-
 fn exec_shell(shell: &[OsString]) -> io::Error {
     std::process::Command::new(&shell[0])
         .args(&shell[1..])
         .exec()
 }
 
+/// Whether this process is the shell's side of a proxy already: started on
+/// the very terminal a proxy made.
+fn under_a_proxy() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(made) = std::env::var_os(ENV_ACTIVE) else {
+        return false;
+    };
+    let device = |path: &Path| std::fs::metadata(path).map(|file| file.rdev());
+    matches!(
+        (device(Path::new(&made)), device(Path::new("/dev/stdin"))),
+        (Ok(made), Ok(own)) if made == own
+    )
+}
+
+/// A key for the adapter's reports that nothing else on the terminal knows.
+fn new_key() -> io::Result<String> {
+    let mut bytes = [0u8; 8];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Gives the shell's terminal the settings of the one the proxy runs on, so
+/// that what the user set there, such as the interrupt key, still holds.
+fn copy_settings(settings: &termios::Termios, tty: &Path) -> io::Result<()> {
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(tty)?;
+    termios::tcsetattr(&slave, termios::OptionalActions::Now, settings)?;
+    Ok(())
+}
+
 /// Runs `shell` under the proxy and returns its exit status.
-pub fn run(shell: Vec<OsString>, config: &Config) -> io::Result<i32> {
+pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
     let shell = if shell.is_empty() {
         vec![std::env::var_os("SHELL").unwrap_or_else(|| "sh".into())]
     } else {
@@ -294,13 +299,11 @@ pub fn run(shell: Vec<OsString>, config: &Config) -> io::Result<i32> {
     };
     // Without a terminal on both sides, or inside another proxy, there is
     // nothing to draw on: be the shell.
-    if !io::stdin().is_terminal()
-        || !io::stdout().is_terminal()
-        || std::env::var_os(ENV_ACTIVE).is_some()
-    {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() || under_a_proxy() {
         return Err(exec_shell(&shell));
     }
 
+    let settings = termios::tcgetattr(io::stdin()).ok();
     let (cols, rows) = crossterm::terminal::size()?;
     let pty = native_pty_system()
         .openpty(PtySize {
@@ -310,8 +313,18 @@ pub fn run(shell: Vec<OsString>, config: &Config) -> io::Result<i32> {
             pixel_height: 0,
         })
         .map_err(io::Error::other)?;
+    let tty = pty
+        .master
+        .tty_name()
+        .ok_or_else(|| io::Error::other("the pty has no name"))?;
+    if let Some(settings) = &settings {
+        // Without them the shell still runs, on the system's defaults.
+        let _ = copy_settings(settings, &tty);
+    }
+    let key = new_key()?;
     let mut command = CommandBuilder::from_argv(shell);
-    command.env(ENV_ACTIVE, "1");
+    command.env(ENV_ACTIVE, &tty);
+    command.env(ENV_KEY, &key);
     if let Ok(dir) = std::env::current_dir() {
         command.cwd(dir);
     }
@@ -322,59 +335,83 @@ pub fn run(shell: Vec<OsString>, config: &Config) -> io::Result<i32> {
         .master
         .as_raw_fd()
         .ok_or_else(|| io::Error::other("the pty has no file descriptor"))?;
-    let mut from_shell = FileDescriptor::dup(&master_fd).map_err(io::Error::other)?;
-    let mut to_shell = pty.master.take_writer().map_err(io::Error::other)?;
+    // Not blocking: a shell that does not read must not keep the proxy from
+    // reading what the shell writes, or each waits for the other.
+    let mut shell_io = FileDescriptor::dup(&master_fd).map_err(io::Error::other)?;
+    shell_io.set_non_blocking(true).map_err(io::Error::other)?;
     let mut from_terminal = FileDescriptor::dup(&io::stdin()).map_err(io::Error::other)?;
     let mut to_terminal = FileDescriptor::dup(&io::stdout()).map_err(io::Error::other)?;
 
-    let (mut resized, resize_writer) = UnixStream::pair()?;
-    resized.set_nonblocking(true)?;
-    resize_writer.set_nonblocking(true)?;
-    let resize_signal = signal_hook::low_level::pipe::register(SIGWINCH, resize_writer)?;
+    let mut resized = Signals::on(&[SIGWINCH])?;
+    let mut child_changed = Signals::on(&[SIGCHLD])?;
+    // Asked to end: leave the loop, so that the terminal is put back.
+    let stopped = Signals::on(&[SIGTERM, SIGHUP])?;
 
-    let engine = PopupEngine {
-        commands: PathCommands::load(),
-        theme: config.theme(),
-        max_rows: config.max_rows,
-        fuzzy: None,
-    };
-    let mut overlay = Overlay::new(engine, rows, cols);
+    let mut overlay = Overlay::new(rows, cols, key.as_bytes());
     let raw = RawMode::enable()?;
     let mut buffer = vec![0u8; 64 * 1024];
     let mut log = Log::open();
+    // Input the shell has not taken yet.
+    let mut pending: Vec<u8> = Vec::new();
     // The terminal is not empty and its cursor is not at the top when the
     // proxy starts. Ask where it is before anything is drawn.
     to_terminal.write_all(&overlay.ask_cursor())?;
-    let mut cursor_asked = Some(Instant::now());
-    // Questions the terminal has not answered yet. Two resizes in a row ask
-    // twice, and every answer has to be kept from the shell.
-    let mut cursor_questions = 1usize;
+    let mut cursor_asked: Option<Instant> = None;
+    let mut cursor_late: Option<Instant> = None;
+    let mut input_held: Option<Instant> = None;
     // When the shell last wrote or the screen last changed.
     let mut quiet_since = Instant::now();
+    let mut exited = None;
 
     let result: io::Result<()> = (|| {
         loop {
-            let mut fds = [
-                readable(&from_shell),
-                readable(&from_terminal),
-                readable(&resized),
-            ];
-            let cursor_wait =
-                cursor_asked.map(|at| CURSOR_REPLY_TIMEOUT.saturating_sub(at.elapsed()));
-            let replay_wait = overlay
-                .replay_pending()
-                .then(|| REPLAY_QUIET.saturating_sub(quiet_since.elapsed()));
-            let timeout = match (cursor_wait, replay_wait) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
+            if overlay.awaiting_cursor() {
+                cursor_asked.get_or_insert_with(Instant::now);
+            } else {
+                cursor_asked = None;
+            }
+            let shell_events = if pending.is_empty() {
+                POLLIN
+            } else {
+                POLLIN | POLLOUT
             };
+            // With too much kept for the shell, leave the rest in the
+            // terminal until the shell has read.
+            let terminal_events = if pending.len() < MAX_PENDING_INPUT {
+                POLLIN
+            } else {
+                0
+            };
+            let mut fds = [
+                waiting(&shell_io, shell_events),
+                waiting(&from_terminal, terminal_events),
+                waiting(&resized.reader, POLLIN),
+                waiting(&child_changed.reader, POLLIN),
+                waiting(&stopped.reader, POLLIN),
+            ];
+            let timeout = [
+                cursor_asked.map(|at| CURSOR_REPLY_TIMEOUT.saturating_sub(at.elapsed())),
+                cursor_late.map(|at| CURSOR_REPLY_LATE.saturating_sub(at.elapsed())),
+                input_held.map(|at| INPUT_HELD.saturating_sub(at.elapsed())),
+                overlay
+                    .replay_pending()
+                    .then(|| REPLAY_QUIET.saturating_sub(quiet_since.elapsed())),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             poll(&mut fds, timeout)?;
-            if fds[0].revents != 0 || fds[2].revents != 0 {
+            let [shell_fd, terminal_fd, resized_fd, child_fd, stopped_fd] = fds;
+            if shell_fd.revents & POLLIN != 0 || resized_fd.revents != 0 {
                 quiet_since = Instant::now();
             }
 
-            if fds[2].revents != 0 {
-                while matches!(resized.read(&mut buffer), Ok(n) if n > 0) {}
+            if stopped_fd.revents != 0 {
+                return Ok(());
+            }
+
+            if resized_fd.revents != 0 {
+                resized.drain();
                 let (cols, rows) = crossterm::terminal::size()?;
                 pty.master
                     .resize(PtySize {
@@ -385,63 +422,86 @@ pub fn run(shell: Vec<OsString>, config: &Config) -> io::Result<i32> {
                     })
                     .map_err(io::Error::other)?;
                 to_terminal.write_all(&overlay.on_resize(rows, cols))?;
-                cursor_asked = Some(Instant::now());
-                cursor_questions += 1;
-                log.event(&format!("resize to {rows}x{cols}"), &overlay);
+                cursor_asked = None;
+                log.event(|| format!("resize to {rows}x{cols}"), &overlay);
             }
 
-            if fds[1].revents != 0 {
+            if terminal_fd.revents != 0 {
                 let n = from_terminal.read(&mut buffer)?;
                 if n == 0 {
                     return Ok(());
                 }
-                let mut input = &buffer[..n];
-                while cursor_questions > 0
-                    && let Some((range, (row, col))) = find_cursor_report(input)
-                {
-                    // Keys typed around the answer go on to the shell in order.
-                    to_shell.write_all(&input[..range.start])?;
-                    input = &input[range.end..];
-                    cursor_questions -= 1;
-                    if cursor_questions == 0 {
-                        // Only the answer to the last question is about the
-                        // size the mirror has now.
-                        to_terminal.write_all(&overlay.on_cursor_report(row, col))?;
-                        cursor_asked = None;
-                        log.event(&format!("terminal cursor {row},{col}"), &overlay);
-                    }
+                let input = overlay.on_input(&buffer[..n]);
+                to_terminal.write_all(&input.terminal)?;
+                pending.extend(input.shell);
+                input_held = overlay.input_held().then(Instant::now);
+                if !input.terminal.is_empty() {
+                    log.event(|| "the terminal said where its cursor is".into(), &overlay);
                 }
-                to_shell.write_all(input)?;
-                to_shell.flush()?;
             }
 
-            if fds[0].revents != 0 {
-                match from_shell.read(&mut buffer) {
-                    // The shell and everything else on the pty has gone.
-                    Ok(0) => return Ok(()),
-                    Err(err) if err.raw_os_error() == Some(libc::EIO) => return Ok(()),
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(err) => return Err(err),
-                    Ok(n) => {
-                        let output = overlay.on_output(&buffer[..n]);
-                        to_terminal.write_all(&output.terminal)?;
-                        if !output.shell.is_empty() {
-                            to_shell.write_all(&output.shell)?;
-                            to_shell.flush()?;
+            // After the shell has exited, read what it left and go: whatever
+            // else holds its terminal open is not waited for.
+            if child_fd.revents != 0 {
+                child_changed.drain();
+                exited = child.try_wait()?;
+            }
+
+            if shell_fd.revents & !POLLOUT != 0 || exited.is_some() {
+                loop {
+                    match shell_io.read(&mut buffer) {
+                        // The shell and everything else on the pty has gone.
+                        Ok(0) => return Ok(()),
+                        Err(err) if err.raw_os_error() == Some(libc::EIO) => return Ok(()),
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) => return Err(err),
+                        Ok(n) => {
+                            let output = overlay.on_output(&buffer[..n]);
+                            to_terminal.write_all(&output.terminal)?;
+                            pending.extend(output.shell);
+                            log.event(
+                                || format!("output {:?}", String::from_utf8_lossy(&buffer[..n])),
+                                &overlay,
+                            );
                         }
-                        log.event(
-                            &format!("output {:?}", String::from_utf8_lossy(&buffer[..n])),
-                            &overlay,
-                        );
                     }
+                    if exited.is_none() {
+                        break;
+                    }
+                }
+                if exited.is_some() {
+                    return Ok(());
+                }
+            }
+
+            if input_held.is_some_and(|at| at.elapsed() >= INPUT_HELD) {
+                pending.extend(overlay.release_input());
+                input_held = None;
+            }
+
+            if !pending.is_empty() {
+                match shell_io.write(&pending) {
+                    Ok(n) => drop(pending.drain(..n)),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(err) if err.raw_os_error() == Some(libc::EIO) => return Ok(()),
+                    Err(err) => return Err(err),
                 }
             }
 
             if cursor_asked.is_some_and(|at| at.elapsed() >= CURSOR_REPLY_TIMEOUT) {
                 to_terminal.write_all(&overlay.on_cursor_timeout())?;
                 cursor_asked = None;
-                cursor_questions = 0;
-                log.event("no answer from the terminal", &overlay);
+                cursor_late = Some(Instant::now());
+                log.event(|| "no answer from the terminal".into(), &overlay);
+            }
+            if cursor_late.is_some_and(|at| at.elapsed() >= CURSOR_REPLY_LATE) {
+                overlay.forget_questions();
+                cursor_late = None;
             }
 
             if quiet_since.elapsed() >= REPLAY_QUIET
@@ -457,15 +517,20 @@ pub fn run(shell: Vec<OsString>, config: &Config) -> io::Result<i32> {
                     Ok(None) => "asked the engine again: no popup",
                     Err(_) => "asked the engine again: no answer",
                 };
-                log.event(event, &overlay);
+                log.event(|| event.into(), &overlay);
             }
         }
     })();
 
-    signal_hook::low_level::unregister(resize_signal);
     drop(raw);
     result?;
-    let status = child.wait()?;
+    // Closing the proxy's side hangs up the terminal of a shell still there.
+    drop(shell_io);
+    drop(pty.master);
+    let status = match exited {
+        Some(status) => status,
+        None => child.wait()?,
+    };
     Ok(i32::try_from(status.exit_code()).unwrap_or(1))
 }
 
@@ -474,53 +539,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_cursor_report_is_found_among_keys() {
-        let (range, position) = find_cursor_report(b"ab\x1b[12;34Rcd").unwrap();
-        assert_eq!(range, 2..10);
-        assert_eq!(position, (11, 33));
-    }
-
-    #[test]
-    fn keys_that_look_alike_are_not_a_cursor_report() {
-        for input in [
-            &b"\x1b[A"[..],
-            b"\x1b[1;5A",
-            b"\x1b[12R",
-            b"plain",
-            b"\x1b[0;0R",
-            b"\x1b[1;2",
-        ] {
-            assert!(find_cursor_report(input).is_none(), "{input:?}");
-        }
-        let (range, position) = find_cursor_report(b"\x1b[1;5A\x1b[3;4R").unwrap();
-        assert_eq!((range, position), (6..12, (2, 3)));
-    }
-
-    #[test]
     fn a_frame_header_gives_the_place_and_the_length() {
         let header = "OK popup_row=5 popup_height=3 cursor_row=4 tty_len=120\n";
         assert_eq!(parse_frame_header(header), Some((5, 3, 4, 120)));
         for header in ["EMPTY\n", "CACHE_MISS\n", "OK popup_row=5 tty_len=1\n", ""] {
             assert_eq!(parse_frame_header(header), None, "{header:?}");
         }
-    }
-
-    #[test]
-    fn candidates_are_the_names_starting_with_the_word() {
-        let commands = PathCommands {
-            names: ["cargo", "cat", "git", "gitk", "gzip"]
-                .map(String::from)
-                .to_vec(),
-        };
-        let texts = |word| -> Vec<String> {
-            commands
-                .starting_with(word)
-                .into_iter()
-                .map(|c| c.text)
-                .collect()
-        };
-        assert_eq!(texts("gi"), ["git", "gitk"]);
-        assert_eq!(texts("ca"), ["cargo", "cat"]);
-        assert!(texts("x").is_empty());
     }
 }

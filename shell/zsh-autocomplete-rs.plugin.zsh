@@ -54,11 +54,18 @@ typeset -g _zacrs_popup_visible=0
 # shown by the proxy, which sees what the shell draws and when the terminal
 # is resized. The adapter then reports to it through an escape sequence in the
 # shell's own output and draws nothing itself.
+# ZACRS_PROXY names the terminal the proxy made. A shell that inherits it on
+# another terminal has no proxy listening and works as usual. The reports
+# carry ZACRS_PROXY_KEY, so that the proxy can tell them from what a program
+# prints.
 typeset -gi _zacrs_proxy=0
-[[ -n "${ZACRS_PROXY:-}" ]] && _zacrs_proxy=1
-typeset -g _zacrs_proxy_request=""
+typeset -g _zacrs_proxy_mark="" _zacrs_proxy_request=""
+if [[ -n "${ZACRS_PROXY:-}" && -n "${ZACRS_PROXY_KEY:-}" && "$ZACRS_PROXY" == "${TTY:-}" ]]; then
+    _zacrs_proxy=1
+    _zacrs_proxy_mark=$'\e]59269672;'"$ZACRS_PROXY_KEY;"
+fi
 _zacrs_proxy_report() {
-    printf '\e]59269672;%s\a' "$1" > /dev/tty
+    printf '%s%s\a' "$_zacrs_proxy_mark" "$1" > /dev/tty
 }
 typeset -g _zacrs_popup_row=0
 typeset -g _zacrs_popup_height=0
@@ -513,11 +520,12 @@ _zacrs_daemon_draw_atomic() {
     # the frame's final move, which leaves the cursor where Zsh put it
     # whatever column the frame was rendered for. Clearing and the frame
     # move absolutely, and the frame must not save the cursor itself.
-    local REPLY
-    _zacrs_popup_clear_rows
-    local _da_buf=$'\e[?2026h\e[?25l\e7'"$REPLY"
+    local REPLY _da_buf=''
     # The proxy removes the old popup itself and wants the frame alone.
-    (( _zacrs_proxy )) && _da_buf=''
+    if (( ! _zacrs_proxy )); then
+        _zacrs_popup_clear_rows
+        _da_buf=$'\e[?2026h\e[?25l\e7'"$REPLY"
+    fi
     # One sysread performs a single read(2) of at most its buffer size
     # (8 KiB by default), so a large frame arrives in several reads. Read
     # exactly tty_len bytes, and never draw a partial frame: it would leave
@@ -532,13 +540,14 @@ _zacrs_daemon_draw_atomic() {
     done
     local _da_scrolled=$(( _da_cursor_row - _zacrs_parsed_cursor_row ))
     if (( _zacrs_proxy )); then
-        # Hand the frame over between two marks, with where it is and how far
-        # the engine scrolled to make room for it.
-        # Before it, what was asked.
+        # Say what was asked, then hand the frame over between two marks,
+        # with where it is and how far the engine scrolled to make room.
         (( _da_scrolled > 0 )) || _da_scrolled=0
-        printf '\e]59269672;%s\a\e]59269672;frame-begin;%d;%d;%d\a%s\e]59269672;frame-end\a' \
-            "$_zacrs_proxy_request" \
-            $_zacrs_parsed_popup_row $_zacrs_parsed_popup_height $_da_scrolled "$_da_buf" > /dev/tty
+        local _da_mark="$_zacrs_proxy_mark"
+        printf '%s%s\a%sframe-begin;%d;%d;%d\a%s%sframe-end\a' \
+            "$_da_mark" "$_zacrs_proxy_request" "$_da_mark" \
+            $_zacrs_parsed_popup_row $_zacrs_parsed_popup_height $_da_scrolled \
+            "$_da_buf" "$_da_mark" > /dev/tty
         _zacrs_commit_render_header
         return 0
     fi
@@ -851,7 +860,9 @@ _zacrs_invoke_daemon() {
     (( candidates_present )) && complete_args+=(--candidates-present)
     [[ -n "$shift_tab_hex" ]] && complete_args+=(--shift-tab-hex "$shift_tab_hex")
     [[ -n "$stale_hex" ]] && complete_args+=(--stale-hex "$stale_hex")
-    (( _zacrs_popup_visible )) && complete_args+=(--prev-popup-row "$_zacrs_popup_row" --prev-popup-height "$_zacrs_popup_height")
+    # Under the proxy the popup is gone already, and may not have been on the
+    # rows recorded here: the proxy moves it without a call into the shell.
+    (( _zacrs_popup_visible && ! _zacrs_proxy )) && complete_args+=(--prev-popup-row "$_zacrs_popup_row" --prev-popup-height "$_zacrs_popup_height")
     (( reuse_visible )) && complete_args+=(--reuse-token 1)
     # As in _zacrs_send_render_header: only to a daemon that still reads one.
     [[ -n "$context_key" ]] && (( _zacrs_daemon_snapshot )) &&
@@ -935,7 +946,8 @@ _zacrs_invoke() {
     (( accept_single )) && complete_args+=(--accept-single)
     [[ -n "$shift_tab_hex" ]] && complete_args+=(--shift-tab-hex "$shift_tab_hex")
     [[ -n "$stale_hex" ]] && complete_args+=(--stale-hex "$stale_hex")
-    if (( _zacrs_popup_visible )); then
+    # As in _zacrs_invoke_daemon: not under the proxy.
+    if (( _zacrs_popup_visible && ! _zacrs_proxy )); then
         complete_args+=(--prev-popup-row "$_zacrs_popup_row" --prev-popup-height "$_zacrs_popup_height")
     fi
 
