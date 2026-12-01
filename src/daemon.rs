@@ -804,6 +804,7 @@ impl DaemonServer {
                 command_position,
                 command_context,
                 candidates_present,
+                popup_again,
             }) => {
                 let snapshot = match read_snapshot(reader, &mut writer, snapshot) {
                     Ok(snapshot) => snapshot,
@@ -890,6 +891,51 @@ impl DaemonServer {
                             let _ = writeln!(writer, "ERROR {}", msg);
                         }
                     }
+                    return false;
+                }
+
+                // The popup this key last showed, wanted at another cursor or
+                // size: the line moved on the screen, or the terminal was
+                // resized. Only for the text it was shown for.
+                if tsv_opt.is_none() && popup_again {
+                    let shown = popup_key
+                        .as_deref()
+                        .and_then(|key| self.get_active_popup(key))
+                        .filter(|shown| shown.prefix == prefix);
+                    let response = match shown {
+                        Some(shown) => self.handle_render(
+                            RenderParams {
+                                filesystem: shown.filesystem,
+                                prefix,
+                                cursor_row,
+                                cursor_col,
+                                term_cols,
+                                term_rows,
+                                selected,
+                                command_position,
+                                command_context,
+                            },
+                            shown.tsv.as_bytes(),
+                        ),
+                        None => Response::Empty,
+                    };
+                    match response {
+                        Response::Success {
+                            tty_bytes,
+                            metadata,
+                        } => {
+                            let meta = metadata.unwrap_or_default();
+                            let _ = protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
+                            let _ = writer.write_all(&tty_bytes);
+                        }
+                        Response::Empty => {
+                            let _ = writeln!(writer, "EMPTY");
+                        }
+                        Response::Error(msg) => {
+                            let _ = writeln!(writer, "ERROR {}", msg);
+                        }
+                    }
+                    let _ = writer.flush();
                     return false;
                 }
 
@@ -5257,6 +5303,36 @@ mod tests {
 
         assert_eq!(entry.prefix, "git");
         assert_eq!(entry.tsv, "git\tcommand\tcommand\n");
+    }
+
+    #[test]
+    fn handle_text_render_shows_the_last_popup_again_only_for_its_own_text() {
+        let mut server = test_server();
+        server.store_active_popup(
+            "popup-1",
+            "gi".to_string(),
+            "git\tcommand\tcommand\ngist\tcommand\tcommand\n".to_string(),
+            Arc::default(),
+        );
+        let again = |server: &mut DaemonServer, header: &str, prefix: &str| {
+            run_text_request(server, text_request_input(header, prefix, None))
+        };
+
+        let narrow = "render 5 2 40 12 popup_key=popup-1 command_position=1 popup_again=1";
+        let (header, tty) = read_text_ok(&again(&mut server, narrow, "gi"));
+        assert!(header.contains("popup_row=6"), "header was: {header:?}");
+        // Both names have a row, under the border.
+        assert!(tty.contains("\u{1b}[9;3H"), "tty was: {tty:?}");
+
+        // Other text, another shell's key, or no such option: as before.
+        for (header, prefix) in [
+            (narrow, "g"),
+            ("render 5 2 40 12 popup_key=popup-2 popup_again=1", "gi"),
+            ("render 5 2 40 12 popup_key=popup-1", "gi"),
+        ] {
+            let output = again(&mut server, header, prefix);
+            assert_eq!(first_line(&output), "EMPTY", "{header} {prefix}");
+        }
     }
 
     #[test]

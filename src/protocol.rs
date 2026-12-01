@@ -64,6 +64,9 @@ pub struct TextRenderRequest {
     pub command_position: bool,
     pub command_context: Option<String>,
     pub candidates_present: bool,
+    /// Asks for the popup `popup_key` last showed, at another cursor or
+    /// size. Sent without candidates and without a word position.
+    pub popup_again: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -621,6 +624,7 @@ impl TextRequest {
                 let mut command_position = false;
                 let mut command_context = None;
                 let mut candidates_present = false;
+                let popup_again = rest.contains(&"popup_again=1");
                 for token in rest {
                     if let Some(value) = token.strip_prefix("selected=") {
                         selected = value.parse().ok();
@@ -651,6 +655,7 @@ impl TextRequest {
                     command_position,
                     command_context,
                     candidates_present,
+                    popup_again,
                 }))
             }
             [
@@ -2199,6 +2204,7 @@ mod tests {
                 command_position: true,
                 command_context: None,
                 candidates_present: true,
+                popup_again: false,
             })
         );
     }
