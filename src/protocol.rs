@@ -624,7 +624,7 @@ impl TextRequest {
                 let mut command_position = false;
                 let mut command_context = None;
                 let mut candidates_present = false;
-                let popup_again = rest.contains(&"popup_again=1");
+                let mut popup_again = false;
                 for token in rest {
                     if let Some(value) = token.strip_prefix("selected=") {
                         selected = value.parse().ok();
@@ -639,6 +639,8 @@ impl TextRequest {
                             decode_hex_bytes(value).and_then(|bytes| String::from_utf8(bytes).ok());
                     } else if let Some(value) = token.strip_prefix("candidates_present=") {
                         candidates_present = value == "1";
+                    } else if *token == POPUP_AGAIN {
+                        popup_again = true;
                     }
                 }
                 Some(Self::Render(TextRenderRequest {
@@ -1094,6 +1096,64 @@ fn decode_text_hex(hex: &str, field: &str) -> io::Result<String> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {field}")))?;
     String::from_utf8(bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {field} utf-8")))
+}
+
+/// The option of a render request that asks for the popup `popup_key` last
+/// showed.
+const POPUP_AGAIN: &str = "popup_again=1";
+
+/// A render request for the popup `popup_key` last showed, at `cursor` (row,
+/// column) in a terminal of `size` (rows, columns). `prefix` is the text it
+/// was shown for; the engine answers for no other.
+pub fn popup_again_request(
+    popup_key: &str,
+    cursor: (u16, u16),
+    size: (u16, u16),
+    prefix: &[u8],
+) -> Vec<u8> {
+    let mut request = format!(
+        "render {} {} {} {} popup_key={popup_key} {POPUP_AGAIN}\n",
+        cursor.0, cursor.1, size.1, size.0
+    )
+    .into_bytes();
+    request.extend_from_slice(prefix);
+    request.extend_from_slice(b"\nEND\n");
+    request
+}
+
+/// The first line of a rendered popup's reply, as `write_text_ok` writes it
+/// with the geometry `handle_render` gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextOkHeader {
+    pub popup_row: u16,
+    pub popup_height: u16,
+    pub cursor_row: u16,
+    pub tty_len: usize,
+}
+
+impl TextOkHeader {
+    pub fn parse(header: &str) -> Option<Self> {
+        let mut tokens = header.split_whitespace();
+        if tokens.next()? != "OK" {
+            return None;
+        }
+        let (mut row, mut height, mut cursor_row, mut tty_len) = (None, None, None, None);
+        for token in tokens {
+            match token.split_once('=')? {
+                ("popup_row", value) => row = value.parse().ok(),
+                ("popup_height", value) => height = value.parse().ok(),
+                ("cursor_row", value) => cursor_row = value.parse().ok(),
+                ("tty_len", value) => tty_len = value.parse().ok(),
+                _ => {}
+            }
+        }
+        Some(Self {
+            popup_row: row?,
+            popup_height: height?,
+            cursor_row: cursor_row?,
+            tty_len: tty_len?,
+        })
+    }
 }
 
 pub fn write_text_ok(writer: &mut impl Write, metadata: &str, tty_len: usize) -> io::Result<()> {
@@ -1624,6 +1684,40 @@ mod tests {
             Some(super::TextRequest::ShellPing)
         ));
         assert!(super::TextRequest::parse_header("abbreviation shell accept 1025").is_none());
+    }
+
+    #[test]
+    fn a_request_for_the_last_popup_is_read_as_one() {
+        let request = popup_again_request("77", (5, 2), (24, 80), b"gi");
+        let text = String::from_utf8(request).unwrap();
+        let (header, body) = text.split_once('\n').unwrap();
+        assert_eq!(body, "gi\nEND\n");
+        let Some(TextRequest::Render(render)) = TextRequest::parse_header(header) else {
+            panic!("not a render request: {header}");
+        };
+        assert!(render.popup_again && !render.candidates_present);
+        assert_eq!(render.popup_key.as_deref(), Some("77"));
+        assert_eq!((render.cursor_row, render.cursor_col), (5, 2));
+        assert_eq!((render.term_rows, render.term_cols), (24, 80));
+    }
+
+    #[test]
+    fn a_rendered_popups_first_line_is_read_back() {
+        let mut line = Vec::new();
+        write_text_ok(&mut line, "popup_row=5 popup_height=3 cursor_row=4", 120).unwrap();
+        let header = TextOkHeader::parse(std::str::from_utf8(&line).unwrap()).unwrap();
+        assert_eq!(
+            header,
+            TextOkHeader {
+                popup_row: 5,
+                popup_height: 3,
+                cursor_row: 4,
+                tty_len: 120
+            }
+        );
+        for other in ["EMPTY\n", "CACHE_MISS\n", "OK tty_len=1\n", ""] {
+            assert_eq!(TextOkHeader::parse(other), None, "{other:?}");
+        }
     }
 
     #[test]

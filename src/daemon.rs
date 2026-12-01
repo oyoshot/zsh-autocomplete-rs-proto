@@ -210,6 +210,16 @@ struct ActivePopupEntry {
     filesystem: Arc<[Candidate]>,
     prefix: String,
     tsv: String,
+    shown_with: ShownWith,
+}
+
+/// What a popup was rendered with besides its candidates and its place, so
+/// that it can be rendered again at another place.
+#[derive(Clone, Default)]
+struct ShownWith {
+    selected: Option<usize>,
+    command_position: bool,
+    command_context: Option<String>,
 }
 
 struct DaemonServer {
@@ -499,11 +509,13 @@ impl DaemonServer {
         prefix: String,
         tsv: String,
         filesystem: Arc<[Candidate]>,
+        shown_with: ShownWith,
     ) {
         let entry = ActivePopupEntry {
             prefix,
             tsv,
             filesystem,
+            shown_with,
         };
         if self.active_popups.contains_key(popup_key) {
             self.active_popups.insert(popup_key.to_string(), entry);
@@ -810,6 +822,11 @@ impl DaemonServer {
                     Ok(snapshot) => snapshot,
                     Err(()) => return false,
                 };
+                let shown_with = ShownWith {
+                    selected,
+                    command_position,
+                    command_context: command_context.clone(),
+                };
                 let filesystem_query = if filesystem {
                     match protocol::read_filesystem_query(reader, filesystem_options) {
                         Ok(query) => Some(query),
@@ -877,6 +894,7 @@ impl DaemonServer {
                                     prefix,
                                     rescued,
                                     file_candidates.clone(),
+                                    shown_with.clone(),
                                 );
                             }
                             let meta = metadata.unwrap_or_default();
@@ -896,12 +914,17 @@ impl DaemonServer {
 
                 // The popup this key last showed, wanted at another cursor or
                 // size: the line moved on the screen, or the terminal was
-                // resized. Only for the text it was shown for.
+                // resized. Only for the text it was shown for, and with what
+                // it was shown with.
                 if tsv_opt.is_none() && popup_again {
                     let shown = popup_key
                         .as_deref()
-                        .and_then(|key| self.get_active_popup(key))
-                        .filter(|shown| shown.prefix == prefix);
+                        .filter(|&key| {
+                            self.active_popups
+                                .get(key)
+                                .is_some_and(|shown| shown.prefix == prefix)
+                        })
+                        .and_then(|key| self.get_active_popup(key));
                     let response = match shown {
                         Some(shown) => self.handle_render(
                             RenderParams {
@@ -911,9 +934,9 @@ impl DaemonServer {
                                 cursor_col,
                                 term_cols,
                                 term_rows,
-                                selected,
-                                command_position,
-                                command_context,
+                                selected: shown.shown_with.selected,
+                                command_position: shown.shown_with.command_position,
+                                command_context: shown.shown_with.command_context,
                             },
                             shown.tsv.as_bytes(),
                         ),
@@ -982,6 +1005,7 @@ impl DaemonServer {
                                             prefix,
                                             cached_tsv.clone(),
                                             file_candidates.clone(),
+                                            shown_with.clone(),
                                         );
                                     }
                                     let meta = metadata.unwrap_or_default();
@@ -1058,7 +1082,13 @@ impl DaemonServer {
                         metadata,
                     } => {
                         if let Some(ref key) = popup_key {
-                            self.store_active_popup(key, prefix, tsv, file_candidates.clone());
+                            self.store_active_popup(
+                                key,
+                                prefix,
+                                tsv,
+                                file_candidates.clone(),
+                                shown_with.clone(),
+                            );
                         }
                         let meta = metadata.unwrap_or_default();
                         let _ = protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
@@ -2218,8 +2248,8 @@ fn read_text_line(reader: &mut impl BufRead) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompleteParams, DaemonServer, FramePrefix, RenderParams, read_prefix_and_candidates,
-        read_text_line,
+        CompleteParams, DaemonServer, FramePrefix, RenderParams, ShownWith,
+        read_prefix_and_candidates, read_text_line,
     };
     use crate::config::Config;
     use crate::fuzzy::FuzzyMatcher;
@@ -2575,14 +2605,32 @@ mod tests {
     fn invalidating_snapshots_leaves_no_old_eviction_positions() {
         let mut server = test_server();
         server.store_cached_tsv("retry", "f".into(), String::new(), Arc::default());
-        server.store_active_popup("retry", "f".into(), String::new(), Arc::default());
+        server.store_active_popup(
+            "retry",
+            "f".into(),
+            String::new(),
+            Arc::default(),
+            ShownWith::default(),
+        );
         server.store_cached_tsv("other", "f".into(), String::new(), Arc::default());
-        server.store_active_popup("other", "f".into(), String::new(), Arc::default());
+        server.store_active_popup(
+            "other",
+            "f".into(),
+            String::new(),
+            Arc::default(),
+            ShownWith::default(),
+        );
         server.invalidate_snapshots(Some("retry"), Some("retry"));
         assert!(!server.candidate_cache.contains_key("retry"));
         assert!(!server.active_popups.contains_key("retry"));
         server.store_cached_tsv("retry", "fo".into(), String::new(), Arc::default());
-        server.store_active_popup("retry", "fo".into(), String::new(), Arc::default());
+        server.store_active_popup(
+            "retry",
+            "fo".into(),
+            String::new(),
+            Arc::default(),
+            ShownWith::default(),
+        );
         assert_eq!(server.candidate_cache_order, ["other", "retry"]);
         assert_eq!(server.active_popup_order, ["other", "retry"]);
     }
@@ -4780,6 +4828,7 @@ mod tests {
             "g".to_string(),
             "go\tcommand\tcommand\n".to_string(),
             Arc::default(),
+            ShownWith::default(),
         );
 
         let output = run_text_request(
@@ -5297,6 +5346,7 @@ mod tests {
             "git".to_string(),
             "git\tcommand\tcommand\n".to_string(),
             Arc::default(),
+            ShownWith::default(),
         );
 
         let entry = server.get_active_popup("popup-1").unwrap();
@@ -5313,12 +5363,16 @@ mod tests {
             "gi".to_string(),
             "git\tcommand\tcommand\ngist\tcommand\tcommand\n".to_string(),
             Arc::default(),
+            ShownWith {
+                command_position: true,
+                ..ShownWith::default()
+            },
         );
         let again = |server: &mut DaemonServer, header: &str, prefix: &str| {
             run_text_request(server, text_request_input(header, prefix, None))
         };
 
-        let narrow = "render 5 2 40 12 popup_key=popup-1 command_position=1 popup_again=1";
+        let narrow = "render 5 2 40 12 popup_key=popup-1 popup_again=1";
         let (header, tty) = read_text_ok(&again(&mut server, narrow, "gi"));
         assert!(header.contains("popup_row=6"), "header was: {header:?}");
         // Both names have a row, under the border.
@@ -5349,6 +5403,7 @@ mod tests {
             "gi".to_string(),
             "git\tcommand\tcommand\n".to_string(),
             Arc::default(),
+            ShownWith::default(),
         );
 
         let output = run_text_request(
@@ -5389,6 +5444,7 @@ mod tests {
             "gi".to_string(),
             "git\tcommand\tcommand\n".to_string(),
             Arc::default(),
+            ShownWith::default(),
         );
 
         let request = TextCompleteRequest {
@@ -5432,6 +5488,7 @@ mod tests {
             "ca".to_string(),
             "cargo\tcommand\tcommand\n".to_string(),
             Arc::default(),
+            ShownWith::default(),
         );
 
         let request = TextCompleteRequest {

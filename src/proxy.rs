@@ -17,8 +17,9 @@
 pub mod overlay;
 pub mod stream;
 
+use crate::protocol::{self, TextOkHeader};
 use filedescriptor::{FileDescriptor, POLLIN, POLLOUT, pollfd};
-use overlay::{Overlay, Replay};
+use overlay::{EngineFrame, MAX_FRAME, Overlay, Replay};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use rustix::termios;
 use signal_hook::consts::{SIGCHLD, SIGHUP, SIGTERM, SIGWINCH};
@@ -53,10 +54,10 @@ const REPLAY_QUIET: Duration = Duration::from_millis(30);
 /// How long the engine has to answer a request sent again. The proxy passes
 /// nothing on while it waits.
 const REPLAY_TIMEOUT: Duration = Duration::from_millis(200);
-/// A frame larger than this is not read.
-const MAX_FRAME: usize = 2 * 1024 * 1024;
 /// A reply whose first line is longer than this is not the engine's.
 const MAX_HEADER: usize = 4096;
+/// Reads of what the shell wrote before the loop looks at anything else.
+const READS_PER_TURN: usize = 16;
 /// Input for the shell kept while it does not read. Beyond this the terminal
 /// is not read either, so that what is typed or pasted waits there.
 const MAX_PENDING_INPUT: usize = 64 * 1024;
@@ -160,13 +161,9 @@ fn poll(fds: &mut [pollfd], timeout: Option<Duration>) -> io::Result<()> {
     }
 }
 
-/// A frame from the engine: the popup's row and height, the cursor row after
-/// any scrolling, and the bytes.
-type EngineFrame = (u16, u16, u16, Vec<u8>);
-
-/// Sends the adapter's request to the engine again, without candidates, for
-/// `cursor` and `size`. `None` is an engine with no popup for it: nothing
-/// remembered, or nothing matching.
+/// Asks the engine again for the popup behind `replay`, at `cursor` and
+/// `size`. `None` is an engine with no popup for it: nothing remembered, or
+/// remembered for other text.
 fn replay(
     replay: &Replay,
     cursor: (u16, u16),
@@ -175,48 +172,44 @@ fn replay(
     let deadline = Instant::now() + REPLAY_TIMEOUT;
     let mut stream = UnixStream::connect(&replay.socket)?;
     stream.set_write_timeout(Some(REPLAY_TIMEOUT))?;
-    let mut request = format!(
-        "render {} {} {} {} popup_again=1",
-        cursor.0, cursor.1, size.1, size.0
-    );
-    if !replay.options.is_empty() {
-        request.push(' ');
-        request.push_str(&replay.options);
-    }
-    let mut request = request.into_bytes();
-    request.push(b'\n');
-    request.extend(&replay.prefix);
-    request.extend(b"\nEND\n");
-    stream.write_all(&request)?;
+    stream.write_all(&protocol::popup_again_request(
+        &replay.popup_key,
+        cursor,
+        size,
+        &replay.prefix,
+    ))?;
 
     // The whole reply has one deadline, however it is cut into reads.
     let mut reply = Vec::new();
     let mut chunk = [0u8; 8192];
-    let mut frame: Option<(u16, u16, u16, Range)> = None;
+    let mut header: Option<(TextOkHeader, usize)> = None;
     loop {
-        if frame.is_none() {
+        if header.is_none() {
             match reply.iter().position(|&byte| byte == b'\n') {
                 Some(end) => {
-                    let header = String::from_utf8_lossy(&reply[..end]);
-                    let Some((row, height, cursor_row, length)) = parse_frame_header(&header)
-                    else {
-                        return Ok(None);
-                    };
-                    frame = Some((row, height, cursor_row, end + 1..end + 1 + length));
+                    let line = String::from_utf8_lossy(&reply[..end]);
+                    match TextOkHeader::parse(&line) {
+                        Some(parsed) if parsed.tty_len <= MAX_FRAME => {
+                            header = Some((parsed, end + 1));
+                        }
+                        _ => return Ok(None),
+                    }
                 }
                 None if reply.len() > MAX_HEADER => return Ok(None),
                 None => {}
             }
         }
-        if let Some((row, height, cursor_row, bytes)) = &frame
-            && reply.len() >= bytes.end
+        if let Some((header, start)) = header
+            && reply.len() >= start + header.tty_len
         {
-            return Ok(Some((
-                *row,
-                *height,
-                *cursor_row,
-                reply[bytes.clone()].to_vec(),
-            )));
+            reply.truncate(start + header.tty_len);
+            reply.drain(..start);
+            return Ok(Some(EngineFrame {
+                row: header.popup_row,
+                height: header.popup_height,
+                cursor_row: header.cursor_row,
+                bytes: reply,
+            }));
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -228,27 +221,6 @@ fn replay(
             n => reply.extend(&chunk[..n]),
         }
     }
-}
-
-type Range = std::ops::Range<usize>;
-
-/// Reads `OK popup_row=.. popup_height=.. cursor_row=.. tty_len=..`.
-fn parse_frame_header(header: &str) -> Option<(u16, u16, u16, usize)> {
-    let mut tokens = header.split_whitespace();
-    if tokens.next()? != "OK" {
-        return None;
-    }
-    let (mut row, mut height, mut cursor_row, mut length) = (None, None, None, None);
-    for token in tokens {
-        match token.split_once('=')? {
-            ("popup_row", value) => row = value.parse().ok(),
-            ("popup_height", value) => height = value.parse().ok(),
-            ("cursor_row", value) => cursor_row = value.parse().ok(),
-            ("tty_len", value) => length = value.parse().ok().filter(|&n| n <= MAX_FRAME),
-            _ => {}
-        }
-    }
-    Some((row?, height?, cursor_row?, length?))
 }
 
 fn exec_shell(shell: &[OsString]) -> io::Error {
@@ -448,7 +420,7 @@ pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
             }
 
             if shell_fd.revents & !POLLOUT != 0 || exited.is_some() {
-                loop {
+                for turn in 0.. {
                     match shell_io.read(&mut buffer) {
                         // The shell and everything else on the pty has gone.
                         Ok(0) => return Ok(()),
@@ -466,7 +438,7 @@ pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
                             );
                         }
                     }
-                    if exited.is_none() {
+                    if exited.is_none() && turn + 1 >= READS_PER_TURN {
                         break;
                     }
                 }
@@ -508,10 +480,8 @@ pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
                 && let Some((request, (cursor, size))) = overlay.replay_wanted()
             {
                 let event = match replay(&request, cursor, size) {
-                    Ok(Some((row, height, cursor_row, bytes))) => {
-                        to_terminal.write_all(
-                            &overlay.on_replayed(row, height, cursor_row, cursor.1, bytes),
-                        )?;
+                    Ok(Some(frame)) => {
+                        to_terminal.write_all(&overlay.on_replayed(frame))?;
                         "asked the engine again"
                     }
                     Ok(None) => "asked the engine again: no popup",
@@ -532,18 +502,4 @@ pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
         None => child.wait()?,
     };
     Ok(i32::try_from(status.exit_code()).unwrap_or(1))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_frame_header_gives_the_place_and_the_length() {
-        let header = "OK popup_row=5 popup_height=3 cursor_row=4 tty_len=120\n";
-        assert_eq!(parse_frame_header(header), Some((5, 3, 4, 120)));
-        for header in ["EMPTY\n", "CACHE_MISS\n", "OK popup_row=5 tty_len=1\n", ""] {
-            assert_eq!(parse_frame_header(header), None, "{header:?}");
-        }
-    }
 }

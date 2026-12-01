@@ -454,14 +454,10 @@ _zacrs_daemon_send_render() {
     (( _cands_present )) && render_cmd+=" candidates_present=1"
     render_cmd+=" popup_key=$$"
     [[ -n "$_sel" ]] && render_cmd+=" selected=$_sel"
-    if (( _zacrs_proxy )); then
-        # The same request without its place and its candidates, which the
-        # daemon keeps under popup_key. The proxy sends it again when the
-        # line moves or the terminal changes size.
-        _zacrs_proxy_request="${render_cmd#render $_cr $_cc $COLUMNS $LINES}"
-        _zacrs_proxy_request="${_zacrs_proxy_request/ candidates_present=1}"
-        _zacrs_proxy_request=$'request\x1f'"$_zacrs_socket_path"$'\x1f'"${_zacrs_proxy_request# }"$'\x1f'"$_pfx"
-    fi
+    # What the proxy needs to ask the daemon for this popup again, when the
+    # line moves or the terminal changes size: where the daemon is, the key
+    # it keeps the popup under, and the text it is for.
+    (( _zacrs_proxy )) && _zacrs_proxy_request=$'\x1f'"$_zacrs_socket_path"$'\x1f'"$$"$'\x1f'"$_pfx"
     if (( _cands_present && _zacrs_filesystem_requested )); then
         local flag
         local -a reply
@@ -540,14 +536,12 @@ _zacrs_daemon_draw_atomic() {
     done
     local _da_scrolled=$(( _da_cursor_row - _zacrs_parsed_cursor_row ))
     if (( _zacrs_proxy )); then
-        # Say what was asked, then hand the frame over between two marks,
-        # with where it is and how far the engine scrolled to make room.
+        # Hand the frame over between two marks. The first says where it is,
+        # how far the engine scrolled to make room, and how to ask again.
         (( _da_scrolled > 0 )) || _da_scrolled=0
-        local _da_mark="$_zacrs_proxy_mark"
-        printf '%s%s\a%sframe-begin;%d;%d;%d\a%s%sframe-end\a' \
-            "$_da_mark" "$_zacrs_proxy_request" "$_da_mark" \
+        printf '%sframe-begin;%d;%d;%d%s\a%s%sframe-end\a' "$_zacrs_proxy_mark" \
             $_zacrs_parsed_popup_row $_zacrs_parsed_popup_height $_da_scrolled \
-            "$_da_buf" "$_da_mark" > /dev/tty
+            "$_zacrs_proxy_request" "$_da_buf" "$_zacrs_proxy_mark" > /dev/tty
         _zacrs_commit_render_header
         return 0
     fi

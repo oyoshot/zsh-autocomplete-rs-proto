@@ -60,14 +60,21 @@ impl Scanned {
         }
     }
 
-    fn append(&mut self, held: &mut Vec<u8>) {
-        for byte in held.drain(..) {
-            self.push(byte);
+    fn push_all(&mut self, bytes: &[u8]) {
+        match self.segments.last_mut() {
+            Some(Segment::Bytes(kept)) => kept.extend_from_slice(bytes),
+            _ => self.segments.push(Segment::Bytes(bytes.to_vec())),
         }
     }
 
+    fn append(&mut self, held: &mut Vec<u8>) {
+        self.push_all(held);
+        held.clear();
+    }
+
     /// The bytes for the terminal, without the reports between them.
-    pub fn bytes(&self) -> Vec<u8> {
+    #[cfg(test)]
+    fn bytes(&self) -> Vec<u8> {
         let mut all = Vec::new();
         for segment in &self.segments {
             if let Segment::Bytes(bytes) = segment {
@@ -116,10 +123,43 @@ impl Scanner {
 
     pub fn feed(&mut self, input: &[u8]) -> Scanned {
         let mut scanned = Scanned::default();
-        for &byte in input {
-            self.step(byte, &mut scanned);
+        let mut rest = input;
+        while let Some(&byte) = rest.first() {
+            // Most of what a shell writes is text: take it a run at a time.
+            let run = match self.state {
+                State::Ground => rest.iter().position(|&b| b == ESC).unwrap_or(rest.len()),
+                _ => 0,
+            };
+            if run == 0 {
+                self.step(byte, &mut scanned);
+                rest = &rest[1..];
+                continue;
+            }
+            let (text, after) = rest.split_at(run);
+            scanned.push_all(text);
+            // No character is longer than four bytes, so the last four say
+            // whether the run ends inside one.
+            let tail = &text[text.len().saturating_sub(4)..];
+            if tail.len() == 4 {
+                self.utf8_pending = 0;
+            }
+            for &b in tail {
+                self.utf8_pending = Self::utf8_after(self.utf8_pending, b);
+            }
+            rest = after;
         }
         scanned
+    }
+
+    /// Continuation bytes still expected after `byte`.
+    fn utf8_after(pending: u8, byte: u8) -> u8 {
+        match byte {
+            0xc2..=0xdf => 1,
+            0xe0..=0xef => 2,
+            0xf0..=0xf4 => 3,
+            0x80..=0xbf => pending.saturating_sub(1),
+            _ => 0,
+        }
     }
 
     fn after_escape(byte: u8) -> State {
@@ -139,13 +179,7 @@ impl Scanner {
                     return;
                 }
                 scanned.push(byte);
-                self.utf8_pending = match byte {
-                    0xc2..=0xdf => 1,
-                    0xe0..=0xef => 2,
-                    0xf0..=0xf4 => 3,
-                    0x80..=0xbf => self.utf8_pending.saturating_sub(1),
-                    _ => 0,
-                };
+                self.utf8_pending = Self::utf8_after(self.utf8_pending, byte);
             }
             State::Escape => match byte {
                 b']' => {
