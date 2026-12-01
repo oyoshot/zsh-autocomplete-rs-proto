@@ -17,9 +17,14 @@ proxy shows the frame.
   removing the popup is drawing those rows again from the model.
 - It writes bytes of its own only where the shell's output is between escape
   sequences and between characters.
-- It asks the terminal where the cursor is once at the start and once after
-  each resize. The adapter's own question on each key is answered from the
-  model.
+- It asks the terminal where the cursor is at the start, after a resize, and
+  when a full-screen program gives the screen back. The adapter's own question
+  on each key is answered from the model.
+- A terminal has its new size a moment before the proxy hears of it, and a
+  popup drawn or removed in that moment lands on rows the model does not
+  expect. On a resize with a popup up, or within 250 ms of one being drawn or
+  removed, the proxy draws the whole screen again from the model instead of
+  asking. Lines the terminal had rewrapped are then as the model has them.
 - When the line moves without the adapter being called (a resize, or a widget
   that clears the screen), it waits until the shell has been quiet for 30 ms,
   checks that the screen still shows the text the popup was for, and asks the
@@ -47,7 +52,7 @@ on to the terminal like any other.
 | Report | Meaning |
 |---|---|
 | `cursor?` | Where is the cursor? The proxy answers on the shell's input in the terminal's form, `ESC [ row ; column R`. |
-| `frame-begin;<row>;<height>;<scrolled>` | The bytes up to `frame-end` are a popup on `height` rows from `row`, for which the engine scrolled the screen by `scrolled` rows. May be followed by `US <socket> US <popup key> US <prefix>`: how to ask the daemon for this popup again. |
+| `frame-begin;<row>;<height>;<scrolled>;<rows>;<columns>` | The bytes up to `frame-end` are a popup on `height` rows from `row`, for which the engine scrolled the screen by `scrolled` rows, rendered for a terminal of `rows` by `columns`. A frame for another size than the terminal has is not shown. May be followed by `US <socket> US <popup key> US <prefix>`: how to ask the daemon for this popup again. |
 | `frame-end` | The end of the frame. |
 | `clear` | No popup belongs on the screen. |
 

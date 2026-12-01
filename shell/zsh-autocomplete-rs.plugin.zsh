@@ -537,10 +537,11 @@ _zacrs_daemon_draw_atomic() {
     local _da_scrolled=$(( _da_cursor_row - _zacrs_parsed_cursor_row ))
     if (( _zacrs_proxy )); then
         # Hand the frame over between two marks. The first says where it is,
-        # how far the engine scrolled to make room, and how to ask again.
+        # how far the engine scrolled to make room, the terminal size it was
+        # rendered for, and how to ask again.
         (( _da_scrolled > 0 )) || _da_scrolled=0
-        printf '%sframe-begin;%d;%d;%d%s\a%s%sframe-end\a' "$_zacrs_proxy_mark" \
-            $_zacrs_parsed_popup_row $_zacrs_parsed_popup_height $_da_scrolled \
+        printf '%sframe-begin;%d;%d;%d;%d;%d%s\a%s%sframe-end\a' "$_zacrs_proxy_mark" \
+            $_zacrs_parsed_popup_row $_zacrs_parsed_popup_height $_da_scrolled $LINES $COLUMNS \
             "$_zacrs_proxy_request" "$_da_buf" "$_zacrs_proxy_mark" > /dev/tty
         _zacrs_commit_render_header
         return 0

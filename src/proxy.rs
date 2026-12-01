@@ -48,6 +48,9 @@ const CURSOR_REPLY_LATE: Duration = Duration::from_secs(3);
 /// How long the start of what may be the terminal's answer is kept from the
 /// shell while the rest has not come.
 const INPUT_HELD: Duration = Duration::from_millis(20);
+/// How long after a popup was drawn or removed a resize may still be heard
+/// of that the terminal had seen before.
+const RESIZE_LATE: Duration = Duration::from_millis(250);
 /// How long the shell has to be quiet before a request is sent again for a
 /// popup that went when its line moved.
 const REPLAY_QUIET: Duration = Duration::from_millis(30);
@@ -331,6 +334,8 @@ pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
     let mut cursor_asked: Option<Instant> = None;
     let mut cursor_late: Option<Instant> = None;
     let mut input_held: Option<Instant> = None;
+    // The count of popups drawn and removed, and when it last changed.
+    let mut touched: (u64, Instant) = (0, Instant::now());
     // When the shell last wrote or the screen last changed.
     let mut quiet_since = Instant::now();
     let mut exited = None;
@@ -341,6 +346,11 @@ pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
                 cursor_asked.get_or_insert_with(Instant::now);
             } else {
                 cursor_asked = None;
+            }
+            if touched.0 != overlay.touches() {
+                touched = (overlay.touches(), Instant::now());
+            } else if overlay.touched() && touched.1.elapsed() >= RESIZE_LATE {
+                overlay.settle_touches();
             }
             let shell_events = if pending.is_empty() {
                 POLLIN
@@ -365,6 +375,9 @@ pub fn run(shell: Vec<OsString>) -> io::Result<i32> {
                 cursor_asked.map(|at| CURSOR_REPLY_TIMEOUT.saturating_sub(at.elapsed())),
                 cursor_late.map(|at| CURSOR_REPLY_LATE.saturating_sub(at.elapsed())),
                 input_held.map(|at| INPUT_HELD.saturating_sub(at.elapsed())),
+                overlay
+                    .touched()
+                    .then(|| RESIZE_LATE.saturating_sub(touched.1.elapsed())),
                 overlay
                     .replay_pending()
                     .then(|| REPLAY_QUIET.saturating_sub(quiet_since.elapsed())),
