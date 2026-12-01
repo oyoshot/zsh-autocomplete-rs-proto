@@ -1,17 +1,35 @@
 name: Benchmark
 
+# What the tracked benchmarks build from, and how they are compiled. All of
+# benches/, so a module a tracked bench starts to use is watched. Not a
+# required check, so skipping it does not hold a pull request.
 on:
   push:
     branches: [main]
+    paths: &bench-inputs
+      - src/**
+      - benches/**
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - .cargo/**
+      - rust-toolchain
+      - rust-toolchain.toml
+      - .github/workflows/bench.yml
   # Every base branch, so stacked and integration pull requests are checked.
   pull_request:
+    paths: *bench-inputs
 
 permissions:
   contents: write
   pull-requests: write
 
+# A newer push to a pull request supersedes its older run. Each push to main
+# gets a group of its own, so none of them is cancelled. Main runs that finish
+# together race to push gh-pages; the benchmark action fetches again and
+# retries when its push is rejected, and adds results in the order runs finish.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
