@@ -1,0 +1,81 @@
+# The proxy (experimental)
+
+`zsh-autocomplete-rs proxy -- zsh` runs the shell on a pseudo-terminal and
+stands between it and the terminal. It is hidden from `--help`, started by
+hand, and exists to try the idea in issue #246: the automatic popup is shown by
+a process that sees everything the shell draws and hears of a resize itself.
+Nothing changes for a shell that is not started this way.
+
+Under the proxy the adapter still gathers candidates and has the daemon render
+the popup. It does not write to the terminal. It reports to the proxy, and the
+proxy shows the frame.
+
+## What the proxy does
+
+- It keeps a model of the screen, fed every byte the shell writes. The popup
+  goes to the real terminal only, so the model holds what is under it, and
+  removing the popup is drawing those rows again from the model.
+- It writes bytes of its own only where the shell's output is between escape
+  sequences and between characters.
+- It asks the terminal where the cursor is once at the start and once after
+  each resize. The adapter's own question on each key is answered from the
+  model.
+- When the line moves without the adapter being called (a resize, or a widget
+  that clears the screen), it waits until the shell has been quiet for 30 ms,
+  checks that the screen still shows the text the popup was for, and asks the
+  daemon for the popup again at the new place. No widget runs in the shell.
+
+## How the adapter is heard
+
+The proxy puts two variables in the shell's environment:
+
+| Variable | Value |
+|---|---|
+| `ZACRS_PROXY` | The name of the terminal the proxy made. The adapter reports only when this is its own `$TTY`, so a shell that inherits the variable on another terminal works as usual. |
+| `ZACRS_PROXY_KEY` | A key made up for this run. |
+
+A report is an escape sequence in the shell's output, which the proxy takes out
+of the stream:
+
+```text
+ESC ] 59269672 ; <key> ; <report> BEL
+```
+
+A sequence with another key, such as one in a file shown with `cat`, is passed
+on to the terminal like any other.
+
+| Report | Meaning |
+|---|---|
+| `cursor?` | Where is the cursor? The proxy answers on the shell's input in the terminal's form, `ESC [ row ; column R`. |
+| `frame-begin;<row>;<height>;<scrolled>` | The bytes up to `frame-end` are a popup on `height` rows from `row`, for which the engine scrolled the screen by `scrolled` rows. May be followed by `US <socket> US <popup key> US <prefix>`: how to ask the daemon for this popup again. |
+| `frame-end` | The end of the frame. |
+| `clear` | No popup belongs on the screen. |
+
+## What the daemon is asked
+
+```text
+render <row> <column> <columns> <rows> popup_key=<key> popup_again=1
+<prefix>
+END
+```
+
+The daemon answers with the popup it last showed for `popup_key`, rendered for
+the new cursor and size with the options it was shown with, and only if
+`prefix` is the text it was shown for. Otherwise it answers `EMPTY`.
+
+## Not done
+
+- The proxy is not started from the shell's startup files, and a proxy that
+  dies takes the session with it.
+- No key is taken from the shell. The picker opened by Tab draws itself as
+  before; the adapter tells the proxy to take the popup away first.
+- Without a daemon the adapter shows no automatic popup under the proxy.
+- If the daemon does not answer when asked again, there is no popup until the
+  next key.
+- After a resize only the cursor's row in the model is put right. A terminal
+  that rewraps its lines can leave the model wrong elsewhere until the shell
+  redraws.
+- A terminal's answer and Shift+F3 are the same bytes. While an answer is
+  awaited, 300 ms after the start and after a resize, the key is taken for it.
+- Verified in tmux and on a pseudo-terminal a test plays the terminal of, not
+  yet in a terminal emulator.
