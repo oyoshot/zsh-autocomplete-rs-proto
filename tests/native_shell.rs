@@ -432,7 +432,7 @@ fn zsh_under_the_proxy_gets_the_popup_back_after_a_resize_without_a_key() {
 
 #[test]
 fn zsh_started_under_the_proxy_from_zshrc_survives_the_proxy() {
-    for case in ["exit", "killed"] {
+    for case in ["exit", "killed", "herdr"] {
         run_popup_script(
             include_str!("support/popup_proxy_start.zsh"),
             &[("ZACRS_TEST_CASE", case)],

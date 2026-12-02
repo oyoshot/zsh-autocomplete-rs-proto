@@ -14,6 +14,7 @@
 //! the picker draws itself as before; without a daemon the adapter shows no
 //! popup. `shell/zsh-autocomplete-rs.proxy.zsh` starts it from `.zshrc`.
 
+pub mod front;
 pub mod overlay;
 pub mod stream;
 
@@ -25,7 +26,7 @@ use rustix::termios;
 use signal_hook::consts::{SIGCHLD, SIGHUP, SIGTERM, SIGWINCH};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -326,6 +327,13 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
     let stopped = Signals::on(&[SIGTERM, SIGHUP])?;
 
     let mut overlay = Overlay::new(rows, cols, key.as_bytes());
+    // Inside herdr, show it which program is in front on the inner terminal.
+    let shell_pid = child.process_id().and_then(|pid| i32::try_from(pid).ok());
+    let mut front = match (std::env::var_os("HERDR_ENV"), shell_pid) {
+        (Some(value), Some(_)) if value == "1" => front::Front::new().ok(),
+        _ => None,
+    };
+    let mut front_wait: Option<Duration> = None;
     let raw = RawMode::enable()?;
     let mut buffer = vec![0u8; 64 * 1024];
     let mut log = Log::open();
@@ -381,6 +389,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 overlay
                     .touched()
                     .then(|| RESIZE_LATE.saturating_sub(touched.1.elapsed())),
+                front_wait,
                 overlay
                     .replay_pending()
                     .then(|| REPLAY_QUIET.saturating_sub(quiet_since.elapsed())),
@@ -492,6 +501,25 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 cursor_late = None;
             }
 
+            if let (Some(front), Some(shell_pid)) = (&mut front, shell_pid) {
+                let shown = front.shown();
+                front_wait = Some(front.update(
+                    pty.master.process_group_leader(),
+                    shell_pid,
+                    io::stdin().as_fd(),
+                    Instant::now(),
+                ));
+                if front.shown() != shown {
+                    log.event(
+                        || format!("in front for herdr: {:?}", front.shown()),
+                        &overlay,
+                    );
+                }
+                if let Some(failed) = front.failed.take() {
+                    log.event(|| format!("no stand-in for herdr: {failed}"), &overlay);
+                }
+            }
+
             if quiet_since.elapsed() >= REPLAY_QUIET
                 && let Some((request, (cursor, size))) = overlay.replay_wanted()
             {
@@ -508,6 +536,8 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
         }
     })();
 
+    // The stand-in goes with the proxy.
+    drop(front);
     drop(raw);
     result?;
     // Closing the proxy's side hangs up the terminal of a shell still there.
