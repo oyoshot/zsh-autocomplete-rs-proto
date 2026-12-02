@@ -432,7 +432,7 @@ fn zsh_under_the_proxy_gets_the_popup_back_after_a_resize_without_a_key() {
 
 #[test]
 fn zsh_started_under_the_proxy_from_zshrc_survives_the_proxy() {
-    for case in ["exit", "killed"] {
+    for case in ["exit", "killed", "stopped", "command", "login"] {
         run_popup_script(
             include_str!("support/popup_proxy_start.zsh"),
             &[("ZACRS_TEST_CASE", case)],
@@ -440,7 +440,9 @@ fn zsh_started_under_the_proxy_from_zshrc_survives_the_proxy() {
     }
 }
 
-/// The workaround for herdr in `src/proxy/herdr.rs`.
+/// The workaround for herdr in `src/proxy/herdr.rs`, which runs on Linux
+/// only.
+#[cfg(target_os = "linux")]
 #[test]
 fn zsh_under_the_proxy_inside_herdr_has_herdr_see_the_program_in_front() {
     run_popup_script(include_str!("support/popup_proxy_herdr.zsh"), &[]);

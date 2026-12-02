@@ -53,6 +53,10 @@ const INPUT_HELD: Duration = Duration::from_millis(20);
 /// How long after a popup was drawn or removed a resize may still be heard
 /// of that the terminal had seen before.
 const RESIZE_LATE: Duration = Duration::from_millis(250);
+/// How long a frame may be on its way. The adapter writes it at once, so a
+/// frame whose end mark has not come by then never will: the adapter was cut
+/// off while writing it. What the shell wrote since is held until then.
+const FRAME_LATE: Duration = Duration::from_secs(1);
 /// How long the shell has to be quiet before a request is sent again for a
 /// popup that went when its line moved.
 const REPLAY_QUIET: Duration = Duration::from_millis(30);
@@ -166,6 +170,28 @@ fn poll(fds: &mut [pollfd], timeout: Option<Duration>) -> io::Result<()> {
     }
 }
 
+/// Connects to the daemon's socket without waiting. A daemon that has stopped
+/// accepting leaves connections queued, and once its queue is full, a plain
+/// connect waits until there is room: the proxy would pass nothing on.
+fn connect_at_once(path: &Path) -> io::Result<UnixStream> {
+    use rustix::io::{FdFlags, fcntl_setfd, ioctl_fionbio};
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::empty(),
+        None,
+    )?;
+    fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
+    ioctl_fionbio(&socket, true)?;
+    // A Unix socket connects or fails at once; it is never in progress.
+    connect(&socket, &SocketAddrUnix::new(path)?)?;
+    ioctl_fionbio(&socket, false)?;
+    Ok(UnixStream::from(socket))
+}
+
 /// Asks the engine again for the popup behind `replay`, at `cursor` and
 /// `size`. `None` is an engine with no popup for it: nothing remembered, or
 /// remembered for other text.
@@ -175,7 +201,7 @@ fn replay(
     size: (u16, u16),
 ) -> io::Result<Option<EngineFrame>> {
     let deadline = Instant::now() + REPLAY_TIMEOUT;
-    let mut stream = UnixStream::connect(&replay.socket)?;
+    let mut stream = connect_at_once(&replay.socket)?;
     stream.set_write_timeout(Some(REPLAY_TIMEOUT))?;
     stream.write_all(&protocol::popup_again_request(
         &replay.popup_key,
@@ -346,13 +372,20 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
     // When the shell last wrote or the screen last changed.
     let mut quiet_since = Instant::now();
     let mut exited = None;
+    // When a frame was seen to start whose end mark has not come.
+    let mut frame_since: Option<Instant> = None;
 
-    let result: io::Result<()> = (|| {
+    let result: io::Result<Ended> = (|| {
         loop {
             if overlay.awaiting_cursor() {
                 cursor_asked.get_or_insert_with(Instant::now);
             } else {
                 cursor_asked = None;
+            }
+            if overlay.frame_open() {
+                frame_since.get_or_insert_with(Instant::now);
+            } else {
+                frame_since = None;
             }
             if touched.0 != overlay.touches() {
                 touched = (overlay.touches(), Instant::now());
@@ -382,6 +415,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 cursor_asked.map(|at| CURSOR_REPLY_TIMEOUT.saturating_sub(at.elapsed())),
                 cursor_late.map(|at| CURSOR_REPLY_LATE.saturating_sub(at.elapsed())),
                 input_held.map(|at| INPUT_HELD.saturating_sub(at.elapsed())),
+                frame_since.map(|at| FRAME_LATE.saturating_sub(at.elapsed())),
                 overlay
                     .touched()
                     .then(|| RESIZE_LATE.saturating_sub(touched.1.elapsed())),
@@ -400,7 +434,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
             }
 
             if stopped_fd.revents != 0 {
-                return Ok(());
+                return Ok(Ended::Stopped);
             }
 
             if resized_fd.revents != 0 {
@@ -422,7 +456,8 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
             if terminal_fd.revents != 0 {
                 let n = from_terminal.read(&mut buffer)?;
                 if n == 0 {
-                    return Ok(());
+                    // The terminal has gone.
+                    return Ok(Ended::Stopped);
                 }
                 let input = overlay.on_input(&buffer[..n]);
                 to_terminal.write_all(&input.terminal)?;
@@ -444,8 +479,10 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 for turn in 0.. {
                     match shell_io.read(&mut buffer) {
                         // The shell and everything else on the pty has gone.
-                        Ok(0) => return Ok(()),
-                        Err(err) if err.raw_os_error() == Some(libc::EIO) => return Ok(()),
+                        Ok(0) => return Ok(Ended::Shell),
+                        Err(err) if err.raw_os_error() == Some(libc::EIO) => {
+                            return Ok(Ended::Shell);
+                        }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                         Err(err) => return Err(err),
@@ -464,7 +501,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                     }
                 }
                 if exited.is_some() {
-                    return Ok(());
+                    return Ok(Ended::Shell);
                 }
             }
 
@@ -481,7 +518,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                             err.kind(),
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) => {}
-                    Err(err) if err.raw_os_error() == Some(libc::EIO) => return Ok(()),
+                    Err(err) if err.raw_os_error() == Some(libc::EIO) => return Ok(Ended::Shell),
                     Err(err) => return Err(err),
                 }
             }
@@ -496,9 +533,14 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 overlay.forget_questions();
                 cursor_late = None;
             }
+            if frame_since.is_some_and(|at| at.elapsed() >= FRAME_LATE) {
+                to_terminal.write_all(&overlay.abandon_frame())?;
+                frame_since = None;
+                log.event(|| "gave up a frame without its end".into(), &overlay);
+            }
 
             if let Some(herdr) = &mut herdr
-                && let Some(news) = herdr.update(pty.master.process_group_leader())
+                && let Some(news) = herdr.update(|| pty.master.process_group_leader())
             {
                 log.event(|| news, &overlay);
             }
@@ -522,17 +564,43 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
     // herdr's stand-in goes with the proxy.
     drop(herdr);
     drop(raw);
-    result?;
+    let ended = result?;
     // Closing the proxy's side hangs up the terminal of a shell still there.
     drop(shell_io);
     drop(pty.master);
+    if ended == Ended::Stopped {
+        // The shell is hung up and left to go. One that ignores the hangup
+        // is not waited for, and with no status written, the shell that
+        // waits for the proxy goes on without it.
+        return Ok(1);
+    }
     let status = match exited {
         Some(status) => status,
         None => child.wait()?,
     };
     let code = i32::try_from(status.exit_code()).unwrap_or(1);
     if let Some(done_file) = done_file {
-        std::fs::write(done_file, code.to_string())?;
+        write_done_file(done_file, code)?;
     }
     Ok(code)
+}
+
+/// Why the proxy's loop ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// The shell and whatever else had its terminal open have gone.
+    Shell,
+    /// The proxy was asked to end, or its terminal has gone.
+    Stopped,
+}
+
+/// Writes the shell's exit status to a file the waiting shell left no file
+/// at. One that is there was not made for this proxy, and is left alone.
+fn write_done_file(path: &Path, code: i32) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(code.to_string().as_bytes())
 }

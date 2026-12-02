@@ -68,29 +68,43 @@ wait_groups() {
     fail "$2: the proxy and the front are in $reply, not $1"
 }
 
+# Waits until what the proxy's children in front carry for herdr is `$1`,
+# for `$2`. The proxy looks once a second.
+wait_hinted() {
+    for attempt in {1..400}; do
+        drain_pty
+        hinted
+        [[ "$REPLY" == "$1" ]] && return 0
+        sleep 0.01
+    done
+    fail "$2: what is in front tells herdr ${(qqq)REPLY}, not ${(qqq)1}"
+}
+
 # With the shell in front inside, the shell that waits is in front outside
 # too, with the proxy in its group, as herdr expects of a pane at its prompt.
 wait_groups $waiting 'at the start'
 print -r -- 'ok: with the shell in front, the proxy rests in the group of the shell that waits'
 
 local -a reply
-send_keys $'sleep 3\n'
-for attempt in {1..300}; do
-    drain_pty
-    hinted
-    [[ "$REPLY" == *HERDR_AGENT=* ]] && break
-    sleep 0.01
-done
-[[ "$REPLY" == 'HERDR_AGENT=sleep ' ]] || fail "nothing in front tells herdr about sleep: ${(qqq)REPLY}"
+send_keys $'sleep 5\n'
+wait_hinted 'HERDR_AGENT=sleep ' 'sleep in front'
 groups_of $proxy
 (( reply[1] == reply[2] && reply[2] != waiting )) || fail 'the proxy is not in the new group in front'
 print -r -- 'ok: a stand-in in a new group in front tells herdr which program runs inside'
 
+# Stopped, the job leaves the front, and so does its stand-in. Brought back,
+# it is shown again.
+send_keys $'\x1a'
+wait_output 'the job stopped' suspended
+wait_hinted '' 'with the job stopped'
+wait_groups $waiting 'with the job stopped'
+send_keys $'fg\n'
+wait_hinted 'HERDR_AGENT=sleep ' 'the job brought back'
+print -r -- 'ok: a job brought back with fg is shown again'
+
 pty_output=''
 wait_output 'the prompt after sleep' $'\e[J> '
-settle
-hinted
-[[ "$REPLY" != *HERDR_AGENT=* ]] || fail "the stand-in stayed after the program: $REPLY"
+wait_hinted '' 'after the program'
 wait_groups $waiting 'after the program'
 pty_output=''
 send_keys $'print still-here\n'

@@ -30,8 +30,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 termwiz = "0.23"
 globset = "0.4"
-# "process" is only for the herdr workaround, src/proxy/herdr.rs.
-rustix = { version = "1", default-features = false, features = ["std", "termios", "process"] }
+# "process" is only for the herdr workaround, src/proxy/herdr.rs; "net" is
+# for the proxy's connection to the daemon, which must not wait.
+rustix = { version = "1", default-features = false, features = ["std", "termios", "process", "net"] }
 signal-hook = { version = "0.4", default-features = false }
 filedescriptor = "0.8"
 vt100 = "0.18.1"

@@ -69,9 +69,12 @@ struct Incoming {
     row: u16,
     height: u16,
     scrolled: u16,
-    /// Nothing once the frame is not to be shown: the terminal changed size
-    /// under it, or it is too long. It is still read to its end mark.
-    bytes: Option<Vec<u8>>,
+    /// False once the frame is not to be shown: the terminal changed size
+    /// under it. It is still read to its end mark.
+    fits: bool,
+    /// What came since the start mark. Without an end mark, it was the
+    /// shell's output after all.
+    bytes: Vec<u8>,
     request: Option<Replay>,
 }
 
@@ -297,6 +300,9 @@ pub struct Overlay {
     asked_at: (u16, u16),
     /// Answers the terminal still owes. Each is kept from the shell.
     questions: usize,
+    /// How many of `questions` were asked before the last timeout. They are
+    /// the oldest, answered first, and forgotten when the late window ends.
+    late: usize,
     /// The row the terminal answered, until the shell's stream is between
     /// sequences and the mirror can be moved.
     answer_due: Option<u16>,
@@ -335,6 +341,7 @@ impl Overlay {
             ask_due: false,
             asked_at: (0, 0),
             questions: 0,
+            late: 0,
             answer_due: None,
             input_held: Vec::new(),
             repaint_due: false,
@@ -375,23 +382,28 @@ impl Overlay {
         let mut shell = Vec::new();
         for segment in scanned.segments {
             match segment {
-                Segment::Bytes(bytes) => match &mut self.incoming {
-                    // Between the marks of a handed frame: the popup itself,
-                    // which neither the terminal nor the mirror gets as it is.
-                    Some(incoming) => {
-                        incoming.bytes = incoming.bytes.take().and_then(|mut kept| {
-                            kept.extend(&bytes);
-                            (kept.len() <= MAX_FRAME).then_some(kept)
-                        });
-                    }
-                    None => {
-                        self.mirror.process(&bytes);
-                        match body.is_empty() {
-                            true => body = bytes,
-                            false => body.extend(bytes),
+                Segment::Bytes(bytes) => {
+                    let bytes = match &mut self.incoming {
+                        // Between the marks of a handed frame: the popup
+                        // itself, which neither the terminal nor the mirror
+                        // gets as it is.
+                        Some(incoming) => {
+                            incoming.bytes.extend(&bytes);
+                            if incoming.bytes.len() <= MAX_FRAME {
+                                continue;
+                            }
+                            // Longer than any frame: its end mark was lost,
+                            // and what came since its start is the shell's.
+                            self.give_up_frame()
                         }
+                        None => bytes,
+                    };
+                    self.mirror.process(&bytes);
+                    match body.is_empty() {
+                        true => body = bytes,
+                        false => body.extend(bytes),
                     }
-                },
+                }
                 Segment::Report(report) => self.on_report(&report, &mut body, &mut shell),
             }
         }
@@ -463,7 +475,8 @@ impl Overlay {
                         row,
                         height,
                         scrolled,
-                        bytes: fits.then(Vec::new),
+                        fits,
+                        bytes: Vec::new(),
                         request,
                     }),
                     _ => None,
@@ -476,12 +489,12 @@ impl Overlay {
                     // One that is not to be shown leaves its request, which
                     // is sent again.
                     self.handed = None;
-                    if let Some(bytes) = incoming.bytes {
+                    if incoming.fits {
                         let frame = EngineFrame {
                             row: incoming.row,
                             height: incoming.height,
                             cursor_row: self.mirror.cursor().0.saturating_sub(incoming.scrolled),
-                            bytes,
+                            bytes: incoming.bytes,
                         };
                         let rendered_for = self.mirror.cursor().1;
                         self.take_frame(frame, Some(rendered_for), body);
@@ -495,6 +508,38 @@ impl Overlay {
             }
             _ => {}
         }
+    }
+
+    /// Whether a frame is being handed over. What the shell writes meanwhile
+    /// is held until the frame's end mark.
+    pub fn frame_open(&self) -> bool {
+        self.incoming.is_some()
+    }
+
+    /// Gives up a frame whose end mark has not come, as when the adapter was
+    /// cut off while writing it: what came since the start mark was the
+    /// shell's output after all. Returns bytes for the terminal.
+    pub fn abandon_frame(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        // A popup is not drawn while a frame is open, but one may be left
+        // from before it.
+        self.erase(&mut out);
+        let held = self.give_up_frame();
+        self.mirror.process(&held);
+        out.extend(held);
+        out
+    }
+
+    /// Drops the frame being handed over and returns what was held since its
+    /// start mark. The popup it was to replace is not shown again.
+    fn give_up_frame(&mut self) -> Vec<u8> {
+        self.handed = None;
+        self.wanted = None;
+        self.outcome = "a frame's end mark did not come";
+        self.incoming
+            .take()
+            .map(|incoming| incoming.bytes)
+            .unwrap_or_default()
     }
 
     /// Makes a frame the popup to show. `body` gets what has to reach the
@@ -544,7 +589,7 @@ impl Overlay {
             // line. One on its way is read to its end and dropped.
             self.handed = None;
             if let Some(incoming) = &mut self.incoming {
-                incoming.bytes = None;
+                incoming.fits = false;
             }
             self.mirror.resize(rows, cols);
         }
@@ -652,6 +697,7 @@ impl Overlay {
             out.shell.extend(&rest[..range.start]);
             rest = &rest[range.end..];
             self.questions -= 1;
+            self.late = self.late.saturating_sub(1);
             // Only the answer to the last question is about the size the
             // mirror has now, and only while the popup still waits for it.
             let wanted = self.questions == 0 && self.holding && !self.ask_due;
@@ -690,6 +736,7 @@ impl Overlay {
     /// The terminal has not answered in time: go on with the mirror as it
     /// is. A late answer is still kept from the shell.
     pub fn on_cursor_timeout(&mut self) -> Vec<u8> {
+        self.late = self.questions;
         if !self.holding {
             return Vec::new();
         }
@@ -699,10 +746,12 @@ impl Overlay {
         self.redraw()
     }
 
-    /// The terminal will not answer any more; what looks like an answer from
-    /// now on is a key.
+    /// The terminal will not answer the questions asked before the last
+    /// timeout any more. One asked since is still waited for; past that,
+    /// what looks like an answer is a key.
     pub fn forget_questions(&mut self) {
-        self.questions = 0;
+        self.questions -= self.late;
+        self.late = 0;
     }
 
     /// Moves the mirror to where the terminal said its cursor is, once the
@@ -1104,19 +1153,47 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_too_long_or_without_its_end_is_not_kept() {
+    fn what_comes_after_a_frame_without_its_end_reaches_the_screen() {
+        // The adapter was cut off while writing a frame. What the shell
+        // writes next is held until the proxy gives the frame up, and then
+        // shown, not lost.
         let mut s = Session::new(8, 30);
         s.shell_writes(b"P> g");
-        s.shell_writes(&report(b"frame-begin;1;1;0"));
+        s.shell_writes(&report(b"frame-begin;1;1;0;8;30"));
+        s.shell_writes(b"\x1b[2;1H");
+        s.shell_writes(b"\r\nP> next");
+        assert!(s.overlay.frame_open());
+        assert_eq!(s.screen(), "P> g");
+        let out = s.overlay.abandon_frame();
+        s.terminal.process(&out);
+        assert!(!s.overlay.frame_open());
+        assert!(s.overlay.popup().is_none());
+        s.assert_terminal_is_the_mirror();
+        assert!(s.screen().ends_with("P> next"), "{:?}", s.screen());
+        // Nothing of it is drawn again.
+        s.shell_writes(&report(b"frame-end"));
+        s.shell_writes(b"x");
+        assert!(s.overlay.popup().is_none());
+        s.assert_terminal_is_the_mirror();
+    }
+
+    #[test]
+    fn a_frame_too_long_is_taken_for_the_shells_output() {
+        // Longer than any frame the engine renders: its end mark was lost.
+        // The shell's output is not held any longer, and none of it is lost.
+        let mut s = Session::new(8, 30);
+        s.shell_writes(b"P> g");
+        s.shell_writes(&report(b"frame-begin;1;1;0;8;30"));
         let chunk = vec![b'x'; 64 * 1024];
         for _ in 0..=MAX_FRAME / chunk.len() {
             s.shell_writes(&chunk);
         }
-        assert!(s.overlay.incoming.as_ref().unwrap().bytes.is_none());
+        assert!(!s.overlay.frame_open());
+        s.shell_writes(b"\x1b[H\x1b[2JP> after");
         s.shell_writes(&report(b"frame-end"));
         assert!(s.overlay.popup().is_none());
         s.assert_terminal_is_the_mirror();
-        assert_eq!(s.screen(), "P> g");
+        assert_eq!(s.screen(), "P> after");
     }
 
     #[test]
@@ -1400,6 +1477,21 @@ mod tests {
         s.overlay.forget_questions();
         s.terminal_sends(b"\x1b[1;5R");
         assert_eq!(s.to_shell, b"\x1b[1;5R");
+    }
+
+    #[test]
+    fn a_question_asked_after_a_timeout_outlives_the_late_window() {
+        // The first answer is late, and a resize asks again before the late
+        // window ends. Its answer is still the proxy's, not keys.
+        let mut s = Session::new(8, 30);
+        s.overlay.ask_cursor();
+        s.overlay.on_cursor_timeout();
+        s.terminal_sends(b"\x1b[1;1R");
+        assert_eq!(s.overlay.on_resize(8, 20), CURSOR_QUERY);
+        s.overlay.forget_questions();
+        s.terminal_sends(b"\x1b[3;1R");
+        assert!(s.to_shell.is_empty());
+        assert_eq!(s.overlay.mirror().cursor(), (2, 0));
     }
 
     #[test]

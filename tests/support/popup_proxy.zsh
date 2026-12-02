@@ -52,6 +52,14 @@ case "$ZACRS_TEST_CASE" in
     moved) stty rows 30 < "$(<"$HOME/tty")" ;;
 esac
 wait_output 'the screen drawn again and the popup back' $'\e[2J' $'\e[4;' '┌' '┘'
+settle
+# The popup is under the line, and stays: the last thing drawn on row 4 is
+# its top, and nothing clears the screen after it.
+setopt extended_glob
+row4="${pty_output##*$'\e[4;'}"
+[[ "$row4" == <->H($'\e['[0-9\;]#[mK])#┌* ]] ||
+    fail "the last thing drawn on row 4 is not the popup's top: ${(q+)row4[1,80]}"
+[[ "${pty_output##*┌}" != *$'\e['(|[0-2])J* ]] || fail 'the screen was cleared after the popup'
 [[ "$pty_output" != *$'\e[6n'* ]] || fail 'asked the terminal about a screen the proxy had just drawn'
 [[ "$pty_output" != *59269672* ]] || fail "a report for the proxy reached the terminal"
 [[ "$(<"$HOME/proxy.log")" == *'asked the engine again'* ]] || fail 'the popup did not come from the daemon'

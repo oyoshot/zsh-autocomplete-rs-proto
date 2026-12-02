@@ -4,7 +4,8 @@
 //! Everything the proxy does for herdr is here. The proxy calls
 //! [`Herdr::inside`], [`Herdr::wait`] and [`Herdr::update`], and the hidden
 //! command `herdr-stand-in` runs [`stand_in`]. Outside herdr, `inside` gives
-//! nothing and none of it runs.
+//! nothing and none of it runs. It finds the program in front through
+//! `/proc`, so it runs on Linux only.
 //!
 //! herdr, a terminal workspace for coding agents, knows an agent by the
 //! processes in the foreground process group of a pane's terminal. Under the
@@ -103,9 +104,9 @@ pub struct Herdr {
 
 impl Herdr {
     /// Inside herdr, for the shell with process ID `shell`. Gives nothing
-    /// outside herdr.
+    /// outside herdr, or off Linux.
     pub fn inside(shell: Option<u32>) -> Option<Self> {
-        if std::env::var_os(ENV_INSIDE)? != "1" {
+        if !cfg!(target_os = "linux") || std::env::var_os(ENV_INSIDE)? != "1" {
             return None;
         }
         Some(Self {
@@ -125,11 +126,16 @@ impl Herdr {
         self.next.saturating_duration_since(Instant::now())
     }
 
-    /// Run on each turn of the proxy's loop. `inner` is the group in front on
-    /// the inner terminal. Returns what changed, for the debug log.
-    pub fn update(&mut self, inner: Option<i32>) -> Option<String> {
-        let shown = self.shown();
+    /// Run on each turn of the proxy's loop; it looks only when
+    /// [`Herdr::wait`] has passed. `inner` gives the group in front on the
+    /// inner terminal. Returns what changed, for the debug log.
+    pub fn update(&mut self, inner: impl FnOnce() -> Option<i32>) -> Option<String> {
         let now = Instant::now();
+        if now < self.next {
+            return None;
+        }
+        let inner = inner();
+        let shown = self.shown();
         self.next = now + self.look(inner, io::stdin().as_fd(), now);
         let mut news = Vec::new();
         if self.shown() != shown {
@@ -147,6 +153,9 @@ impl Herdr {
         let inner = inner.filter(|&group| group != self.shell);
         if self.seen.map(|(group, _)| group) != inner {
             self.seen = inner.map(|group| (group, now));
+            // A group that comes back, a job brought back with `fg` for one,
+            // is shown again.
+            self.done = None;
         }
         if self
             .stand_in

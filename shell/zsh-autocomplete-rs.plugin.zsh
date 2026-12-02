@@ -456,8 +456,14 @@ _zacrs_daemon_send_render() {
     [[ -n "$_sel" ]] && render_cmd+=" selected=$_sel"
     # What the proxy needs to ask the daemon for this popup again, when the
     # line moves or the terminal changes size: where the daemon is, the key
-    # it keeps the popup under, and the text it is for.
-    (( _zacrs_proxy )) && _zacrs_proxy_request=$'\x1f'"$_zacrs_socket_path"$'\x1f'"$$"$'\x1f'"$_pfx"
+    # it keeps the popup under, and the text it is for. A report ends at a
+    # control character, so text with one is not sent, and the popup comes
+    # back with the next key instead.
+    if (( _zacrs_proxy )); then
+        _zacrs_proxy_request=''
+        [[ "$_zacrs_socket_path$_pfx" == *[[:cntrl:]]* ]] ||
+            _zacrs_proxy_request=$'\x1f'"$_zacrs_socket_path"$'\x1f'"$$"$'\x1f'"$_pfx"
+    fi
     local flag
     local -a reply
     if (( _cands_present && _zacrs_filesystem_requested )); then

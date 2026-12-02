@@ -18,17 +18,24 @@ source /path/to/zsh-autocomplete-rs.proxy.zsh
 ```
 
 An interactive shell on a terminal then starts the proxy with a second shell
-under it and waits. That second shell reads `.zshrc` again, finds itself under
-the proxy, and goes on to the rest of the file. Its `SHLVL` is that of the
-waiting shell, so a prompt that shows nesting shows none. When it exits, the waiting
-shell exits with its status.
+under it and waits. A shell given a command (`zsh -ic …`) or a script starts
+none. The second shell is the same zsh as the waiting one where `/proc` says
+which file that is, and the one zsh was started as otherwise. It is a login
+shell if the waiting one is, so `.zprofile` runs in both, and `.zlogin` and
+`.zlogout` in the second only. That second shell reads `.zshrc` again, finds
+itself under the proxy, and goes on to the rest of the file. Its `SHLVL` is
+that of the waiting shell, so a prompt that shows nesting shows none. When it
+exits, the waiting shell exits with its status.
 
 The proxy is a child of the waiting shell, not a replacement for it. If the
-proxy dies, the waiting shell says so and goes on through `.zshrc` as a shell
-without the proxy: the session is still there, without what was in the shell
-that went with the proxy. The proxy tells an exit from its own death by writing
-the status to a file (`--done-file`); an exit status alone cannot, since
-`exit 137` and a kill look the same.
+proxy dies or is asked to end (`SIGTERM`), the waiting shell says so and goes
+on through `.zshrc` as a shell without the proxy: the session is still there,
+without what was in the shell that went with the proxy. The terminal is put
+back in the waiting shell's modes (`ttyctl -f` while the proxy runs). The
+proxy tells the end of the shell from its own by writing the shell's status to
+a file (`--done-file`); an exit status alone cannot, since `exit 137` and a
+kill look the same. The file is in `$XDG_RUNTIME_DIR` when that is there, and
+the proxy makes it and does not write to one that is already there.
 
 Set `ZACRS_NO_PROXY` to anything to start no proxy.
 
@@ -50,7 +57,12 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
 - When the line moves without the adapter being called (a resize, or a widget
   that clears the screen), it waits until the shell has been quiet for 30 ms,
   checks that the screen still shows the text the popup was for, and asks the
-  daemon for the popup again at the new place. No widget runs in the shell.
+  daemon for the popup again at the new place. No widget runs in the shell. A
+  daemon that does not take the connection at once is not waited for.
+- What the shell writes after a frame's start mark is held until its end mark.
+  An end mark that has not come after a second, or after more than a frame can
+  be, never will: the adapter was cut off. What was held then goes to the
+  terminal as the shell's output.
 
 ## How the adapter is heard
 
@@ -103,6 +115,11 @@ the new cursor and size with the options it was shown with, and only if
 - After a resize only the cursor's row in the model is put right. A terminal
   that rewraps its lines can leave the model wrong elsewhere until the shell
   redraws.
+- A full redraw after a resize draws the screen as the model has it. What was
+  on the terminal before the proxy started is not in the model and goes, and
+  a line the model cut when the terminal narrowed stays cut when it widens.
+- The check that the screen still shows the popup's text compares the word
+  the popup is for. For an empty word, as after `git `, nothing is compared.
 - A terminal's answer and Shift+F3 are the same bytes. While an answer is
   awaited, 300 ms after the start and after a resize, the key is taken for it.
 - Verified in tmux and on a pseudo-terminal a test plays the terminal of, not
@@ -110,9 +127,10 @@ the new cursor and size with the options it was shown with, and only if
 
 ## Inside herdr
 
-This is a workaround for herdr alone. All of it is in `src/proxy/herdr.rs`,
-with its test in `tests/support/popup_proxy_herdr.zsh`; the proxy calls it in
-three places and starts its stand-in as the hidden command `herdr-stand-in`.
+This is a workaround for herdr alone, on Linux only. All of it is in
+`src/proxy/herdr.rs`, with its test in `tests/support/popup_proxy_herdr.zsh`;
+the proxy calls it in three places and starts its stand-in as the hidden
+command `herdr-stand-in`.
 Outside herdr none of it runs. Remove it once herdr sees an agent under a
 program that runs the shell on a terminal of its own.
 
@@ -137,8 +155,9 @@ With `HERDR_ENV=1` in its environment, the proxy uses it:
   in front. herdr looks for an agent only for a few seconds after a group
   first comes in front, so a stand-in added to a group already in front would
   not be seen.
-- When the program leaves, the stand-in goes, and the proxy goes back to the
-  group of the shell that waits for it, which it also rests in from the start.
+- When the program leaves, or is stopped, the stand-in goes, and the proxy
+  goes back to the group of the shell that waits for it, which it also rests
+  in from the start. A job brought back with `fg` gets a stand-in again.
   herdr then sees the shell it started in front, as without the proxy, and
   forgets the agent at once.
 
@@ -146,6 +165,9 @@ Not done:
 
 - A shell without job control (`unsetopt MONITOR`) runs every command in its
   own process group, so nothing else is ever in front and no agent is shown.
+- A proxy that leads its session, started as the pane's own process rather
+  than from a shell, cannot join another process group, and no agent is shown.
+- It finds the program in front through `/proc`, which other systems lack.
 - An agent started by a launcher whose name is neither the agent's nor an
   interpreter's is not shown.
 - While an agent runs, `ps` shows the stand-in, and herdr shows the stand-in,
