@@ -52,37 +52,7 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
   checks that the screen still shows the text the popup was for, and asks the
   daemon for the popup again at the new place. No widget runs in the shell.
 
-## Inside herdr
-
-[herdr](https://herdr.dev) shows coding agents in a sidebar. It knows an
-agent by the processes in front on a pane's terminal, and under the proxy the
-proxy is in front while the agent is in front on the proxy's own terminal.
-herdr's issue #803 tracks the same gap for other tools that wrap the shell in
-a terminal of their own. herdr documents a hint for such wrappers: a process
-in front whose environment has `HERDR_AGENT=<agent>` is taken for that agent,
-and the screen is read with the agent's rules. herdr ignores a name it does
-not know.
-
-With `HERDR_ENV=1` in its environment, the proxy uses it:
-
-- It looks once a second at which process group is in front on its own
-  terminal.
-- When one other than the shell has been in front for a second, it starts a
-  stand-in, `zsh-autocomplete-rs proxy --stand-in`, with `HERDR_AGENT` set to
-  the program's name and the program's working directory. For an interpreter
-  such as `node` or `python3`, the name is that of the script.
-- The stand-in leads a new process group, and the proxy joins it and puts it
-  in front. herdr looks for an agent only for a few seconds after a group
-  first comes in front, so a stand-in added to a group already in front would
-  not be seen.
-- When the program leaves, the stand-in goes, and the proxy goes back to the
-  group of the shell that waits for it, which it also rests in from the start.
-  herdr then sees the shell it started in front, as without the proxy, and
-  forgets the agent at once.
-
-Outside herdr none of this runs.
-
-
+## How the adapter is heard
 
 The proxy puts two variables in the shell's environment:
 
@@ -137,10 +107,47 @@ the new cursor and size with the options it was shown with, and only if
   awaited, 300 ms after the start and after a resize, the key is taken for it.
 - Verified in tmux and on a pseudo-terminal a test plays the terminal of, not
   yet in a terminal emulator.
-- Inside herdr: a shell without job control (`unsetopt MONITOR`) runs every
-  command in its own process group, so nothing else is ever in front and no
-  agent is shown. An agent started by a launcher whose name is neither the
-  agent's nor an interpreter's is not shown either. While an agent runs, `ps`
-  shows the stand-in, and herdr shows the stand-in, not the agent, as the
-  process in front; at the prompt herdr shows the directory of the shell that
-  waits, not of the shell under the proxy.
+
+## Inside herdr
+
+This is a workaround for herdr alone. All of it is in `src/proxy/herdr.rs`,
+with its test in `tests/support/popup_proxy_herdr.zsh`; the proxy calls it in
+three places and starts its stand-in as the hidden command `herdr-stand-in`.
+Outside herdr none of it runs. Remove it once herdr sees an agent under a
+program that runs the shell on a terminal of its own.
+
+[herdr](https://herdr.dev) shows coding agents in a sidebar. It knows an
+agent by the processes in front on a pane's terminal, and under the proxy the
+proxy is in front while the agent is in front on the proxy's own terminal.
+herdr's issue #803 tracks the same gap for other tools that wrap the shell in
+a terminal of their own. herdr documents a hint for such wrappers: a process
+in front whose environment has `HERDR_AGENT=<agent>` is taken for that agent,
+and the screen is read with the agent's rules. herdr ignores a name it does
+not know.
+
+With `HERDR_ENV=1` in its environment, the proxy uses it:
+
+- It looks once a second at which process group is in front on its own
+  terminal.
+- When one other than the shell has been in front for a second, it starts a
+  stand-in, `zsh-autocomplete-rs herdr-stand-in`, with `HERDR_AGENT` set to
+  the program's name and the program's working directory. For an interpreter
+  such as `node` or `python3`, the name is that of the script.
+- The stand-in leads a new process group, and the proxy joins it and puts it
+  in front. herdr looks for an agent only for a few seconds after a group
+  first comes in front, so a stand-in added to a group already in front would
+  not be seen.
+- When the program leaves, the stand-in goes, and the proxy goes back to the
+  group of the shell that waits for it, which it also rests in from the start.
+  herdr then sees the shell it started in front, as without the proxy, and
+  forgets the agent at once.
+
+Not done:
+
+- A shell without job control (`unsetopt MONITOR`) runs every command in its
+  own process group, so nothing else is ever in front and no agent is shown.
+- An agent started by a launcher whose name is neither the agent's nor an
+  interpreter's is not shown.
+- While an agent runs, `ps` shows the stand-in, and herdr shows the stand-in,
+  not the agent, as the process in front. At the prompt herdr shows the
+  directory of the shell that waits, not of the shell under the proxy.

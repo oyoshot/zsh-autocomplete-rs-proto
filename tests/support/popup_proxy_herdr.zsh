@@ -1,0 +1,102 @@
+# The workaround for herdr, src/proxy/herdr.rs: inside herdr the proxy shows
+# which program is in front inside it. .zshrc starts the proxy, as a user's
+# would, and keeps job control on: without it a command runs in the shell's
+# own process group, and nothing else is ever in front. This script is the
+# terminal.
+cat > "$HOME/.zshrc" <<'ZSH'
+print -r -- "$$" >> "$HOME/shells"
+# Each shell leaves its exit status behind; the first is the one that waits.
+zshexit() { print -r -- "$?" > "$HOME/status.$$" }
+source "${ZACRS_PLUGIN:h}/zsh-autocomplete-rs.proxy.zsh"
+zmodload zsh/zle
+autoload -Uz add-zle-hook-widget
+source "$ZACRS_PLUGIN"
+# Keep candidate generation deterministic; rendering and ZLE are real.
+_zacrs_compsys() {
+    _zacrs_ctx_valid=0
+    _zacrs_captured=($'ls\tcommand' $'lsblk\tcommand' $'lscpu\tcommand')
+}
+zle -N _zacrs_compsys
+_test_ready() {
+    print -r -- "$_zacrs_proxy:$PPID" > "$HOME/state"
+    print -r -- ready > "$HOME/ready"
+}
+add-zle-hook-widget line-init _test_ready
+PROMPT='> '
+RPROMPT=''
+ZSH
+
+dsr_row=3 dsr_col=1
+export HERDR_ENV=1
+zpty -b zacrs_popup 'stty rows 24 cols 100; exec zsh -di'
+wait_file ready ready
+[[ "$(<"$HOME/state")" == 1:* ]] || fail "the shell is not under the proxy: $(<"$HOME/state")"
+proxy="${$(<"$HOME/state")#*:}"
+waiting=${${(f)"$(<"$HOME/shells")"}[1]}
+
+# <pid>: sets reply to the group in front on its terminal and its own.
+groups_of() {
+    local stat="$(<"/proc/$1/stat")"
+    local -a fields=(${=${stat##*\) }})
+    reply=($fields[6] $fields[3])
+}
+# Sets REPLY to what the proxy's children in front carry for herdr.
+hinted() {
+    local -a reply kids
+    groups_of $proxy
+    local front=$reply[1] kid task
+    for task in /proc/$proxy/task/*(N); do
+        kids+=(${=${"$(<$task/children)"}})
+    done
+    REPLY=''
+    for kid in $kids; do
+        [[ -r /proc/$kid/environ ]] || continue
+        groups_of $kid
+        (( reply[2] == front )) || continue
+        REPLY+="${${(0)"$(</proc/$kid/environ)"}[(r)HERDR_AGENT=*]} "
+    done
+}
+# The proxy and the terminal's front are in <group>, for <what>.
+wait_groups() {
+    local -a reply
+    for attempt in {1..300}; do
+        drain_pty
+        groups_of $proxy
+        [[ "$reply" == "$1 $1" ]] && return 0
+        sleep 0.01
+    done
+    fail "$2: the proxy and the front are in $reply, not $1"
+}
+
+# With the shell in front inside, the shell that waits is in front outside
+# too, with the proxy in its group, as herdr expects of a pane at its prompt.
+wait_groups $waiting 'at the start'
+print -r -- 'ok: with the shell in front, the proxy rests in the group of the shell that waits'
+
+local -a reply
+send_keys $'sleep 3\n'
+for attempt in {1..300}; do
+    drain_pty
+    hinted
+    [[ "$REPLY" == *HERDR_AGENT=* ]] && break
+    sleep 0.01
+done
+[[ "$REPLY" == 'HERDR_AGENT=sleep ' ]] || fail "nothing in front tells herdr about sleep: ${(qqq)REPLY}"
+groups_of $proxy
+(( reply[1] == reply[2] && reply[2] != waiting )) || fail 'the proxy is not in the new group in front'
+print -r -- 'ok: a stand-in in a new group in front tells herdr which program runs inside'
+
+pty_output=''
+wait_output 'the prompt after sleep' $'\e[J> '
+settle
+hinted
+[[ "$REPLY" != *HERDR_AGENT=* ]] || fail "the stand-in stayed after the program: $REPLY"
+wait_groups $waiting 'after the program'
+pty_output=''
+send_keys $'print still-here\n'
+wait_output 'the shell still answering' still-here
+print -r -- 'ok: the stand-in goes with the program and the proxy rests again'
+
+send_keys $'exit 3\n'
+wait_file "status.$waiting" 3
+print -r -- 'ok: the exit status still comes through'

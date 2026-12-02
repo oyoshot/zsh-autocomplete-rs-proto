@@ -109,13 +109,13 @@ pub enum Command {
         /// Write the shell's exit status here when the proxy ends in order
         #[arg(long, value_name = "FILE")]
         done_file: Option<std::path::PathBuf>,
-        /// Stand in for the program in front inside another proxy
-        #[arg(long, hide = true)]
-        stand_in: bool,
         /// The shell and its arguments; `$SHELL` when left out
         #[arg(last = true)]
         shell: Vec<std::ffi::OsString>,
     },
+    /// Stand in for the program in front under the proxy, for herdr
+    #[command(hide = true)]
+    HerdrStandIn,
     /// Daemon management
     Daemon {
         #[command(subcommand)]

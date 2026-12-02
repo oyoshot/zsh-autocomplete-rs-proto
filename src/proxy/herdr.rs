@@ -1,4 +1,10 @@
-//! Shows a terminal workspace which program is in front inside the proxy.
+//! A workaround for herdr alone. Remove it once herdr sees an agent under a
+//! program that runs the shell on a terminal of its own (herdr issue #803).
+//!
+//! Everything the proxy does for herdr is here. The proxy calls
+//! [`Herdr::inside`], [`Herdr::wait`] and [`Herdr::update`], and the hidden
+//! command `herdr-stand-in` runs [`stand_in`]. Outside herdr, `inside` gives
+//! nothing and none of it runs.
 //!
 //! herdr, a terminal workspace for coding agents, knows an agent by the
 //! processes in the foreground process group of a pane's terminal. Under the
@@ -22,22 +28,24 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal, sigprocmask};
 use rustix::process::{Pid, getpgid, getpgrp, getppid, getsid, setpgid};
 use rustix::termios::tcsetpgrp;
 use std::io::{self, Read};
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Set by herdr in the environment of a pane's shell.
+const ENV_INSIDE: &str = "HERDR_ENV";
 /// Set in the environment of the process in front to the name of an agent.
-pub const ENV_HINT: &str = "HERDR_AGENT";
+const ENV_HINT: &str = "HERDR_AGENT";
 /// How long a program has to stay in front before it is shown. Short commands
 /// come and go without a stand-in. A program that starts writes nothing to
 /// say so, so the terminal is also looked at this often.
-pub const SETTLE: Duration = Duration::from_secs(1);
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// The name a program is known by: that of the file it was started from, or,
 /// for an interpreter, that of the script it runs.
-pub fn program_name(argv: &[String]) -> Option<String> {
+fn program_name(argv: &[String]) -> Option<String> {
     let base = |arg: &str| Some(Path::new(arg).file_name()?.to_str()?.to_string());
     let first = base(argv.first()?)?;
     const INTERPRETERS: [&str; 7] = ["node", "bun", "deno", "python", "python3", "ruby", "perl"];
@@ -61,7 +69,8 @@ fn argv_of(pid: i32) -> Option<Vec<String>> {
     )
 }
 
-/// What the stand-in process does: wait until the proxy closes its input.
+/// What the hidden command `herdr-stand-in` does: wait until the proxy
+/// closes its input.
 pub fn stand_in() -> i32 {
     let _ = io::stdin().read_to_end(&mut Vec::new());
     0
@@ -73,8 +82,10 @@ struct StandIn {
     group: i32,
 }
 
-pub struct Front {
+pub struct Herdr {
     exe: PathBuf,
+    /// The process ID of the shell under the proxy.
+    shell: i32,
     /// The group the proxy rests in: that of the shell that waits for it,
     /// or its own when that shell is in another session.
     rest: Pid,
@@ -85,32 +96,55 @@ pub struct Front {
     done: Option<i32>,
     stand_in: Option<StandIn>,
     /// Why the last stand-in could not be made, for the debug log.
-    pub failed: Option<String>,
+    failed: Option<String>,
+    /// When to look again.
+    next: Instant,
 }
 
-impl Front {
-    pub fn new() -> io::Result<Self> {
-        Ok(Self {
-            exe: std::env::current_exe()?,
+impl Herdr {
+    /// Inside herdr, for the shell with process ID `shell`. Gives nothing
+    /// outside herdr.
+    pub fn inside(shell: Option<u32>) -> Option<Self> {
+        if std::env::var_os(ENV_INSIDE)? != "1" {
+            return None;
+        }
+        Some(Self {
+            exe: std::env::current_exe().ok()?,
+            shell: i32::try_from(shell?).ok()?,
             rest: rest_group(),
             seen: None,
             done: None,
             stand_in: None,
             failed: None,
+            next: Instant::now(),
         })
     }
 
-    /// `inner` is the group in front on the inner terminal and `shell` the
-    /// shell's process ID. `tty` is the outer terminal, the proxy's own.
-    /// Returns how long until this should be called again.
-    pub fn update(
-        &mut self,
-        inner: Option<i32>,
-        shell: i32,
-        tty: BorrowedFd<'_>,
-        now: Instant,
-    ) -> Duration {
-        let inner = inner.filter(|&group| group != shell);
+    /// How long until [`Herdr::update`] wants to run again.
+    pub fn wait(&self) -> Duration {
+        self.next.saturating_duration_since(Instant::now())
+    }
+
+    /// Run on each turn of the proxy's loop. `inner` is the group in front on
+    /// the inner terminal. Returns what changed, for the debug log.
+    pub fn update(&mut self, inner: Option<i32>) -> Option<String> {
+        let shown = self.shown();
+        let now = Instant::now();
+        self.next = now + self.look(inner, io::stdin().as_fd(), now);
+        let mut news = Vec::new();
+        if self.shown() != shown {
+            news.push(format!("in front for herdr: {:?}", self.shown()));
+        }
+        if let Some(failed) = self.failed.take() {
+            news.push(format!("no stand-in for herdr: {failed}"));
+        }
+        (!news.is_empty()).then(|| news.join("; "))
+    }
+
+    /// `tty` is the outer terminal, the proxy's own. Returns how long until
+    /// this should be done again.
+    fn look(&mut self, inner: Option<i32>, tty: BorrowedFd<'_>, now: Instant) -> Duration {
+        let inner = inner.filter(|&group| group != self.shell);
         if self.seen.map(|(group, _)| group) != inner {
             self.seen = inner.map(|group| (group, now));
         }
@@ -147,8 +181,8 @@ impl Front {
         SETTLE
     }
 
-    /// The name shown for the program in front, if any.
-    pub fn shown(&self) -> Option<i32> {
+    /// The group shown to herdr, if any.
+    fn shown(&self) -> Option<i32> {
         self.stand_in.as_ref().map(|stand_in| stand_in.group)
     }
 
@@ -160,7 +194,7 @@ impl Front {
             .ok_or_else(gone)?;
         let mut command = Command::new(&self.exe);
         command
-            .args(["proxy", "--stand-in"])
+            .arg("herdr-stand-in")
             .env(ENV_HINT, name)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -193,7 +227,7 @@ impl Front {
     }
 }
 
-impl Drop for Front {
+impl Drop for Herdr {
     fn drop(&mut self) {
         self.remove();
     }

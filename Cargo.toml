@@ -30,11 +30,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 termwiz = "0.23"
 globset = "0.4"
+# "process" is only for the herdr workaround, src/proxy/herdr.rs.
 rustix = { version = "1", default-features = false, features = ["std", "termios", "process"] }
 signal-hook = { version = "0.4", default-features = false }
 filedescriptor = "0.8"
 vt100 = "0.18.1"
 portable-pty = "0.9"
+# Only for the herdr workaround, src/proxy/herdr.rs.
 nix = { version = "0.28", default-features = false, features = ["signal"] }
 
 [dev-dependencies]
