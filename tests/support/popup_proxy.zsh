@@ -70,7 +70,7 @@ send_keys $'\x15'
 settle
 # Long enough after the popup went for the terminal to have had the size the
 # proxy knows: the screen is not drawn again, only the cursor asked for.
-sleep 0.4
+sleep 0.2
 pty_output=''
 case "$ZACRS_TEST_CASE" in
     narrow) stty cols 90 < "$(<"$HOME/tty")" ;;

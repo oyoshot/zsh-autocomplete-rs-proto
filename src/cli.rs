@@ -106,7 +106,7 @@ pub enum Command {
     /// Experimental: run a shell with the popup drawn from outside it
     #[command(hide = true)]
     Proxy {
-        /// Write the shell's exit status here when the proxy ends in order
+        /// Write the shell's exit status here, as a line, once the shell has ended
         #[arg(long, value_name = "FILE")]
         done_file: Option<std::path::PathBuf>,
         /// The shell and its arguments; `$SHELL` when left out

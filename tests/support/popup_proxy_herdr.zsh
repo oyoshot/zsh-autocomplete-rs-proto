@@ -32,7 +32,8 @@ zpty -b zacrs_popup 'stty rows 24 cols 100; exec zsh -di'
 wait_file ready ready
 [[ "$(<"$HOME/state")" == 1:* ]] || fail "the shell is not under the proxy: $(<"$HOME/state")"
 proxy="${$(<"$HOME/state")#*:}"
-waiting=${${(f)"$(<"$HOME/shells")"}[1]}
+shells=("${(@f)$(<"$HOME/shells")}")
+waiting=$shells[1] inner=$shells[2]
 
 # <pid>: sets reply to the group in front on its terminal and its own.
 groups_of() {
@@ -86,7 +87,7 @@ wait_groups $waiting 'at the start'
 print -r -- 'ok: with the shell in front, the proxy rests in the group of the shell that waits'
 
 local -a reply
-send_keys $'sleep 5\n'
+send_keys $'sleep 30\n'
 wait_hinted 'HERDR_AGENT=sleep ' 'sleep in front'
 groups_of $proxy
 (( reply[1] == reply[2] && reply[2] != waiting )) || fail 'the proxy is not in the new group in front'
@@ -102,7 +103,10 @@ send_keys $'fg\n'
 wait_hinted 'HERDR_AGENT=sleep ' 'the job brought back'
 print -r -- 'ok: a job brought back with fg is shown again'
 
+# The program ends: the group in front on the inner terminal goes.
 pty_output=''
+groups_of $inner
+kill -TERM -- -$reply[1]
 wait_output 'the prompt after sleep' $'\e[J> '
 wait_hinted '' 'after the program'
 wait_groups $waiting 'after the program'

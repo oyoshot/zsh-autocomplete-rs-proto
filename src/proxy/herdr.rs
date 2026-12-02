@@ -90,16 +90,18 @@ pub struct Herdr {
     /// The group the proxy rests in: that of the shell that waits for it,
     /// or its own when that shell is in another session.
     rest: Pid,
-    /// The group in front on the inner terminal, other than the shell, and
-    /// since when.
-    seen: Option<(i32, Instant)>,
-    /// The group last stood in for, or tried for, so it is done once.
-    done: Option<i32>,
+    /// The group in front on the inner terminal, other than the shell.
+    seen: Option<Seen>,
     stand_in: Option<StandIn>,
-    /// Why the last stand-in could not be made, for the debug log.
-    failed: Option<String>,
     /// When to look again.
     next: Instant,
+}
+
+struct Seen {
+    group: i32,
+    since: Instant,
+    /// A stand-in was made for it, or tried, so it is done once.
+    tried: bool,
 }
 
 impl Herdr {
@@ -114,9 +116,7 @@ impl Herdr {
             shell: i32::try_from(shell?).ok()?,
             rest: rest_group(),
             seen: None,
-            done: None,
             stand_in: None,
-            failed: None,
             next: Instant::now(),
         })
     }
@@ -134,28 +134,21 @@ impl Herdr {
         if now < self.next {
             return None;
         }
-        let inner = inner();
+        self.next = now + SETTLE;
+        let stdin = io::stdin();
+        // The outer terminal, the proxy's own.
+        let tty = stdin.as_fd();
         let shown = self.shown();
-        self.next = now + self.look(inner, io::stdin().as_fd(), now);
-        let mut news = Vec::new();
-        if self.shown() != shown {
-            news.push(format!("in front for herdr: {:?}", self.shown()));
-        }
-        if let Some(failed) = self.failed.take() {
-            news.push(format!("no stand-in for herdr: {failed}"));
-        }
-        (!news.is_empty()).then(|| news.join("; "))
-    }
-
-    /// `tty` is the outer terminal, the proxy's own. Returns how long until
-    /// this should be done again.
-    fn look(&mut self, inner: Option<i32>, tty: BorrowedFd<'_>, now: Instant) -> Duration {
-        let inner = inner.filter(|&group| group != self.shell);
-        if self.seen.map(|(group, _)| group) != inner {
-            self.seen = inner.map(|group| (group, now));
+        let mut failed = None;
+        let inner = inner().filter(|&group| group != self.shell);
+        if self.seen.as_ref().map(|seen| seen.group) != inner {
             // A group that comes back, a job brought back with `fg` for one,
             // is shown again.
-            self.done = None;
+            self.seen = inner.map(|group| Seen {
+                group,
+                since: now,
+                tried: false,
+            });
         }
         if self
             .stand_in
@@ -168,26 +161,37 @@ impl Herdr {
             && getpgrp() != self.rest
             && let Err(error) = hold_off_sigttou(|| rest(tty, self.rest))
         {
-            self.failed = Some(format!("could not rest with the waiting shell: {error}"));
+            failed = Some(format!("could not rest with the waiting shell: {error}"));
             // Do not try again and again.
             self.rest = getpgrp();
         }
-        let Some((group, since)) = self.seen else {
-            return SETTLE;
+        let due = match &mut self.seen {
+            Some(seen) if !seen.tried => {
+                let waited = now.duration_since(seen.since);
+                if waited < SETTLE {
+                    self.next = now + (SETTLE - waited);
+                    None
+                } else {
+                    seen.tried = true;
+                    Some(seen.group)
+                }
+            }
+            _ => None,
         };
-        if self.done == Some(group) {
-            return SETTLE;
+        if let Some(group) = due {
+            match self.stand_in_for(group, tty) {
+                Ok(stand_in) => self.stand_in = Some(stand_in),
+                Err(error) => failed = Some(error.to_string()),
+            }
         }
-        let waited = now.duration_since(since);
-        if waited < SETTLE {
-            return SETTLE - waited;
+        let mut news = Vec::new();
+        if self.shown() != shown {
+            news.push(format!("in front for herdr: {:?}", self.shown()));
         }
-        self.done = Some(group);
-        match self.stand_in_for(group, tty) {
-            Ok(stand_in) => self.stand_in = Some(stand_in),
-            Err(error) => self.failed = Some(error.to_string()),
+        if let Some(failed) = failed {
+            news.push(format!("no stand-in for herdr: {failed}"));
         }
-        SETTLE
+        (!news.is_empty()).then(|| news.join("; "))
     }
 
     /// The group shown to herdr, if any.

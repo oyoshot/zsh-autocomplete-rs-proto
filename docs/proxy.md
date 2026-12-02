@@ -33,9 +33,8 @@ on through `.zshrc` as a shell without the proxy: the session is still there,
 without what was in the shell that went with the proxy. The terminal is put
 back in the waiting shell's modes (`ttyctl -f` while the proxy runs). The
 proxy tells the end of the shell from its own by writing the shell's status to
-a file (`--done-file`); an exit status alone cannot, since `exit 137` and a
-kill look the same. The file is in `$XDG_RUNTIME_DIR` when that is there, and
-the proxy makes it and does not write to one that is already there.
+a pipe the waiting shell reads (`--done-file /dev/fd/3`); an exit status alone
+cannot, since `exit 137` and a kill look the same.
 
 Set `ZACRS_NO_PROXY` to anything to start no proxy.
 

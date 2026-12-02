@@ -14,36 +14,31 @@
     [[ -n "${ZACRS_PROXY:-}" && "$ZACRS_PROXY" == "${TTY:-}" ]] && return 0
     [[ -n "${ZACRS_NO_PROXY:-}" ]] && return 0
     local bin="${ZACRS_BIN:-zsh-autocomplete-rs}"
-    (( ${+commands[$bin]} )) || [[ -x "$bin" ]] || return 0
+    # Not `$commands`: looking a name up there fills the whole table first.
+    whence -p -- "$bin" > /dev/null || [[ -x "$bin" ]] || return 0
     # The shell under the proxy is this zsh, where the system says which file
     # that is, and a login shell if this one is one.
     local zsh="${${:-/proc/$$/exe}:A}"
     [[ -x "$zsh" ]] || zsh="${ZSH_ARGZERO#-}"
     local -a args=(-i)
     [[ -o login ]] && args+=(-l)
-    # The proxy writes the shell's exit status here when the shell has ended.
-    # An exit status alone does not tell a shell that exited from a proxy
-    # that was killed. The proxy makes the file and leaves one already there
-    # alone, so none may be there.
-    local done code=''
-    if [[ -d "${XDG_RUNTIME_DIR:-}" && -w "$XDG_RUNTIME_DIR" ]]; then
-        done="$XDG_RUNTIME_DIR/zacrs-proxy-$$"
-    else
-        done="${TMPPREFIX:-/tmp/zsh}-zacrs-proxy-$$"
-    fi
-    [[ -w "${done:h}" ]] || return 0
-    if [[ -e "$done" || -L "$done" ]]; then
-        command rm -f -- "$done" || return 0
-    fi
     # A proxy that dies leaves the terminal in its own modes. Frozen, they
     # are put back as this shell has them once the proxy has gone.
     ttyctl -f
     # The shell under the proxy is the one the user sees. It counts itself
     # as one level deeper than this one, so start it one level up: its
-    # SHLVL is then what this shell's would have been.
-    SHLVL=$(( SHLVL - 1 )) "$bin" proxy --done-file "$done" -- "$zsh" "${args[@]}"
-    [[ -f "$done" && -O "$done" && ! -L "$done" ]] && code="$(<"$done")"
-    [[ -e "$done" || -L "$done" ]] && command rm -f -- "$done"
+    # SHLVL is then what this shell's would have been. The proxy writes the
+    # shell's exit status to a pipe this shell reads, once the shell has
+    # ended: an exit status alone does not tell a shell that exited from a
+    # proxy that was killed, and a pipe closed with nothing in it does.
+    # Without MULTIOS, the proxy's output goes to the terminal only, not to
+    # the pipe too.
+    setopt no_multios
+    local code='' out
+    exec {out}>&1
+    SHLVL=$(( SHLVL - 1 )) "$bin" proxy --done-file /dev/fd/3 -- "$zsh" "${args[@]}" \
+        3>&1 >&$out {out}>&- | IFS= read -r code
+    exec {out}>&-
     if [[ "$code" == <-> ]]; then
         # The shell under the proxy has read the logout files, if any. The
         # exit waits for this function to return, so the option has to

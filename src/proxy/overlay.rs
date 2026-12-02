@@ -64,6 +64,26 @@ struct HandedFrame {
     rendered_for: Option<u16>,
 }
 
+/// An answer from the terminal about where its cursor is, for the debug log.
+pub struct Answer {
+    row: u16,
+    /// The mirror's cursor when the terminal was asked.
+    asked_at: (u16, u16),
+    taken: bool,
+}
+
+impl std::fmt::Display for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the terminal's cursor is on row {}, asked with the mirror's at {:?}, {}",
+            self.row,
+            self.asked_at,
+            if self.taken { "taken" } else { "not wanted" }
+        )
+    }
+}
+
 /// A frame the adapter has started to hand over.
 struct Incoming {
     row: u16,
@@ -322,7 +342,7 @@ pub struct Overlay {
     outcome: &'static str,
     /// What the terminal last answered and what was done with it, for the
     /// debug log.
-    answered: Option<String>,
+    answered: Option<Answer>,
 }
 
 impl Overlay {
@@ -365,7 +385,7 @@ impl Overlay {
     }
 
     /// What the terminal answered since this was last called.
-    pub fn take_answered(&mut self) -> Option<String> {
+    pub fn take_answered(&mut self) -> Option<Answer> {
         self.answered.take()
     }
 
@@ -382,36 +402,34 @@ impl Overlay {
         let mut shell = Vec::new();
         for segment in scanned.segments {
             match segment {
-                Segment::Bytes(bytes) => {
-                    let bytes = match &mut self.incoming {
-                        // Between the marks of a handed frame: the popup
-                        // itself, which neither the terminal nor the mirror
-                        // gets as it is.
-                        Some(incoming) => {
-                            incoming.bytes.extend(&bytes);
-                            if incoming.bytes.len() <= MAX_FRAME {
-                                continue;
-                            }
-                            // Longer than any frame: its end mark was lost,
-                            // and what came since its start is the shell's.
-                            self.give_up_frame()
+                Segment::Bytes(bytes) => match &mut self.incoming {
+                    // Between the marks of a handed frame: the popup itself,
+                    // which neither the terminal nor the mirror gets as it is.
+                    Some(incoming) => {
+                        match incoming.bytes.is_empty() {
+                            true => incoming.bytes = bytes,
+                            false => incoming.bytes.extend(bytes),
                         }
-                        None => bytes,
-                    };
-                    self.mirror.process(&bytes);
-                    match body.is_empty() {
-                        true => body = bytes,
-                        false => body.extend(bytes),
+                        if incoming.bytes.len() > MAX_FRAME {
+                            // Longer than any frame: its end mark was lost.
+                            self.give_up_frame(&mut body);
+                        }
                     }
-                }
+                    None => {
+                        self.mirror.process(&bytes);
+                        match body.is_empty() {
+                            true => body = bytes,
+                            false => body.extend(bytes),
+                        }
+                    }
+                },
                 Segment::Report(report) => self.on_report(&report, &mut body, &mut shell),
             }
         }
         if was_alternate && !self.mirror.alternate_screen() {
             // The shell's own screen is back. What happened to it meanwhile,
             // a resize for one, the mirror may not have followed: ask.
-            self.holding = true;
-            self.answer_due = None;
+            self.hold();
             self.ask_due = true;
         }
         self.settle_answer();
@@ -431,8 +449,7 @@ impl Overlay {
         } else {
             body
         };
-        if self.repaint_due {
-            self.repaint_if_due(&mut terminal);
+        if self.repaint_if_due(&mut terminal) {
             // The popup comes after the screen it is drawn on.
             terminal.extend(self.redraw());
         }
@@ -470,6 +487,7 @@ impl Overlay {
                     let (rows, cols) = self.mirror.size();
                     (Some(rows), Some(cols))
                 };
+                self.give_up_frame(body);
                 self.incoming = match (row, height, scrolled) {
                     (Some(row), Some(height), Some(scrolled)) => Some(Incoming {
                         row,
@@ -502,8 +520,8 @@ impl Overlay {
                 }
             }
             "clear" => {
+                self.give_up_frame(body);
                 self.handed = None;
-                self.incoming = None;
                 self.wanted = None;
             }
             _ => {}
@@ -524,22 +542,22 @@ impl Overlay {
         // A popup is not drawn while a frame is open, but one may be left
         // from before it.
         self.erase(&mut out);
-        let held = self.give_up_frame();
-        self.mirror.process(&held);
-        out.extend(held);
+        self.give_up_frame(&mut out);
         out
     }
 
-    /// Drops the frame being handed over and returns what was held since its
-    /// start mark. The popup it was to replace is not shown again.
-    fn give_up_frame(&mut self) -> Vec<u8> {
+    /// Ends the frame being handed over, if any, without its end mark: what
+    /// came since its start mark goes on to the mirror and to `body` as the
+    /// shell's output. The popup it was to replace is not shown again.
+    fn give_up_frame(&mut self, body: &mut Vec<u8>) {
+        let Some(incoming) = self.incoming.take() else {
+            return;
+        };
         self.handed = None;
         self.wanted = None;
         self.outcome = "a frame's end mark did not come";
-        self.incoming
-            .take()
-            .map(|incoming| incoming.bytes)
-            .unwrap_or_default()
+        self.mirror.process(&incoming.bytes);
+        body.extend(incoming.bytes);
     }
 
     /// Makes a frame the popup to show. `body` gets what has to reach the
@@ -575,9 +593,10 @@ impl Overlay {
         });
     }
 
-    /// The terminal changed size. Returns bytes for the terminal: a question
-    /// about where its cursor is now, because a terminal moves its content on
-    /// a resize in ways the mirror does not follow.
+    /// The terminal changed size. Returns bytes for the terminal, because a
+    /// terminal moves its content on a resize in ways the mirror does not
+    /// follow: a question about where its cursor is now, or, with a popup up
+    /// or just drawn or removed, the whole screen drawn again.
     pub fn on_resize(&mut self, rows: u16, cols: u16) -> Vec<u8> {
         // A signal without a new size (a multiplexer attaching, for one)
         // makes the shell redraw nothing, so a popup that is up stays up.
@@ -605,12 +624,9 @@ impl Overlay {
         // from the terminal about where the line is.
         self.shown = None;
         self.repaint_due = true;
-        self.holding = false;
-        self.ask_due = false;
-        self.answer_due = None;
+        self.stop_holding();
         let mut out = Vec::new();
-        self.repaint_if_due(&mut out);
-        if !resized {
+        if self.repaint_if_due(&mut out) {
             out.extend(self.redraw());
         }
         out
@@ -633,18 +649,21 @@ impl Overlay {
         self.settled_touches = self.touches;
     }
 
-    fn repaint_if_due(&mut self, out: &mut Vec<u8>) {
-        if self.repaint_due
+    /// Draws the whole screen again from the mirror if that is due and the
+    /// shell's stream allows it. Returns whether it did.
+    fn repaint_if_due(&mut self, out: &mut Vec<u8>) -> bool {
+        let now = self.repaint_due
             && self.scanner.at_boundary()
             && self.incoming.is_none()
-            && !self.mirror.alternate_screen()
-        {
+            && !self.mirror.alternate_screen();
+        if now {
             self.repaint_due = false;
             self.settled_touches = self.touches;
             let mut screen = Vec::new();
             self.mirror.repaint_all(&mut screen);
             out.extend(synchronized(screen, true));
         }
+        now
     }
 
     /// Holds the popup back until the terminal has said where its cursor is,
@@ -654,8 +673,7 @@ impl Overlay {
     /// Asked once at the start too: the mirror begins as an empty screen with
     /// the cursor at the top, and the terminal the proxy starts in does not.
     pub fn ask_cursor(&mut self) -> Vec<u8> {
-        self.holding = true;
-        self.answer_due = None;
+        self.hold();
         let mut out = Vec::new();
         self.ask(&mut out);
         out
@@ -701,11 +719,11 @@ impl Overlay {
             // Only the answer to the last question is about the size the
             // mirror has now, and only while the popup still waits for it.
             let wanted = self.questions == 0 && self.holding && !self.ask_due;
-            self.answered = Some(format!(
-                "the terminal's cursor is on row {row}, asked with the mirror's at {:?}, {}",
-                self.asked_at,
-                if wanted { "taken" } else { "not wanted" }
-            ));
+            self.answered = Some(Answer {
+                row,
+                asked_at: self.asked_at,
+                taken: wanted,
+            });
             if wanted {
                 self.answer_due = Some(row);
                 self.settle_answer();
@@ -740,10 +758,21 @@ impl Overlay {
         if !self.holding {
             return Vec::new();
         }
+        self.stop_holding();
+        self.redraw()
+    }
+
+    /// Holds the popup back until the terminal says where its cursor is.
+    fn hold(&mut self) {
+        self.holding = true;
+        self.answer_due = None;
+    }
+
+    /// Goes on without the terminal's answer.
+    fn stop_holding(&mut self) {
         self.holding = false;
         self.ask_due = false;
         self.answer_due = None;
-        self.redraw()
     }
 
     /// The terminal will not answer the questions asked before the last
@@ -935,12 +964,22 @@ mod tests {
     }
 
     fn frame(row: u16, height: u16, scrolled: u16, popup: &str, request: &str) -> Vec<u8> {
-        let (rows, cols) = SIZE.get();
-        let begin = format!("frame-begin;{row};{height};{scrolled};{rows};{cols}{request}");
-        let mut bytes = report(begin.as_bytes());
+        let mut bytes = frame_begin(row, height, scrolled, SIZE.get(), request);
         bytes.extend(popup.as_bytes());
         bytes.extend(report(b"frame-end"));
         bytes
+    }
+
+    /// A frame's start mark, for a frame rendered for the terminal size
+    /// `(rows, cols)`.
+    fn frame_begin(
+        row: u16,
+        height: u16,
+        scrolled: u16,
+        (rows, cols): (u16, u16),
+        request: &str,
+    ) -> Vec<u8> {
+        report(format!("frame-begin;{row};{height};{scrolled};{rows};{cols}{request}").as_bytes())
     }
 
     fn engine_frame(row: u16, cursor_row: u16, bytes: &[u8]) -> EngineFrame {
@@ -1159,7 +1198,7 @@ mod tests {
         // shown, not lost.
         let mut s = Session::new(8, 30);
         s.shell_writes(b"P> g");
-        s.shell_writes(&report(b"frame-begin;1;1;0;8;30"));
+        s.shell_writes(&frame_begin(1, 1, 0, SIZE.get(), ""));
         s.shell_writes(b"\x1b[2;1H");
         s.shell_writes(b"\r\nP> next");
         assert!(s.overlay.frame_open());
@@ -1178,12 +1217,36 @@ mod tests {
     }
 
     #[test]
+    fn a_report_after_a_frame_without_its_end_gives_back_what_it_held() {
+        // The adapter was cut off while writing a frame, and its next report
+        // comes before the proxy gives the frame up.
+        for next in ["clear", "frame"] {
+            let mut s = Session::new(8, 30);
+            s.shell_writes(b"P> g");
+            s.shell_writes(&frame_begin(1, 1, 0, SIZE.get(), ""));
+            s.shell_writes(b"\x1b[2;1H\r\nP> next");
+            match next {
+                "clear" => {
+                    s.shell_writes(&report(b"clear"));
+                    s.assert_terminal_is_the_mirror();
+                }
+                _ => {
+                    s.shell_writes(&git_under(2));
+                    assert!(s.overlay.popup().is_some(), "the next frame is shown");
+                }
+            }
+            assert!(s.screen().contains("P> next"), "{next}: {:?}", s.screen());
+            assert!(!s.overlay.frame_open());
+        }
+    }
+
+    #[test]
     fn a_frame_too_long_is_taken_for_the_shells_output() {
         // Longer than any frame the engine renders: its end mark was lost.
         // The shell's output is not held any longer, and none of it is lost.
         let mut s = Session::new(8, 30);
         s.shell_writes(b"P> g");
-        s.shell_writes(&report(b"frame-begin;1;1;0;8;30"));
+        s.shell_writes(&frame_begin(1, 1, 0, SIZE.get(), ""));
         let chunk = vec![b'x'; 64 * 1024];
         for _ in 0..=MAX_FRAME / chunk.len() {
             s.shell_writes(&chunk);
@@ -1672,11 +1735,14 @@ mod tests {
             match Self::engine(cursor, self.shell_size) {
                 Some(frame) => {
                     let scrolled = cursor.0 - frame.cursor_row;
-                    let begin = format!(
-                        "frame-begin;{};{};{scrolled};{};{}\x1f/s\x1f7\x1f{}",
-                        frame.row, frame.height, self.shell_size.0, self.shell_size.1, self.line
-                    );
-                    bytes.extend(report(begin.as_bytes()));
+                    let request = format!("\x1f/s\x1f7\x1f{}", self.line);
+                    bytes.extend(frame_begin(
+                        frame.row,
+                        frame.height,
+                        scrolled,
+                        self.shell_size,
+                        &request,
+                    ));
                     bytes.extend(frame.bytes);
                     bytes.extend(report(b"frame-end"));
                 }

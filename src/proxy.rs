@@ -160,6 +160,9 @@ fn waiting(fd: &impl AsRawFd, events: i16) -> pollfd {
 }
 
 fn poll(fds: &mut [pollfd], timeout: Option<Duration>) -> io::Result<()> {
+    // Whole milliseconds, rounded up: rounded down, a wait would end just
+    // before its deadline, and the loop would spin until it passed.
+    let timeout = timeout.map(|left| Duration::from_millis(left.as_micros().div_ceil(1000) as u64));
     loop {
         match filedescriptor::poll(fds, timeout) {
             Ok(_) => return Ok(()),
@@ -389,8 +392,6 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
             }
             if touched.0 != overlay.touches() {
                 touched = (overlay.touches(), Instant::now());
-            } else if overlay.touched() && touched.1.elapsed() >= RESIZE_LATE {
-                overlay.settle_touches();
             }
             let shell_events = if pending.is_empty() {
                 POLLIN
@@ -416,9 +417,6 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 cursor_late.map(|at| CURSOR_REPLY_LATE.saturating_sub(at.elapsed())),
                 input_held.map(|at| INPUT_HELD.saturating_sub(at.elapsed())),
                 frame_since.map(|at| FRAME_LATE.saturating_sub(at.elapsed())),
-                overlay
-                    .touched()
-                    .then(|| RESIZE_LATE.saturating_sub(touched.1.elapsed())),
                 herdr.as_ref().map(Herdr::wait),
                 overlay
                     .replay_pending()
@@ -439,6 +437,11 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
 
             if resized_fd.revents != 0 {
                 resized.drain();
+                // No resize was heard of for a while after the last popup
+                // was drawn or removed: the terminal had the mirror's size.
+                if touched.1.elapsed() >= RESIZE_LATE {
+                    overlay.settle_touches();
+                }
                 let (cols, rows) = crossterm::terminal::size()?;
                 pty.master
                     .resize(PtySize {
@@ -464,7 +467,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 pending.extend(input.shell);
                 input_held = overlay.input_held().then(Instant::now);
                 if let Some(answered) = overlay.take_answered() {
-                    log.event(|| answered, &overlay);
+                    log.event(|| answered.to_string(), &overlay);
                 }
             }
 
@@ -594,13 +597,9 @@ enum Ended {
     Stopped,
 }
 
-/// Writes the shell's exit status to a file the waiting shell left no file
-/// at. One that is there was not made for this proxy, and is left alone.
+/// Writes the shell's exit status, a line, to what the waiting shell reads:
+/// a pipe, as `/dev/fd/3`.
 fn write_done_file(path: &Path, code: i32) -> io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(code.to_string().as_bytes())
+    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    file.write_all(format!("{code}\n").as_bytes())
 }
