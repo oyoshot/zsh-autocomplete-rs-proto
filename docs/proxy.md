@@ -94,7 +94,7 @@ on to the terminal like any other.
 
 | Report | Meaning |
 |---|---|
-| `cursor?` | Where is the cursor? The proxy answers on the shell's input in the terminal's form, `ESC [ row ; column R`. |
+| `cursor?` | Where is the cursor? The proxy answers on the shell's input in the terminal's form, `ESC [ row ; column R`. A frame or `clear` follows, so the request for the popup before is no longer sent again. |
 | `frame-begin;<row>;<height>;<scrolled>;<rows>;<columns>` | The bytes up to `frame-end` are a popup on `height` rows from `row`, for which the engine scrolled the screen by `scrolled` rows, rendered for a terminal of `rows` by `columns`. A frame for another size than the terminal has is not shown. May be followed by `US <socket> US <popup key> US <prefix>`: how to ask the daemon for this popup again. |
 | `frame-end` | The end of the frame. |
 | `clear` | No popup belongs on the screen. |
@@ -134,9 +134,10 @@ the new cursor and size with the options it was shown with, and only if
 - Without a daemon the adapter shows no automatic popup under the proxy, nor
   with one that does not name `proxy_frame=2` in its handshake, such as a
   daemon that was running before an update.
-- If the daemon does not answer when asked once more either, there is no popup
-  until the line moves again or the next key. A daemon that has started again
-  in between has forgotten the popup and answers that it has none.
+- If the daemon does not answer when asked once more either, or both its
+  answers come while the line cannot take them, there is no popup until the
+  line moves again or the next key. A daemon that has started again in
+  between has forgotten the popup and answers that it has none.
 - After a resize only the cursor's row in the model is put right. A terminal
   that rewraps its lines can leave the model wrong elsewhere until the shell
   redraws.
@@ -148,7 +149,7 @@ the new cursor and size with the options it was shown with, and only if
 - A popup is drawn again where it was as long as the line stays on its row.
   When the shell draws the line again at another column without the adapter
   being called, such as with a prompt that changes width, the popup stays
-  where it was until the next key.
+  where it was until the next key or until the line leaves its row.
 - A terminal's answer and Shift+F3 are the same bytes. Until the terminal
   answers a question of the proxy's, for at most 3.3 s, the key is taken for
   the answer. The proxy asks at the start, after a resize, and when a

@@ -93,11 +93,22 @@ row4="${pty_output##*$'\e[4;'}"
 [[ "$pty_output" != *59269672* ]] || fail "a report for the proxy reached the terminal"
 [[ "$(<"$HOME/proxy.log")" == *'asked the engine again'* ]] || fail 'the popup did not come from the daemon'
 if [[ "$ZACRS_TEST_CASE" == silent ]]; then
-    # The popup drawn is the frame the daemon gave when asked once more.
-    typeset -a log_lines=("${(@f)$(<"$HOME/proxy.log")}")
-    integer unanswered=${log_lines[(i)the engine did not answer: *]}
+    # The popup drawn is the frame the daemon gave when asked once more, for
+    # the place it did not answer for.
+    typeset -a log_lines=("${(@f)$(<"$HOME/proxy.log")}") asked_before asked_after
+    integer unanswered=${log_lines[(i)the engine did not answer: *]} n
     integer drawn=${log_lines[(I)the engine answered: size=*-> drawn]}
-    (( unanswered <= $#log_lines && drawn > unanswered )) ||
+    for (( n = 1; n <= $#log_lines; n++ )); do
+        [[ "${log_lines[n]}" == 'asked the engine again: '* ]] || continue
+        # The size and the cursor the request went for.
+        if (( n < unanswered )); then
+            asked_before+=("${${log_lines[n]#*: }%% before=*}")
+        else
+            asked_after+=("${${log_lines[n]#*: }%% before=*}")
+        fi
+    done
+    (( unanswered <= $#log_lines && drawn > unanswered && $#asked_before && $#asked_after == 1 )) &&
+        [[ "${asked_after[1]}" == "${asked_before[-1]}" ]] ||
         fail "the popup did not come from asking once more: ${(F)log_lines}"
 fi
 print -r -- "ok: under the proxy the popup comes back after a resize without a key ($ZACRS_TEST_CASE)"
