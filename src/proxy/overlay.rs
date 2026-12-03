@@ -1883,8 +1883,9 @@ mod tests {
     /// the terminal, with everything that can be late arriving late: the
     /// resize signal to the proxy and to the shell, and the terminal's
     /// answers. Time passes on a clock of the simulation's own, and the proxy
-    /// does what comes due as its loop would. The steps are drawn from a
-    /// seed, so a run can be repeated.
+    /// does what comes due as its loop would. Every choice is taken from
+    /// bytes bolero gives, so that a failing run comes back as the shortest
+    /// bytes it found to fail.
     ///
     /// The terminal answers within a second, and the proxy hears of a resize
     /// within `SIGNAL_LATE` of the terminal changing: that is what the
@@ -1892,7 +1893,9 @@ mod tests {
     struct Simulation {
         overlay: Overlay,
         terminal: vt100::Parser,
-        rng: u64,
+        choices: Vec<u8>,
+        /// The next of `choices` to take.
+        next: usize,
         now: Instant,
         /// The size the shell believes the terminal has.
         shell_size: (u16, u16),
@@ -1910,13 +1913,14 @@ mod tests {
     const SIGNAL_LATE: Duration = Duration::from_millis(200);
 
     impl Simulation {
-        fn new(seed: u64) -> Self {
+        fn new(choices: &[u8]) -> Self {
             let (rows, cols) = (10, 30);
             let now = Instant::now();
             let mut sim = Self {
                 overlay: Overlay::new(rows, cols, KEY, now),
                 terminal: vt100::Parser::new(non_zero(rows), non_zero(cols), 0),
-                rng: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+                choices: choices.to_vec(),
+                next: 0,
                 now,
                 shell_size: (rows, cols),
                 line: String::new(),
@@ -1932,11 +1936,21 @@ mod tests {
             sim
         }
 
+        /// A choice below `below`, from one byte or, for more than a byte
+        /// holds, two. Past the end of the choices, every one is 0.
         fn pick(&mut self, below: u64) -> u64 {
-            self.rng ^= self.rng << 13;
-            self.rng ^= self.rng >> 7;
-            self.rng ^= self.rng << 17;
-            self.rng % below
+            let bytes = if below > 256 { 2 } else { 1 };
+            let mut value = 0;
+            for _ in 0..bytes {
+                let byte = self.choices.get(self.next).copied().unwrap_or(0);
+                value = value << 8 | u64::from(byte);
+                self.next += 1;
+            }
+            value % below
+        }
+
+        fn has_choices(&self) -> bool {
+            self.next < self.choices.len()
         }
 
         fn pick_of<T: Copy>(&mut self, values: &[T]) -> T {
@@ -2201,10 +2215,10 @@ mod tests {
                 .collect()
         }
 
-        fn check(&mut self, seed: u64) {
+        fn check(&mut self) {
             let fail = |sim: &Self, what: &str| -> ! {
                 panic!(
-                    "seed {seed}: {what}\nsteps:\n  {}\nterminal:\n{}\nmirror:\n{}",
+                    "{what}\nsteps:\n  {}\nterminal:\n{}\nmirror:\n{}",
                     sim.trace.join("\n  "),
                     sim.terminal.screen().contents(),
                     sim.overlay.mirror().contents(),
@@ -2232,28 +2246,17 @@ mod tests {
         }
     }
 
+    /// Randomized only.
     #[test]
     fn no_order_of_resizes_answers_and_redraws_leaves_a_popup_behind() {
-        let mut failed = Vec::new();
-        for seed in 1..=6000 {
-            let run = std::panic::catch_unwind(|| {
-                let mut sim = Simulation::new(seed);
-                for _ in 0..60 {
+        bolero::check!()
+            .with_generator(bolero::produce::<Vec<u8>>().with().len(0usize..=256))
+            .for_each(|choices| {
+                let mut sim = Simulation::new(choices);
+                while sim.has_choices() {
                     sim.step();
                 }
-                sim.check(seed);
+                sim.check();
             });
-            if let Err(panic) = run {
-                let text = panic.downcast_ref::<String>().cloned().unwrap_or_default();
-                failed.push((seed, text));
-            }
-        }
-        let shortest = failed.iter().min_by_key(|(_, text)| text.len());
-        assert!(
-            failed.is_empty(),
-            "{} orders fail; the shortest:\n{}",
-            failed.len(),
-            shortest.unwrap().1
-        );
     }
 }
