@@ -99,12 +99,12 @@ if [[ "$ZACRS_TEST_CASE" == silent ]]; then
     integer unanswered=${log_lines[(i)the engine did not answer: *]} n
     integer drawn=${log_lines[(I)the engine answered: size=*-> drawn]}
     for (( n = 1; n <= $#log_lines; n++ )); do
-        [[ "${log_lines[n]}" == 'asked the engine again: '* ]] || continue
-        # The size and the cursor the request went for.
+        [[ "${log_lines[n]}" == 'asked the engine again for '* ]] || continue
+        # The cursor and the size the request went for.
         if (( n < unanswered )); then
-            asked_before+=("${${log_lines[n]#*: }%% before=*}")
+            asked_before+=("${${log_lines[n]#asked the engine again for }%%: size=*}")
         else
-            asked_after+=("${${log_lines[n]#*: }%% before=*}")
+            asked_after+=("${${log_lines[n]#asked the engine again for }%%: size=*}")
         fi
     done
     (( unanswered <= $#log_lines && drawn > unanswered && $#asked_before && $#asked_after == 1 )) &&

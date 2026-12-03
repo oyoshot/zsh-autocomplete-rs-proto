@@ -571,14 +571,17 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
             // still on its way.
             if let Some((request, place)) = overlay.replay_wanted(Instant::now()) {
                 asking = Asking::start(&request, place, Instant::now()).ok();
-                let event = match asking {
-                    Some(_) => "asked the engine again",
-                    None => {
-                        overlay.on_unanswered(Instant::now());
-                        "asked the engine again: no connection"
-                    }
-                };
-                log.event(|| event.into(), &overlay);
+                let connected = asking.is_some();
+                if !connected {
+                    overlay.on_unanswered(Instant::now());
+                }
+                log.event(
+                    || {
+                        let failed = if connected { "" } else { ": no connection" };
+                        format!("asked the engine again for {place:?}{failed}")
+                    },
+                    &overlay,
+                );
             }
         }
     })();

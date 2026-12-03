@@ -66,11 +66,13 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
   line is still there. So is one whose answer comes while the line cannot take
   it, such as with the shell's output stopped inside a sequence or the cursor
   elsewhere for the moment, once the line is back and the shell quiet. The
-  daemon is asked once more at most for a place.
+  daemon is asked once more at most for a place, until a popup drawn from its
+  answer goes.
 - What the shell writes after a frame's start mark is held until its end mark.
   An end mark that has not come after a second, or after more than a frame can
   be, never will: the adapter was cut off. What was held then goes to the
-  terminal as the shell's output.
+  terminal as the shell's output, and so does any part of the popup in it,
+  which stays until the shell draws over it.
 
 ## How the adapter is heard
 
@@ -94,7 +96,7 @@ on to the terminal like any other.
 
 | Report | Meaning |
 |---|---|
-| `cursor?` | Where is the cursor? The proxy answers on the shell's input in the terminal's form, `ESC [ row ; column R`. A frame or `clear` follows, so the request for the popup before is no longer sent again. |
+| `cursor?` | Where is the cursor? The proxy answers on the shell's input in the terminal's form, `ESC [ row ; column R`. The adapter asks before it hands a frame over or takes the popup away, so the request for the popup before is no longer sent again. |
 | `frame-begin;<row>;<height>;<scrolled>;<rows>;<columns>` | The bytes up to `frame-end` are a popup on `height` rows from `row`, for which the engine scrolled the screen by `scrolled` rows, rendered for a terminal of `rows` by `columns`. A frame for another size than the terminal has is not shown. May be followed by `US <socket> US <popup key> US <prefix>`: how to ask the daemon for this popup again. |
 | `frame-end` | The end of the frame. |
 | `clear` | No popup belongs on the screen. |
@@ -146,6 +148,10 @@ the new cursor and size with the options it was shown with, and only if
   a line the model cut when the terminal narrowed stays cut when it widens.
 - The check that the screen still shows the popup's text compares the word
   the popup is for. For an empty word, as after `git `, nothing is compared.
+- The proxy answers the adapter's `cursor?` from its model even while it waits
+  for the terminal to say where its cursor is. If the terminal's answer moves
+  the model before the adapter's frame comes, the frame is drawn for the row
+  the adapter was told, not the one the line is on.
 - A popup is drawn again where it was as long as the line stays on its row.
   When the shell draws the line again at another column without the adapter
   being called, such as with a prompt that changes width, the popup stays

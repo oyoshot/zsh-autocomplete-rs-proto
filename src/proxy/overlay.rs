@@ -394,7 +394,7 @@ fn unfinished_report(input: &[u8]) -> usize {
 }
 
 /// Whether the engine is asked once more for the place a request went to, if
-/// it does not answer. Once only: the wait gives a daemon busy with another
+/// it does not answer or its answer cannot be taken. Once only: the wait gives a daemon busy with another
 /// shell time to be done, and one silent for longer is mostly stopped or
 /// starting again. One that has started again has forgotten the popup, so
 /// asking more often would show nothing more.
@@ -1049,7 +1049,8 @@ impl Overlay {
     /// send it for, once the shell has been quiet for a moment: a frame goes
     /// when the line moves, and the shell may be in the middle of moving it.
     /// Nothing is returned twice for the same place, unless the engine did
-    /// not answer there or its answer could not be taken.
+    /// not answer there or its answer could not be taken, or a popup drawn
+    /// from its answer has gone.
     pub fn replay_wanted(&mut self, now: Instant) -> Option<(Replay, Place)> {
         self.now = now;
         if self.replay_due().is_none_or(|due| now < due) {
@@ -1078,10 +1079,9 @@ impl Overlay {
     pub fn on_replayed(&mut self, frame: EngineFrame, now: Instant) -> Vec<u8> {
         self.now = now;
         if self.again_here().is_none() || !(self.can_take_replay() && self.shows_wanted_text()) {
-            let asked_once_more = self.ask_once_more(now);
-            self.outcome = if self.wanted.is_none() {
+            self.outcome = if self.wanted.is_none() || self.replayed_at.is_none() {
                 "the engine answered after the adapter spoke"
-            } else if asked_once_more {
+            } else if self.ask_once_more(now) {
                 "the engine answered while the line could not take it: to be asked once more"
             } else {
                 "the engine answered while the line could not take it"
@@ -1104,7 +1104,9 @@ impl Overlay {
     /// shows its text.
     pub fn on_unanswered(&mut self, now: Instant) {
         self.now = now;
-        self.outcome = if self.ask_once_more(now + REPLAY_AGAIN) {
+        self.outcome = if self.wanted.is_none() || self.replayed_at.is_none() {
+            "the engine did not answer, and the adapter has spoken since"
+        } else if self.ask_once_more(now + REPLAY_AGAIN) {
             "the engine is to be asked once more"
         } else {
             "the engine is not asked again"
@@ -1826,12 +1828,13 @@ mod tests {
         let answer = engine_frame(3, 2, b"\x1b[1S\x1b[4;4H[git]\x1b[3;5H");
         let out = s.overlay.on_replayed(answer, s.now);
         assert!(out.is_empty(), "{out:?}");
+        // Nor is it asked for again while the adapter has its frame rendered.
+        assert!(s.replay_wanted().is_none());
         // The frame the adapter hands over scrolls the screen once.
         s.shell_writes(&frame(3, 1, 1, "\x1b[1S\x1b[4;4H[git]\x1b[3;5H", ""));
         s.shell_writes(b"i");
         assert_eq!(s.screen(), "\n\nP> gi\n   [git]");
         assert_eq!(s.terminal.screen().cursor_position(), (2, 5));
-        assert!(s.overlay.replay_due().is_none());
     }
 
     #[test]
