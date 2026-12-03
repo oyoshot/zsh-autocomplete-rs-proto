@@ -440,6 +440,127 @@ fn zsh_started_under_the_proxy_from_zshrc_survives_the_proxy() {
     }
 }
 
+/// Keys typed ahead while a command writes much and reads nothing. The shell's
+/// terminal fills up with them, and a proxy that waited for room there would
+/// stop reading what the shell writes: the command would wait for the proxy,
+/// and the proxy for the shell. This test is the terminal, and like a
+/// terminal emulator it reads on one thread while it writes on another; a
+/// `zpty` script cannot, since it waits in each write.
+#[test]
+fn zsh_under_the_proxy_gets_every_key_typed_ahead_of_a_command_that_writes_much() {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use std::io::Write;
+    use std::sync::mpsc;
+
+    // Waits until `seen` has `text` after `from`, or `deadline` passes. On
+    // `true`, `from` is past it.
+    fn wait_for(
+        chunks: &mpsc::Receiver<Vec<u8>>,
+        seen: &mut Vec<u8>,
+        from: &mut usize,
+        text: &[u8],
+        deadline: Instant,
+    ) -> bool {
+        loop {
+            if let Some(at) = seen[*from..].windows(text.len()).position(|w| w == text) {
+                *from += at + text.len();
+                return true;
+            }
+            // Only what comes next is searched, with the end of what came
+            // before, where the text may start.
+            *from = (*from).max(seen.len().saturating_sub(text.len() - 1));
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            match chunks.recv_timeout(left) {
+                Ok(chunk) => seen.extend(chunk),
+                Err(_) => return false,
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_zsh-autocomplete-rs"));
+    command.args(["proxy", "--", "zsh", "-dfi"]);
+    command.env_clear();
+    command.env("PATH", env::var_os("PATH").unwrap_or_default());
+    command.env("HOME", root.path());
+    command.env("TERM", "xterm-256color");
+    command.cwd(root.path());
+    let mut proxy = pty.slave.spawn_command(command).unwrap();
+    drop(pty.slave);
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let mut writer = pty.master.take_writer().unwrap();
+    let (sender, chunks) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = vec![0u8; 64 * 1024];
+        while let Ok(n @ 1..) = reader.read(&mut buffer) {
+            if sender.send(buffer[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (mut seen, mut from) = (Vec::new(), 0);
+    // The proxy asks where the cursor is before anything else.
+    assert!(wait_for(
+        &chunks, &mut seen, &mut from, b"\x1b[6n", deadline
+    ));
+    writer.write_all(b"\x1b[1;1R").unwrap();
+    // A command that waits, so that the keys fill the shell's terminal, and
+    // then writes a megabyte.
+    writer
+        .write_all(b"sleep 0.5; repeat 20000 print -r -- ${(l:49::x:)}; print -r -- written-$(( 6 * 7 ))\r")
+        .unwrap();
+    // 120,000 bytes of keys, in lines of 200: more than the proxy keeps for
+    // the shell, and more than the shell's terminal holds.
+    let lines = 600;
+    let typist = thread::spawn(move || {
+        let line = format!(": {}; (( n++ ))\r", "x".repeat(186));
+        for _ in 0..lines {
+            writer.write_all(line.as_bytes()).unwrap();
+        }
+        writer.write_all(b"print -r -- typed-$n\r").unwrap();
+        writer
+    });
+
+    let typed = format!("typed-{lines}");
+    let done = wait_for(&chunks, &mut seen, &mut from, b"written-42", deadline)
+        && wait_for(&chunks, &mut seen, &mut from, typed.as_bytes(), deadline);
+    if !done {
+        let _ = proxy.kill();
+        let tail = &seen[seen.len().saturating_sub(600)..];
+        panic!(
+            "the keys did not all reach the shell in time: {:?}",
+            String::from_utf8_lossy(tail)
+        );
+    }
+    let mut writer = typist.join().unwrap();
+    writer.write_all(b"exit\r").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = proxy.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = proxy.kill();
+            panic!("the proxy did not end with the shell");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "{status:?}");
+}
+
 /// The workaround for herdr in `src/proxy/herdr.rs`, which runs on Linux
 /// only.
 #[cfg(target_os = "linux")]
