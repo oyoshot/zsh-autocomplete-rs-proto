@@ -20,6 +20,16 @@ PROMPT='> '
 RPROMPT=''
 ZSH
 
+# The daemon is started here, not by the adapter, for its process id: the
+# adapter uses one that is already running.
+"$ZACRS_BIN" daemon start >/dev/null 2>&1 &!
+typeset -i daemon=$! attempt
+for attempt in {1..300}; do
+    [[ -S "$XDG_RUNTIME_DIR/zacrs.sock" ]] && break
+    sleep 0.01
+done
+[[ -S "$XDG_RUNTIME_DIR/zacrs.sock" ]] || fail 'the daemon did not start'
+
 # The terminal reports the cursor on row 3: the prompt is the third line.
 dsr_row=3 dsr_col=1
 zpty -b zacrs_popup 'stty rows 24 cols 100; tty > "$HOME/tty"; exec env ZACRS_PROXY_LOG="$HOME/proxy.log" "$ZACRS_BIN" proxy -- zsh -di'
@@ -62,16 +72,7 @@ case "$ZACRS_TEST_CASE" in
     moved) stty rows 30 < "$(<"$HOME/tty")" ;;
     silent)
         # The daemon is busy and does not answer when first asked; it is
-        # asked once more a while later. Its own runtime directory says
-        # which daemon is this test's.
-        typeset daemon='' proc environ
-        for proc in /proc/<->(N); do
-            { environ=$(<$proc/environ) } 2>/dev/null || continue
-            (( ${${(0)environ}[(Ie)XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR]} )) || continue
-            [[ "$(<$proc/cmdline)" == "$ZACRS_BIN"$'\0daemon\0start\0' ]] || continue
-            daemon=${proc:t}
-        done
-        [[ -n "$daemon" ]] || fail "the test's daemon is not found"
+        # asked once more a while later.
         trap 'kill -CONT $daemon 2>/dev/null || :; cleanup' EXIT
         kill -STOP $daemon
         stty cols 80 < "$(<"$HOME/tty")"
@@ -95,6 +96,8 @@ row4="${pty_output##*$'\e[4;'}"
     "$(<"$HOME/proxy.log")" == *'the engine did not answer'*'asked the engine again'*'the engine answered'* ]] ||
     fail 'the popup did not come from asking once more'
 print -r -- "ok: under the proxy the popup comes back after a resize without a key ($ZACRS_TEST_CASE)"
+# What follows is the same whether the daemon answered at once.
+[[ "$ZACRS_TEST_CASE" != silent ]] || exit 0
 
 # With the line emptied the popup goes, and a resize does not bring it back.
 send_keys $'\x15'
@@ -104,7 +107,7 @@ settle
 sleep 0.2
 pty_output=''
 case "$ZACRS_TEST_CASE" in
-    narrow|silent) stty cols 90 < "$(<"$HOME/tty")" ;;
+    narrow) stty cols 90 < "$(<"$HOME/tty")" ;;
     moved) stty rows 24 < "$(<"$HOME/tty")" ;;
 esac
 wait_output 'the terminal asked again' $'\e[6n'
