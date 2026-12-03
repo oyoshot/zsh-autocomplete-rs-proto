@@ -21,7 +21,7 @@ pub mod stream;
 use crate::protocol::{self, TextOkHeader};
 use filedescriptor::{FileDescriptor, POLLIN, POLLOUT, pollfd};
 use herdr::Herdr;
-use overlay::{EngineFrame, MAX_FRAME, Overlay, Replay};
+use overlay::{EngineFrame, MAX_FRAME, Overlay, Place, Replay};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use rustix::termios;
 use signal_hook::consts::{SIGCHLD, SIGHUP, SIGTERM, SIGWINCH};
@@ -43,9 +43,9 @@ pub const ENV_ACTIVE: &str = "ZACRS_PROXY";
 pub const ENV_KEY: &str = "ZACRS_PROXY_KEY";
 /// Set to a file to have the proxy write what it does there.
 const ENV_LOG: &str = "ZACRS_PROXY_LOG";
-/// How long the engine has to answer a request sent again. The proxy passes
-/// nothing on while it waits.
-const REPLAY_TIMEOUT: Duration = Duration::from_millis(200);
+/// How long the engine has to answer a request sent again. Keys and the
+/// shell's output pass on meanwhile.
+const REPLAY_TIMEOUT: Duration = Duration::from_secs(1);
 /// A reply whose first line is longer than this is not the engine's.
 const MAX_HEADER: usize = 4096;
 /// Reads of what the shell wrote before the loop looks at anything else.
@@ -158,7 +158,8 @@ fn poll(fds: &mut [pollfd], timeout: Option<Duration>) -> io::Result<()> {
 
 /// Connects to the daemon's socket without waiting. A daemon that has stopped
 /// accepting leaves connections queued, and once its queue is full, a plain
-/// connect waits until there is room: the proxy would pass nothing on.
+/// connect waits until there is room: the proxy would pass nothing on. Reads
+/// and writes on the stream do not wait either.
 fn connect_at_once(path: &Path) -> io::Result<UnixStream> {
     use rustix::io::{FdFlags, fcntl_setfd, ioctl_fionbio};
     use rustix::net::{
@@ -174,69 +175,113 @@ fn connect_at_once(path: &Path) -> io::Result<UnixStream> {
     ioctl_fionbio(&socket, true)?;
     // A Unix socket connects or fails at once; it is never in progress.
     connect(&socket, &SocketAddrUnix::new(path)?)?;
-    ioctl_fionbio(&socket, false)?;
     Ok(UnixStream::from(socket))
 }
 
-/// Asks the engine again for the popup behind `replay`, at `cursor` and
-/// `size`. `None` is an engine with no popup for it: nothing remembered, or
-/// remembered for other text.
-fn replay(
-    replay: &Replay,
-    cursor: (u16, u16),
-    size: (u16, u16),
-) -> io::Result<Option<EngineFrame>> {
-    let deadline = Instant::now() + REPLAY_TIMEOUT;
-    let mut stream = connect_at_once(&replay.socket)?;
-    stream.set_write_timeout(Some(REPLAY_TIMEOUT))?;
-    stream.write_all(&protocol::popup_again_request(
-        &replay.popup_key,
-        cursor,
-        size,
-        &replay.prefix,
-    ))?;
+/// A request for the popup again, on its way to the engine, and the answer on
+/// its way back. The loop goes on meanwhile.
+struct Asking {
+    stream: UnixStream,
+    request: Vec<u8>,
+    /// How much of `request` has gone.
+    sent: usize,
+    reply: Vec<u8>,
+    /// The reply's first line, read, and where the frame after it starts.
+    header: Option<(TextOkHeader, usize)>,
+    deadline: Instant,
+}
 
-    // The whole reply has one deadline, however it is cut into reads.
-    let mut reply = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let mut header: Option<(TextOkHeader, usize)> = None;
-    loop {
-        if header.is_none() {
-            match reply.iter().position(|&byte| byte == b'\n') {
-                Some(end) => {
-                    let line = String::from_utf8_lossy(&reply[..end]);
-                    match TextOkHeader::parse(&line) {
-                        Some(parsed) if parsed.tty_len <= MAX_FRAME => {
-                            header = Some((parsed, end + 1));
-                        }
-                        _ => return Ok(None),
-                    }
-                }
-                None if reply.len() > MAX_HEADER => return Ok(None),
-                None => {}
+impl Asking {
+    /// Asks the engine again for the popup behind `replay`, at `cursor` and
+    /// `size`.
+    fn start(replay: &Replay, (cursor, size): Place, now: Instant) -> io::Result<Self> {
+        Ok(Self {
+            stream: connect_at_once(&replay.socket)?,
+            request: protocol::popup_again_request(&replay.popup_key, cursor, size, &replay.prefix),
+            sent: 0,
+            reply: Vec::new(),
+            header: None,
+            deadline: now + REPLAY_TIMEOUT,
+        })
+    }
+
+    fn events(&self) -> i16 {
+        if self.sent < self.request.len() {
+            POLLOUT
+        } else {
+            POLLIN
+        }
+    }
+
+    /// Goes on with the exchange as far as it can without waiting. `None`
+    /// while it is not over; then the engine's frame, or `None` for an
+    /// engine with no popup for the request: nothing remembered, or
+    /// remembered for other text.
+    fn advance(&mut self, now: Instant) -> Option<io::Result<Option<EngineFrame>>> {
+        match self.exchange() {
+            Ok(None) if now >= self.deadline => Some(Err(io::ErrorKind::TimedOut.into())),
+            Ok(None) => None,
+            Ok(Some(answer)) => Some(Ok(answer)),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn exchange(&mut self) -> io::Result<Option<Option<EngineFrame>>> {
+        let unfinished = |err: &io::Error| {
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+        };
+        while self.sent < self.request.len() {
+            match self.stream.write(&self.request[self.sent..]) {
+                Ok(n) => self.sent += n,
+                Err(err) if unfinished(&err) => return Ok(None),
+                Err(err) => return Err(err),
             }
         }
-        if let Some((header, start)) = header
-            && reply.len() >= start + header.tty_len
-        {
-            reply.truncate(start + header.tty_len);
-            reply.drain(..start);
-            return Ok(Some(EngineFrame {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    self.reply.extend(&chunk[..n]);
+                    if let Some(answer) = self.answer() {
+                        return Ok(Some(answer));
+                    }
+                }
+                Err(err) if unfinished(&err) => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// The answer, once the reply holds all of it.
+    fn answer(&mut self) -> Option<Option<EngineFrame>> {
+        if self.header.is_none() {
+            match self.reply.iter().position(|&byte| byte == b'\n') {
+                Some(end) => {
+                    match TextOkHeader::parse(&String::from_utf8_lossy(&self.reply[..end])) {
+                        Some(parsed) if parsed.tty_len <= MAX_FRAME => {
+                            self.header = Some((parsed, end + 1));
+                        }
+                        _ => return Some(None),
+                    }
+                }
+                None if self.reply.len() > MAX_HEADER => return Some(None),
+                None => return None,
+            }
+        }
+        let (header, start) = self.header?;
+        let end = start + header.tty_len;
+        (self.reply.len() >= end).then(|| {
+            Some(EngineFrame {
                 row: header.popup_row,
                 height: header.popup_height,
                 cursor_row: header.cursor_row,
-                bytes: reply,
-            }));
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        stream.set_read_timeout(Some(left))?;
-        match stream.read(&mut chunk)? {
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            n => reply.extend(&chunk[..n]),
-        }
+                bytes: self.reply[start..end].to_vec(),
+            })
+        })
     }
 }
 
@@ -351,6 +396,8 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
     // proxy starts. Ask where it is before anything is drawn.
     to_terminal.write_all(&overlay.ask_cursor(Instant::now()))?;
     let mut exited = None;
+    // A request for the popup again that the engine has yet to answer.
+    let mut asking: Option<Asking> = None;
 
     let result: io::Result<Ended> = (|| {
         loop {
@@ -372,18 +419,38 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 waiting(&resized.reader, POLLIN),
                 waiting(&child_changed.reader, POLLIN),
                 waiting(&stopped.reader, POLLIN),
+                // poll(2) passes over a negative descriptor.
+                asking.as_ref().map_or(
+                    pollfd {
+                        fd: -1,
+                        events: 0,
+                        revents: 0,
+                    },
+                    |asking| waiting(&asking.stream, asking.events()),
+                ),
             ];
+            let now = Instant::now();
             let timeout = [
                 overlay
                     .next_deadline()
-                    .map(|at| at.saturating_duration_since(Instant::now())),
+                    .map(|at| at.saturating_duration_since(now)),
+                asking
+                    .as_ref()
+                    .map(|asking| asking.deadline.saturating_duration_since(now)),
                 herdr.as_ref().map(Herdr::wait),
             ]
             .into_iter()
             .flatten()
             .min();
             poll(&mut fds, timeout)?;
-            let [shell_fd, terminal_fd, resized_fd, child_fd, stopped_fd] = fds;
+            let [
+                shell_fd,
+                terminal_fd,
+                resized_fd,
+                child_fd,
+                stopped_fd,
+                asking_fd,
+            ] = fds;
 
             if stopped_fd.revents != 0 {
                 return Ok(Ended::Stopped);
@@ -481,14 +548,29 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 log.event(|| news, &overlay);
             }
 
-            if let Some((request, (cursor, size))) = overlay.replay_wanted(Instant::now()) {
-                let event = match replay(&request, cursor, size) {
+            if let Some(request) = &mut asking
+                && (asking_fd.revents != 0 || Instant::now() >= request.deadline)
+                && let Some(answer) = request.advance(Instant::now())
+            {
+                asking = None;
+                let event = match answer {
                     Ok(Some(frame)) => {
                         to_terminal.write_all(&overlay.on_replayed(frame, Instant::now()))?;
-                        "asked the engine again"
+                        "the engine answered"
                     }
-                    Ok(None) => "asked the engine again: no popup",
-                    Err(_) => "asked the engine again: no answer",
+                    Ok(None) => "the engine answered: no popup",
+                    Err(_) => "the engine did not answer",
+                };
+                log.event(|| event.into(), &overlay);
+            }
+
+            // A request for where the line is now takes the place of one
+            // still on its way.
+            if let Some((request, place)) = overlay.replay_wanted(Instant::now()) {
+                asking = Asking::start(&request, place, Instant::now()).ok();
+                let event = match asking {
+                    Some(_) => "asked the engine again",
+                    None => "asked the engine again: no connection",
                 };
                 log.event(|| event.into(), &overlay);
             }
@@ -533,4 +615,112 @@ enum Ended {
 fn write_done_file(path: &Path, code: i32) -> io::Result<()> {
     let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
     file.write_all(format!("{code}\n").as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    const PLACE: Place = ((5, 2), (24, 80));
+
+    fn replay_at(socket: &Path) -> Replay {
+        Replay {
+            socket: socket.to_path_buf(),
+            popup_key: "77".to_string(),
+            prefix: b"gi".to_vec(),
+        }
+    }
+
+    /// Goes on with the exchange until it is over, waiting as the loop does.
+    fn finish(asking: &mut Asking) -> io::Result<Option<EngineFrame>> {
+        loop {
+            let mut fds = [waiting(&asking.stream, asking.events())];
+            let left = asking.deadline.saturating_duration_since(Instant::now());
+            poll(&mut fds, Some(left))?;
+            if let Some(answer) = asking.advance(Instant::now()) {
+                return answer;
+            }
+        }
+    }
+
+    #[test]
+    fn an_engine_that_does_not_answer_holds_nothing_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        // It takes the connection, but never reads or answers.
+        let _engine = UnixListener::bind(&socket).unwrap();
+        let now = Instant::now();
+        let mut asking = Asking::start(&replay_at(&socket), PLACE, now).unwrap();
+        assert!(asking.advance(now).is_none());
+        assert!(
+            now.elapsed() < Duration::from_millis(100),
+            "{:?}",
+            now.elapsed()
+        );
+        match asking.advance(now + REPLAY_TIMEOUT) {
+            Some(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::TimedOut),
+            other => panic!("not over at its deadline: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_engines_answer_is_read_however_it_is_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let popup: &[u8] = b"[git]\x1b[1;5H";
+        let header = format!(
+            "OK popup_row=6 popup_height=1 cursor_row=5 tty_len={}\n",
+            popup.len()
+        );
+        // A frame in pieces, an engine with nothing for the text, and one that
+        // hangs up halfway.
+        let replies: Vec<Vec<Vec<u8>>> = vec![
+            vec![
+                header.as_bytes()[..10].to_vec(),
+                header.as_bytes()[10..].to_vec(),
+                popup[..3].to_vec(),
+                popup[3..].to_vec(),
+            ],
+            vec![b"EMPTY\n".to_vec()],
+            vec![header.as_bytes()[..10].to_vec()],
+        ];
+        let engine = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"END\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                requests.push(request);
+                for part in reply {
+                    stream.write_all(&part).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            requests
+        });
+        let replay = replay_at(&socket);
+        let ask = || finish(&mut Asking::start(&replay, PLACE, Instant::now()).unwrap());
+        let frame = ask().unwrap().expect("a frame");
+        assert_eq!(
+            (
+                frame.row,
+                frame.height,
+                frame.cursor_row,
+                frame.bytes.as_slice()
+            ),
+            (6, 1, 5, popup)
+        );
+        assert!(ask().unwrap().is_none());
+        assert_eq!(ask().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        let expected = protocol::popup_again_request("77", PLACE.0, PLACE.1, b"gi");
+        for request in engine.join().unwrap() {
+            assert_eq!(request, expected);
+        }
+    }
 }

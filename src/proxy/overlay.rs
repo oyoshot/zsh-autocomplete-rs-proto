@@ -963,6 +963,14 @@ impl Overlay {
             && self.replayed_at != Some((self.mirror.cursor(), self.mirror.size()))
     }
 
+    /// The request is about the line only while the screen shows its text.
+    fn shows_text_of(&self, replay: &Replay) -> bool {
+        self.mirror
+            .text_before_cursor()
+            .as_bytes()
+            .ends_with(&replay.prefix)
+    }
+
     /// The request to send the engine again, with the cursor and the size to
     /// send it for, once the shell has been quiet for a moment: a frame goes
     /// when the line moves, and the shell may be in the middle of moving it.
@@ -975,14 +983,8 @@ impl Overlay {
         let replay = self.wanted.clone()?;
         let (cursor, size) = (self.mirror.cursor(), self.mirror.size());
         self.replayed_at = Some((cursor, size));
-        // The request is about the line only while the screen shows its
-        // text. Otherwise the line has changed and the adapter will say so.
-        if !self
-            .mirror
-            .text_before_cursor()
-            .as_bytes()
-            .ends_with(&replay.prefix)
-        {
+        // Otherwise the line has changed and the adapter will say so.
+        if !self.shows_text_of(&replay) {
             self.outcome = "the screen no longer shows what the request was for";
             return None;
         }
@@ -991,10 +993,24 @@ impl Overlay {
         Some((replay, (cursor, size)))
     }
 
-    /// The engine answered the request `replay_wanted` returned. Returns
-    /// bytes for the terminal.
+    /// The engine answered the request `replay_wanted` last returned.
+    /// Returns bytes for the terminal. The answer comes while the shell goes
+    /// on: if the line has moved, the terminal changed or the adapter spoken
+    /// since the request, the frame is for a place the popup no longer
+    /// belongs at, and nothing is shown.
     pub fn on_replayed(&mut self, frame: EngineFrame, now: Instant) -> Vec<u8> {
         self.now = now;
+        // A frame the adapter hands over, or its taking the popup away,
+        // leaves no request or another one; the rest is the place and text.
+        let still_wanted = self.replayed_at == Some((self.mirror.cursor(), self.mirror.size()))
+            && self
+                .wanted
+                .as_ref()
+                .is_some_and(|replay| self.shows_text_of(replay));
+        if !still_wanted {
+            self.outcome = "the engine answered for a place the line has left";
+            return Vec::new();
+        }
         let mut out = Vec::new();
         self.take_frame(frame, None, &mut out);
         out.extend(self.redraw());
@@ -1548,6 +1564,53 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_that_comes_after_the_line_has_moved_is_not_shown() {
+        // The popup was handed over for the first row, and the request is
+        // sent again for the line on the second.
+        let asked = |s: &mut Session| {
+            s.shell_writes(b"P> g");
+            s.shell_writes(&requested("g", 0));
+            s.shell_writes(b"\x1b[H\x1b[2J\r\nP> g");
+            s.replay_wanted().expect("a request to send");
+        };
+        let answer = || engine_frame(2, 1, b"\x1b[3;4H[git]\x1b[2;5H");
+        // What happens between the request and its answer.
+        type Meanwhile = (&'static str, fn(&mut Session));
+        let cases: [Meanwhile; 5] = [
+            ("the line moves up", |s| {
+                s.shell_writes(b"\x1b[H\x1b[2JP> g")
+            }),
+            ("the terminal is resized", |s| {
+                let out = s.overlay.on_resize(9, 30, s.now);
+                s.terminal.process(&out);
+            }),
+            ("the line has other text", |s| s.shell_writes(b"\x08h")),
+            ("the adapter hands another frame", |s| {
+                s.shell_writes(&requested("g", 1))
+            }),
+            ("the adapter takes the popup away", |s| {
+                s.shell_writes(&report(b"clear"))
+            }),
+        ];
+        for (what, meanwhile) in cases {
+            let mut s = Session::new(8, 30);
+            asked(&mut s);
+            meanwhile(&mut s);
+            let shown_before = s.screen();
+            let out = s.overlay.on_replayed(answer(), s.now);
+            assert!(out.is_empty(), "{what}: {out:?}");
+            assert_eq!(s.screen(), shown_before, "{what}");
+        }
+        // Nothing in between, however long it took: it is shown.
+        let mut s = Session::new(8, 30);
+        asked(&mut s);
+        s.wait(Duration::from_millis(500));
+        let out = s.overlay.on_replayed(answer(), s.now);
+        s.terminal.process(&out);
+        assert_eq!(s.screen(), "\nP> g\n   [git]");
+    }
+
+    #[test]
     fn a_request_sent_again_is_for_the_column_the_adapter_asked_for() {
         let mut s = Session::new(8, 30);
         // The adapter asks before the shell has drawn the key.
@@ -1906,6 +1969,9 @@ mod tests {
         shell_signal_due: Option<(u16, u16)>,
         /// The terminal's answers on their way, and when each arrives.
         answers_due: std::collections::VecDeque<(Instant, Vec<u8>)>,
+        /// The engine's answer to the proxy's last request, and when it
+        /// arrives. The proxy drops one still on its way when it asks again.
+        engine_due: Option<(Instant, Option<EngineFrame>)>,
         trace: Vec<String>,
     }
 
@@ -1928,6 +1994,7 @@ mod tests {
                 proxy_signal_by: None,
                 shell_signal_due: None,
                 answers_due: Default::default(),
+                engine_due: None,
                 trace: Vec::new(),
             };
             let query = sim.overlay.ask_cursor(now);
@@ -2159,6 +2226,7 @@ mod tests {
                     Some(until),
                     self.proxy_signal_by,
                     self.answers_due.front().map(|&(at, _)| at),
+                    self.engine_due.as_ref().map(|&(at, _)| at),
                     self.overlay.next_deadline(),
                 ]
                 .into_iter()
@@ -2176,19 +2244,32 @@ mod tests {
                 {
                     self.answer();
                 }
+                if self
+                    .engine_due
+                    .as_ref()
+                    .is_some_and(|&(at, _)| at <= self.now)
+                {
+                    self.engine_answers();
+                }
                 let tick = self.overlay.on_tick(self.now);
                 self.terminal_gets(&tick.output.terminal);
                 assert!(tick.output.shell.is_empty(), "an answer reached the shell");
                 if let Some((_, (cursor, size))) = self.overlay.replay_wanted(self.now) {
                     self.trace.push("the engine is asked again".into());
-                    if let Some(frame) = Self::engine(cursor, size) {
-                        let out = self.overlay.on_replayed(frame, self.now);
-                        self.terminal_gets(&out);
-                    }
+                    let late = Duration::from_millis(self.pick_of(&[0, 5, 50, 300]));
+                    self.engine_due = Some((self.now + late, Self::engine(cursor, size)));
                 }
                 if self.now >= until {
                     break;
                 }
+            }
+        }
+
+        fn engine_answers(&mut self) {
+            self.trace.push("the engine answers".into());
+            if let Some((_, Some(frame))) = self.engine_due.take() {
+                let out = self.overlay.on_replayed(frame, self.now);
+                self.terminal_gets(&out);
             }
         }
 
@@ -2197,6 +2278,9 @@ mod tests {
             for _ in 0..8 {
                 if self.proxy_signal_by.is_some() {
                     self.signal_proxy();
+                }
+                if self.engine_due.is_some() {
+                    self.engine_answers();
                 }
                 if self.shell_signal_due.is_some() {
                     self.signal_shell();

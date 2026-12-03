@@ -58,7 +58,10 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
   that clears the screen), it waits until the shell has been quiet for 30 ms,
   checks that the screen still shows the text the popup was for, and asks the
   daemon for the popup again at the new place. No widget runs in the shell. A
-  daemon that does not take the connection at once is not waited for.
+  daemon that does not take the connection at once is not waited for. Keys
+  and the shell's output pass while the daemon renders, for up to a second;
+  an answer that comes after the line has moved, the terminal has changed or
+  the adapter has reported is not shown.
 - What the shell writes after a frame's start mark is held until its end mark.
   An end mark that has not come after a second, or after more than a frame can
   be, never will: the adapter was cut off. What was held then goes to the
