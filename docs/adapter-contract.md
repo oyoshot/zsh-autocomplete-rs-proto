@@ -149,14 +149,15 @@ path keeps behavior, not speed.
 
 [`proxy.md`](proxy.md) describes a process that runs the shell on a
 pseudo-terminal of its own and shows the popup itself (issue #246). Under it
-the adapter gathers and asks the daemon as above, but writes nothing to the
-terminal. It reports to the proxy by escape sequences in the shell's output,
-which the proxy takes out of the stream; "How the adapter is heard" there
-gives their form.
+the adapter gathers and asks the daemon as above, but nothing it writes
+reaches the terminal as it is. It reports to the proxy by escape sequences in
+the shell's output, which the proxy takes out of the stream, and the daemon
+puts a frame between two such reports; "How the adapter is heard" there gives
+their form.
 
 | Part of the contract | Without the proxy | Under the proxy |
 |---|---|---|
-| Draw | Write the given bytes | Write them between a `frame-begin` and a `frame-end` report. The first says where the popup is, how far the engine scrolled, the terminal size it was rendered for, and how to ask the daemon for it again |
+| Draw | Write the given bytes | Write the given bytes. The request names the proxy's key (`proxy_key=`), and the engine has put the frame between a `frame-begin` and a `frame-end` report. The first says where the popup is, how far the engine scrolled, the terminal size it was rendered for, and how to ask the daemon for it again. A daemon that does not name `proxy_frame=1` in its handshake is not asked, and there is no popup |
 | Clear | Remove the popup | Report `clear` |
 | Terminal cursor position | Asked of the terminal | Asked of the proxy (`cursor?`), which answers from its model of the screen |
 | Tab | The picker is told where the popup is, so that it can take it away | Report `clear`; the picker then draws on the terminal itself |

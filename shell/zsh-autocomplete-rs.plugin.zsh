@@ -53,13 +53,14 @@ typeset -g _zacrs_popup_visible=0
 # Experimental (issue #246): under `zsh-autocomplete-rs proxy` the popup is
 # shown by the proxy, which sees what the shell draws and when the terminal
 # is resized. The adapter then reports to it through an escape sequence in the
-# shell's own output and draws nothing itself.
+# shell's own output and draws nothing itself. The daemon, given the proxy's
+# key, puts a popup between such reports, and the adapter passes it on.
 # ZACRS_PROXY names the terminal the proxy made. A shell that inherits it on
 # another terminal has no proxy listening and works as usual. The reports
 # carry ZACRS_PROXY_KEY, so that the proxy can tell them from what a program
 # prints.
 typeset -gi _zacrs_proxy=0
-typeset -g _zacrs_proxy_mark="" _zacrs_proxy_request=""
+typeset -g _zacrs_proxy_mark=""
 if [[ -n "${ZACRS_PROXY:-}" && -n "${ZACRS_PROXY_KEY:-}" && "$ZACRS_PROXY" == "${TTY:-}" ]]; then
     _zacrs_proxy=1
     _zacrs_proxy_mark=$'\e]59269672;'"$ZACRS_PROXY_KEY;"
@@ -79,6 +80,8 @@ typeset -gi _zacrs_daemon_filesystem=0
 typeset -gi _zacrs_daemon_snapshot=0
 # The daemon last asked understands abbreviation requests (edit_context=2).
 typeset -gi _zacrs_daemon_edit=0
+# The daemon last asked hands a popup over to the proxy (proxy_frame=1).
+typeset -gi _zacrs_daemon_proxy_frame=0
 # The fields _zacrs_current_context_key last recorded.
 typeset -ga _zacrs_snapshot=()
 typeset -g _zacrs_snapshot_frame=""
@@ -261,6 +264,7 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         _zacrs_daemon_filesystem=0
         _zacrs_daemon_snapshot=0
         _zacrs_daemon_edit=0
+        _zacrs_daemon_proxy_frame=0
         _zacrs_daemon_next_retry=$(( SECONDS + 1 ))
     }
 
@@ -270,8 +274,10 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         _zacrs_daemon_filesystem=0
         _zacrs_daemon_snapshot=0
         _zacrs_daemon_edit=0
+        _zacrs_daemon_proxy_frame=0
         [[ " $1 " == *' filesystem=2 '* ]] && _zacrs_daemon_filesystem=1
         [[ " $1 " == *' snapshot=1 '* ]] && _zacrs_daemon_snapshot=1
+        [[ " $1 " == *' proxy_frame=1 '* ]] && _zacrs_daemon_proxy_frame=1
         [[ "$1" == OK* && " $1 " == *' edit_context=2 '* ]] && _zacrs_daemon_edit=1
         return 0
     }
@@ -433,12 +439,14 @@ _zacrs_send_render_header() {
 # from a cache-only request, for which cache-first passes 0.
 # On OK        (return 0): _zacrs_send_render_fd holds open fd; caller must sysread + close.
 # On EMPTY or a candidate set over the limit (return 1): fd already closed; no popup.
+# Also 1 under the proxy with a daemon that cannot hand a popup over to it.
 # On CACHE_MISS (return 3): fd already closed; caller should collect candidates and retry.
 # On transport failure or an unsupported filter (return 2): caller can use the subprocess.
 _zacrs_daemon_send_render() {
     local REPLY
     local _cr="$1" _cc="$2" _pfx="$3" _cands="$4" _sel="${5:-}" _ctx_key="${6:-}" _cmd_pos="${7:-0}" _cands_present="${8:-0}" _command_context="${9:-}"
     [[ "$_pfx" != *[$'\r\n']* ]] || return 2
+    (( _zacrs_proxy && ! _zacrs_daemon_proxy_frame )) && return 1
     local fd
     if ! zsocket "$_zacrs_socket_path" 2>/dev/null; then
         (( ${+functions[_zacrs_mark_daemon_unavailable]} )) && _zacrs_mark_daemon_unavailable
@@ -454,16 +462,7 @@ _zacrs_daemon_send_render() {
     (( _cands_present )) && render_cmd+=" candidates_present=1"
     render_cmd+=" popup_key=$$"
     [[ -n "$_sel" ]] && render_cmd+=" selected=$_sel"
-    # What the proxy needs to ask the daemon for this popup again, when the
-    # line moves or the terminal changes size: where the daemon is, the key
-    # it keeps the popup under, and the text it is for. A report ends at a
-    # control character, so text with one is not sent, and the popup comes
-    # back with the next key instead.
-    if (( _zacrs_proxy )); then
-        _zacrs_proxy_request=''
-        [[ "$_zacrs_socket_path$_pfx" == *[[:cntrl:]]* ]] ||
-            _zacrs_proxy_request=$'\x1f'"$_zacrs_socket_path"$'\x1f'"$$"$'\x1f'"$_pfx"
-    fi
+    (( _zacrs_proxy )) && render_cmd+=" proxy_key=$ZACRS_PROXY_KEY"
     local flag
     local -a reply
     if (( _cands_present && _zacrs_filesystem_requested )); then
@@ -544,18 +543,13 @@ _zacrs_daemon_draw_atomic() {
         _da_buf+=$_da_chunk
         (( _da_left -= _da_count ))
     done
-    local _da_scrolled=$(( _da_cursor_row - _zacrs_parsed_cursor_row ))
     if (( _zacrs_proxy )); then
-        # Hand the frame over between two marks. The first says where it is,
-        # how far the engine scrolled to make room, the terminal size it was
-        # rendered for, and how to ask again.
-        (( _da_scrolled > 0 )) || _da_scrolled=0
-        printf '%sframe-begin;%d;%d;%d;%d;%d%s\a%s%sframe-end\a' "$_zacrs_proxy_mark" \
-            $_zacrs_parsed_popup_row $_zacrs_parsed_popup_height $_da_scrolled $LINES $COLUMNS \
-            "$_zacrs_proxy_request" "$_da_buf" "$_zacrs_proxy_mark" > /dev/tty
+        # The daemon put the frame between the reports the proxy takes it by.
+        printf '%s' "$_da_buf" > /dev/tty
         _zacrs_commit_render_header
         return 0
     fi
+    local _da_scrolled=$(( _da_cursor_row - _zacrs_parsed_cursor_row ))
     # The cursor moves up with the rows the frame scrolls.
     _da_buf+=$'\e8'
     (( _da_scrolled > 0 )) && _da_buf+=$'\e['"$_da_scrolled"'A'

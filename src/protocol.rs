@@ -67,6 +67,9 @@ pub struct TextRenderRequest {
     /// Asks for the popup `popup_key` last showed, at another cursor or
     /// size. Sent without candidates and without a word position.
     pub popup_again: bool,
+    /// The key of the proxy the shell runs under (docs/proxy.md). With it,
+    /// a rendered frame comes between the reports the proxy takes it by.
+    pub proxy_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,6 +628,7 @@ impl TextRequest {
                 let mut command_context = None;
                 let mut candidates_present = false;
                 let mut popup_again = false;
+                let mut proxy_key = None;
                 for token in rest {
                     if let Some(value) = token.strip_prefix("selected=") {
                         selected = value.parse().ok();
@@ -641,6 +645,14 @@ impl TextRequest {
                         candidates_present = value == "1";
                     } else if *token == POPUP_AGAIN {
                         popup_again = true;
+                    } else if let Some(value) = token.strip_prefix("proxy_key=") {
+                        // It goes into the reports around the frame, which
+                        // end at a control character and part at `;`. The
+                        // frame must not go out without them.
+                        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                            return None;
+                        }
+                        proxy_key = Some(value.to_string());
                     }
                 }
                 Some(Self::Render(TextRenderRequest {
@@ -658,6 +670,7 @@ impl TextRequest {
                     command_context,
                     candidates_present,
                     popup_again,
+                    proxy_key,
                 }))
             }
             [
@@ -1154,14 +1167,23 @@ impl TextOkHeader {
             tty_len: tty_len?,
         })
     }
+
+    /// The header [`write_text_ok`] writes for `metadata` and `tty_len`.
+    pub fn of(metadata: &str, tty_len: usize) -> Option<Self> {
+        Self::parse(&text_ok_line(metadata, tty_len))
+    }
+}
+
+fn text_ok_line(metadata: &str, tty_len: usize) -> String {
+    if metadata.is_empty() {
+        format!("OK tty_len={tty_len}")
+    } else {
+        format!("OK {metadata} tty_len={tty_len}")
+    }
 }
 
 pub fn write_text_ok(writer: &mut impl Write, metadata: &str, tty_len: usize) -> io::Result<()> {
-    if metadata.is_empty() {
-        writeln!(writer, "OK tty_len={tty_len}")
-    } else {
-        writeln!(writer, "OK {metadata} tty_len={tty_len}")
-    }
+    writeln!(writer, "{}", text_ok_line(metadata, tty_len))
 }
 
 pub fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
@@ -1699,6 +1721,28 @@ mod tests {
         assert_eq!(render.popup_key.as_deref(), Some("77"));
         assert_eq!((render.cursor_row, render.cursor_col), (5, 2));
         assert_eq!((render.term_rows, render.term_cols), (24, 80));
+    }
+
+    #[test]
+    fn a_render_request_names_the_proxy_the_frame_is_handed_to() {
+        let proxy_key = |header: &str| match TextRequest::parse_header(header) {
+            Some(TextRequest::Render(render)) => Some(render.proxy_key),
+            _ => None,
+        };
+        assert_eq!(
+            proxy_key("render 5 2 80 24 popup_key=77 proxy_key=0a1b"),
+            Some(Some("0a1b".to_string()))
+        );
+        assert_eq!(proxy_key("render 5 2 80 24 popup_key=77"), Some(None));
+        // The reports around the frame could not carry it, and the frame
+        // must not go out without them.
+        for header in [
+            "render 5 2 80 24 proxy_key=",
+            "render 5 2 80 24 proxy_key=a;b",
+            "render 5 2 80 24 proxy_key=a\x07",
+        ] {
+            assert_eq!(proxy_key(header), None, "{header:?}");
+        }
     }
 
     #[test]
@@ -2299,6 +2343,7 @@ mod tests {
                 command_context: None,
                 candidates_present: true,
                 popup_again: false,
+                proxy_key: None,
             })
         );
     }

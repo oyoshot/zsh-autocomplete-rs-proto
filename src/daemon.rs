@@ -14,8 +14,9 @@ use crate::handoff::compute_reuse_token;
 use crate::input::{self, Action};
 use crate::protocol::{
     self, Request, Response, TextClearRequest, TextCompleteRequest, TextCompleteResult,
-    TextFrameHeader, TextRenderRequest, TextRequest, TextSessionRequest,
+    TextFrameHeader, TextOkHeader, TextRenderRequest, TextRequest, TextSessionRequest,
 };
+use crate::proxy::overlay::{EngineFrame, Handover, Replay};
 use crate::ui;
 use tracing::{debug, error, info, info_span, warn};
 use tracing_subscriber::EnvFilter;
@@ -817,6 +818,7 @@ impl DaemonServer {
                 command_context,
                 candidates_present,
                 popup_again,
+                proxy_key,
             }) => {
                 let snapshot = match read_snapshot(reader, &mut writer, snapshot) {
                     Ok(snapshot) => snapshot,
@@ -843,6 +845,16 @@ impl DaemonServer {
                         Ok(v) => v,
                         Err(()) => return false,
                     };
+                let handover = proxy_key.map(|key| Handover {
+                    key,
+                    asked_row: cursor_row,
+                    size: (term_rows, term_cols),
+                    replay: popup_key.clone().map(|popup_key| Replay {
+                        socket: self.socket_path.clone(),
+                        popup_key,
+                        prefix: prefix.clone().into_bytes(),
+                    }),
+                });
                 let context_key =
                     snapshot_cache_key(snapshot.as_ref(), context_key, &prefix, candidates_present);
 
@@ -897,9 +909,7 @@ impl DaemonServer {
                                     shown_with.clone(),
                                 );
                             }
-                            let meta = metadata.unwrap_or_default();
-                            let _ = protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
-                            let _ = writer.write_all(&tty_bytes);
+                            write_rendered(&mut writer, tty_bytes, metadata, handover.as_ref());
                             let _ = writer.flush();
                         }
                         Response::Empty => {
@@ -947,9 +957,7 @@ impl DaemonServer {
                             tty_bytes,
                             metadata,
                         } => {
-                            let meta = metadata.unwrap_or_default();
-                            let _ = protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
-                            let _ = writer.write_all(&tty_bytes);
+                            write_rendered(&mut writer, tty_bytes, metadata, handover.as_ref());
                         }
                         Response::Empty => {
                             let _ = writeln!(writer, "EMPTY");
@@ -1008,13 +1016,12 @@ impl DaemonServer {
                                             shown_with.clone(),
                                         );
                                     }
-                                    let meta = metadata.unwrap_or_default();
-                                    let _ = protocol::write_text_ok(
+                                    write_rendered(
                                         &mut writer,
-                                        &meta,
-                                        tty_bytes.len(),
+                                        tty_bytes,
+                                        metadata,
+                                        handover.as_ref(),
                                     );
-                                    let _ = writer.write_all(&tty_bytes);
                                     let _ = writer.flush();
                                 }
                                 Response::Empty => {
@@ -1090,9 +1097,7 @@ impl DaemonServer {
                                 shown_with.clone(),
                             );
                         }
-                        let meta = metadata.unwrap_or_default();
-                        let _ = protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
-                        let _ = writer.write_all(&tty_bytes);
+                        write_rendered(&mut writer, tty_bytes, metadata, handover.as_ref());
                         let _ = writer.flush();
                     }
                     Response::Empty => {
@@ -1347,7 +1352,7 @@ impl DaemonServer {
                 self.maybe_reload_config();
                 let _ = writeln!(
                     writer,
-                    "OK enter_expansion={} edit_context=2 filesystem=2 snapshot=1 space_expansion={}",
+                    "OK enter_expansion={} edit_context=2 filesystem=2 proxy_frame=1 snapshot=1 space_expansion={}",
                     u8::from(self.config.expand_abbreviation_on_enter),
                     u8::from(self.config.expand_abbreviation_on_space)
                 );
@@ -1986,6 +1991,32 @@ impl DaemonServer {
 
 const SESSION_TIMED_OUT: &str = "ERROR session timed out";
 
+/// Writes the reply for a rendered popup. For a shell under the proxy, the
+/// frame goes between the reports the proxy takes it by, and its length
+/// counts them.
+fn write_rendered<W: Write>(
+    writer: &mut W,
+    tty_bytes: Vec<u8>,
+    metadata: Option<String>,
+    handover: Option<&Handover>,
+) {
+    let meta = metadata.unwrap_or_default();
+    let tty_bytes = match handover {
+        None => tty_bytes,
+        Some(handover) => match TextOkHeader::of(&meta, tty_bytes.len()) {
+            Some(header) => handover.frame(EngineFrame::new(&header, tty_bytes)),
+            // The proxy places a frame by where it is. Without that, the
+            // frame would reach the terminal as the shell's own output.
+            None => {
+                let _ = writeln!(writer, "EMPTY");
+                return;
+            }
+        },
+    };
+    let _ = protocol::write_text_ok(writer, &meta, tty_bytes.len());
+    let _ = writer.write_all(&tty_bytes);
+}
+
 /// The last line of a popup session that ends without a result: a request
 /// could not be read, or a frame could not be made. Every request gets a
 /// reply line, and so does the wait for one. A client that is gone does not
@@ -2253,7 +2284,8 @@ mod tests {
     };
     use crate::config::Config;
     use crate::fuzzy::FuzzyMatcher;
-    use crate::protocol::{TextCompleteRequest, TextCompleteResult, TextFrameHeader};
+    use crate::protocol::{TextCompleteRequest, TextCompleteResult, TextFrameHeader, TextOkHeader};
+    use crate::proxy::overlay::{EngineFrame, Handover, Replay};
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Cursor, Read, Write};
     use std::net::Shutdown;
@@ -5387,6 +5419,58 @@ mod tests {
             let output = again(&mut server, header, prefix);
             assert_eq!(first_line(&output), "EMPTY", "{header} {prefix}");
         }
+    }
+
+    #[test]
+    fn handle_text_render_hands_the_frame_over_to_the_proxy_it_names() {
+        let mut server = test_server();
+        let tsv = "git\tcommand\tcommand\ngist\tcommand\tcommand\n";
+        server.store_cached_tsv("ctx-1", "gi".to_string(), tsv.to_string(), Arc::default());
+        let without_length = |header: &str| header.split(" tty_len=").next().unwrap().to_string();
+        // With candidates, and from the cache.
+        for (header, candidates) in [
+            (
+                "render 5 2 40 12 popup_key=77 command_position=1",
+                Some(tsv),
+            ),
+            (
+                "render 5 2 40 12 context_key=ctx-1 popup_key=77 command_position=1",
+                None,
+            ),
+        ] {
+            let plain = run_text_request(&mut server, text_request_input(header, "gi", candidates));
+            let (plain_header, plain_tty) = read_text_ok(&plain);
+            let handed = run_text_request(
+                &mut server,
+                text_request_input(&format!("{header} proxy_key=k3y"), "gi", candidates),
+            );
+            let (handed_header, handed_tty) = read_text_ok(&handed);
+            let geometry = TextOkHeader::parse(&plain_header).unwrap();
+            let expected = Handover {
+                key: "k3y".to_string(),
+                asked_row: 5,
+                size: (12, 40),
+                replay: Some(Replay {
+                    socket: PathBuf::from("/tmp/zacrs-test.sock"),
+                    popup_key: "77".to_string(),
+                    prefix: b"gi".to_vec(),
+                }),
+            }
+            .frame(EngineFrame::new(&geometry, plain_tty.into_bytes()));
+            assert_eq!(handed_tty.as_bytes(), expected, "{header}");
+            // The same reply, but for the length.
+            assert_eq!(
+                without_length(&handed_header),
+                without_length(&plain_header)
+            );
+        }
+
+        // A popup shown again for the proxy goes to it as before.
+        let again = run_text_request(
+            &mut server,
+            text_request_input("render 3 2 40 12 popup_key=77 popup_again=1", "gi", None),
+        );
+        assert!(!read_text_ok(&again).1.contains("frame-begin"));
     }
 
     #[test]

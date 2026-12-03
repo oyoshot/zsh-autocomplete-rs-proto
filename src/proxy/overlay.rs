@@ -5,17 +5,19 @@
 //! the mirror, so the mirror always holds what is underneath. Removing the
 //! popup is repainting those cells from the mirror.
 //!
-//! The adapter has the engine render the popup and hands the frame over
-//! between two reports. Each read from the shell becomes one write to the
-//! terminal: the popup removed, the shell's bytes, the popup drawn again if
-//! the line is still where the frame was placed for. The proxy writes bytes
+//! The adapter has the engine render the popup, which comes between two
+//! reports ([`Handover`]), and passes it on to the proxy. Each read from the
+//! shell becomes one write to the terminal: the popup removed, the shell's
+//! bytes, the popup drawn again if the line is still where the frame was
+//! placed for. The proxy writes bytes
 //! of its own only where the shell's stream is between sequences.
 //!
 //! What waits for time keeps its own deadline here. Every event comes with
 //! the time it happened at; the proxy wakes at [`Overlay::next_deadline`] and
 //! calls [`Overlay::on_tick`].
 
-use super::stream::{Scanner, Segment};
+use super::stream::{Scanner, Segment, report};
+use crate::protocol::TextOkHeader;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::num::NonZeroU16;
@@ -64,6 +66,18 @@ pub struct EngineFrame {
     pub height: u16,
     pub cursor_row: u16,
     pub bytes: Vec<u8>,
+}
+
+impl EngineFrame {
+    /// The frame of an engine's reply: its first line, and the bytes after.
+    pub fn new(header: &TextOkHeader, bytes: Vec<u8>) -> Self {
+        Self {
+            row: header.popup_row,
+            height: header.popup_height,
+            cursor_row: header.cursor_row,
+            bytes,
+        }
+    }
 }
 
 /// What a read from the shell or from the terminal turns into.
@@ -153,8 +167,7 @@ impl Replay {
         let socket = fields.next().filter(|socket| !socket.is_empty())?;
         let popup_key = std::str::from_utf8(fields.next()?).ok()?;
         let prefix = fields.next()?;
-        // The key becomes a word of a request line.
-        if popup_key.is_empty() || !popup_key.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        if !usable_popup_key(popup_key) {
             return None;
         }
         Some(Self {
@@ -162,6 +175,71 @@ impl Replay {
             popup_key: popup_key.to_string(),
             prefix: prefix.to_vec(),
         })
+    }
+
+    /// What [`Replay::parse`] reads. `None` for a request a report cannot
+    /// carry, as one ends at a control character; the popup then comes back
+    /// with the next key instead.
+    fn to_report(&self) -> Option<Vec<u8>> {
+        let socket = self.socket.as_os_str().as_bytes();
+        let carried = |text: &[u8]| {
+            std::str::from_utf8(text).is_ok_and(|text| !text.chars().any(char::is_control))
+        };
+        if socket.is_empty()
+            || !carried(socket)
+            || !carried(&self.prefix)
+            || !usable_popup_key(&self.popup_key)
+        {
+            return None;
+        }
+        let mut payload = socket.to_vec();
+        for field in [self.popup_key.as_bytes(), &self.prefix] {
+            payload.push(0x1f);
+            payload.extend_from_slice(field);
+        }
+        Some(payload)
+    }
+}
+
+/// Whether `key` can be a word of a request line, as a popup key becomes.
+fn usable_popup_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// How the engine hands a frame over to the proxy a shell runs under: between
+/// a `frame-begin` and a `frame-end` report with the proxy's key, which the
+/// adapter passes on as they are. See "How the adapter is heard" in
+/// `docs/proxy.md`.
+pub struct Handover {
+    /// The proxy's key.
+    pub key: String,
+    /// The cursor row the frame is rendered for.
+    pub asked_row: u16,
+    /// The terminal size it is rendered for, as (rows, columns).
+    pub size: (u16, u16),
+    /// How to ask the engine for the popup again, if it can.
+    pub replay: Option<Replay>,
+}
+
+impl Handover {
+    pub fn frame(&self, frame: EngineFrame) -> Vec<u8> {
+        let (rows, cols) = self.size;
+        // The engine scrolled the screen by as many rows as it moved the
+        // cursor up.
+        let scrolled = self.asked_row.saturating_sub(frame.cursor_row);
+        let mut begin = format!(
+            "frame-begin;{};{};{scrolled};{rows};{cols}",
+            frame.row, frame.height
+        )
+        .into_bytes();
+        if let Some(request) = self.replay.as_ref().and_then(Replay::to_report) {
+            begin.push(0x1f);
+            begin.extend(request);
+        }
+        let mut bytes = report(self.key.as_bytes(), &begin);
+        bytes.extend(frame.bytes);
+        bytes.extend(report(self.key.as_bytes(), b"frame-end"));
+        bytes
     }
 }
 
@@ -1214,6 +1292,70 @@ mod tests {
         assert_eq!(s.screen(), "three\nP> gi\n   [git]\n   [gist]");
         s.shell_writes(&report(b"clear"));
         s.assert_terminal_is_the_mirror();
+    }
+
+    #[test]
+    fn a_frame_the_engine_hands_over_is_shown_and_asked_for_again() {
+        let mut s = Session::new(4, 30);
+        s.shell_writes(b"one\r\ntwo\r\nthree\r\nP> g");
+        let replay = Replay {
+            socket: PathBuf::from("/run/zacrs.sock"),
+            popup_key: "77".to_string(),
+            prefix: b"g".to_vec(),
+        };
+        let handover = Handover {
+            key: String::from_utf8(KEY.to_vec()).unwrap(),
+            asked_row: 3,
+            size: (4, 30),
+            replay: Some(replay.clone()),
+        };
+        // The engine scrolled two rows to make room, and says the cursor is
+        // two rows up.
+        s.shell_writes(&handover.frame(EngineFrame {
+            row: 2,
+            height: 2,
+            cursor_row: 1,
+            bytes: b"\x1b[2S\x1b[3;4H[git]\x1b[4;4H[gist]\x1b[2;5H".to_vec(),
+        }));
+        assert_eq!(s.screen(), "three\nP> g\n   [git]\n   [gist]");
+        assert_eq!(s.overlay.mirror().contents(), "three\nP> g");
+        s.shell_writes(b"\x1b[H\x1b[2JP> g");
+        let (wanted, _) = s.replay_wanted().expect("a request to send");
+        assert_eq!(wanted, replay);
+    }
+
+    #[test]
+    fn a_request_goes_with_a_frame_only_if_a_report_can_carry_it() {
+        let replay = |socket: &str, popup_key: &str, prefix: &[u8]| Replay {
+            socket: PathBuf::from(socket),
+            popup_key: popup_key.to_string(),
+            prefix: prefix.to_vec(),
+        };
+        let fine = replay("/run/zacrs.sock", "77", "gi 日本".as_bytes());
+        assert_eq!(Replay::parse(&fine.to_report().unwrap()), Some(fine));
+        for unfit in [
+            replay("", "77", b"g"),
+            replay("/run/z\x07.sock", "77", b"g"),
+            replay("/run/zacrs.sock", "7-7", b"g"),
+            replay("/run/zacrs.sock", "77", b"g\x1b"),
+            replay("/run/zacrs.sock", "77", "g\u{9c}".as_bytes()),
+            replay("/run/zacrs.sock", "77", b"g\xff"),
+        ] {
+            assert_eq!(unfit.to_report(), None, "{unfit:?}");
+            // The frame still goes, without a request.
+            let mut s = Session::new(8, 30);
+            s.shell_writes(b"P> g");
+            let handover = Handover {
+                key: String::from_utf8(KEY.to_vec()).unwrap(),
+                asked_row: 0,
+                size: (8, 30),
+                replay: Some(unfit),
+            };
+            s.shell_writes(&handover.frame(engine_frame(1, 0, b"\x1b[2;4H[git]\x1b[1;5H")));
+            assert_eq!(s.screen(), "P> g\n   [git]");
+            s.shell_writes(b"\x1b[H\x1b[2JP> g");
+            assert!(s.replay_wanted().is_none());
+        }
     }
 
     #[test]

@@ -6,8 +6,9 @@ a process that sees everything the shell draws and hears of a resize itself.
 Nothing changes for a shell that is not started this way.
 
 Under the proxy the adapter still gathers candidates and has the daemon render
-the popup. It does not write to the terminal. It reports to the proxy, and the
-proxy shows the frame.
+the popup. It does not draw on the terminal. It reports to the proxy, and
+passes on the frame, which the daemon has put between two reports; the proxy
+shows it.
 
 ## Starting it from `.zshrc`
 
@@ -73,7 +74,8 @@ The proxy puts two variables in the shell's environment:
 | `ZACRS_PROXY_KEY` | A key made up for this run. |
 
 A report is an escape sequence in the shell's output, which the proxy takes out
-of the stream:
+of the stream. The daemon writes `frame-begin` and `frame-end` around a frame
+it renders, and the adapter passes them on; the adapter writes the others.
 
 ```text
 ESC ] 59269672 ; <key> ; <report> BEL
@@ -90,6 +92,12 @@ on to the terminal like any other.
 | `clear` | No popup belongs on the screen. |
 
 ## What the daemon is asked
+
+The adapter adds `proxy_key=<key>` to a render request, so that the daemon
+puts the frame between `frame-begin` and `frame-end` reports with that key.
+It asks this only of a daemon that names `proxy_frame=1` in its handshake.
+
+The proxy asks for a popup again with:
 
 ```text
 render <row> <column> <columns> <rows> popup_key=<key> popup_again=1
@@ -108,7 +116,9 @@ the new cursor and size with the options it was shown with, and only if
 - Started from `.zshrc`, every terminal has one shell more, which only waits.
 - No key is taken from the shell. The picker opened by Tab draws itself as
   before; the adapter tells the proxy to take the popup away first.
-- Without a daemon the adapter shows no automatic popup under the proxy.
+- Without a daemon the adapter shows no automatic popup under the proxy, nor
+  with one that does not name `proxy_frame=1` in its handshake, such as a
+  daemon that was running before an update.
 - If the daemon does not answer when asked again, there is no popup until the
   next key.
 - After a resize only the cursor's row in the model is put right. A terminal

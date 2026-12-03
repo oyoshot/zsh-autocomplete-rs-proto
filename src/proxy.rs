@@ -221,12 +221,7 @@ fn replay(
         {
             reply.truncate(start + header.tty_len);
             reply.drain(..start);
-            return Ok(Some(EngineFrame {
-                row: header.popup_row,
-                height: header.popup_height,
-                cursor_row: header.cursor_row,
-                bytes: reply,
-            }));
+            return Ok(Some(EngineFrame::new(&header, reply)));
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {

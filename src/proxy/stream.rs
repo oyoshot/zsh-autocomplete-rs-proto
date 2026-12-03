@@ -294,7 +294,6 @@ impl Scanner {
 }
 
 /// The bytes of a report with `key`, as the adapter writes one.
-#[cfg(test)]
 pub fn report(key: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut bytes = b"\x1b]".to_vec();
     bytes.extend_from_slice(REPORT_NUMBER);
