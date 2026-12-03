@@ -394,9 +394,10 @@ fn unfinished_report(input: &[u8]) -> usize {
 }
 
 /// Whether the engine is asked once more for the place a request went to, if
-/// it does not answer. Once only: a daemon that is silent is mostly stopped
-/// or starting again, and one that has started again has forgotten the
-/// popup, so asking more often would show nothing more.
+/// it does not answer. Once only: the wait gives a daemon busy with another
+/// shell time to be done, and one silent for longer is mostly stopped or
+/// starting again. One that has started again has forgotten the popup, so
+/// asking more often would show nothing more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Again {
     /// If it does not answer.
@@ -968,26 +969,35 @@ impl Overlay {
             .process(format!("{shift}\x1b[{};{}H", target_row + 1, now_col + 1).as_bytes());
     }
 
-    /// When to send `wanted` again while its popup is off the screen: once
-    /// the shell is quiet, for a place it has not been sent for, and for the
-    /// place it was sent for, only once its time to go once more has come.
+    /// When to send `wanted` again while a frame for it could be taken:
+    /// once the shell is quiet, for a place it has not been sent for, and
+    /// for the place it was sent for, only once its time to go once more has
+    /// come.
     fn replay_due(&self) -> Option<Instant> {
-        let off_screen = self.wanted.is_some()
-            && self.handed.is_none()
+        let quiet = self.quiet_since + REPLAY_QUIET;
+        let due = match self.again_here() {
+            None => quiet,
+            Some(Again::At(at)) => at.max(quiet),
+            Some(Again::Unused | Again::Used) => return None,
+        };
+        self.replay_possible().then_some(due)
+    }
+
+    /// Whether a frame from the engine for `wanted` could be taken now: its
+    /// popup is off the screen, the shell is between sequences, and the
+    /// screen shows the text it was for. Otherwise the line is changing, and
+    /// the adapter will say so if it has changed.
+    fn replay_possible(&self) -> bool {
+        self.handed.is_none()
             && self.incoming.is_none()
             && !self.holding
             && !self.repaint_due
             && self.scanner.at_boundary()
-            && !self.mirror.alternate_screen();
-        if !off_screen {
-            return None;
-        }
-        let quiet = self.quiet_since + REPLAY_QUIET;
-        match self.again_here() {
-            None => Some(quiet),
-            Some(Again::At(at)) => Some(at.max(quiet)),
-            Some(Again::Unused | Again::Used) => None,
-        }
+            && !self.mirror.alternate_screen()
+            && self
+                .wanted
+                .as_ref()
+                .is_some_and(|replay| self.shows_text_of(replay))
     }
 
     /// Whether the engine is asked once more where the line is now, if the
@@ -997,16 +1007,6 @@ impl Overlay {
         self.replayed_at
             .filter(|&(place, _)| place == here)
             .map(|(_, again)| again)
-    }
-
-    /// Whether the request last sent is for where the line is now, and the
-    /// screen still shows its text: an answer to it belongs there.
-    fn replay_still_wanted(&self) -> bool {
-        self.again_here().is_some()
-            && self
-                .wanted
-                .as_ref()
-                .is_some_and(|replay| self.shows_text_of(replay))
     }
 
     /// The request is about the line only while the screen shows its text.
@@ -1034,11 +1034,6 @@ impl Overlay {
             None => Again::Unused,
         };
         self.replayed_at = Some(((cursor, size), again));
-        // Otherwise the line has changed and the adapter will say so.
-        if !self.shows_text_of(&replay) {
-            self.outcome = "the screen no longer shows what the request was for";
-            return None;
-        }
         let column = (i32::from(cursor.1) + self.column_lead).clamp(0, i32::from(size.1) - 1);
         let cursor = (cursor.0, u16::try_from(column).unwrap_or(cursor.1));
         Some((replay, (cursor, size)))
@@ -1048,13 +1043,19 @@ impl Overlay {
     /// Returns bytes for the terminal. The answer comes while the shell goes
     /// on: if the line has moved, the terminal changed or the adapter spoken
     /// since the request, the frame is for a place the popup no longer
-    /// belongs at, and nothing is shown.
+    /// belongs at, and nothing is shown. If the shell is in the middle of
+    /// writing, nothing is shown either, and the request goes again once the
+    /// shell is quiet.
     pub fn on_replayed(&mut self, frame: EngineFrame, now: Instant) -> Vec<u8> {
         self.now = now;
-        // A frame the adapter hands over, or its taking the popup away,
-        // leaves no request or another one; the rest is the place and text.
-        if !self.replay_still_wanted() {
+        // A frame the adapter hands over leaves no request sent.
+        if self.again_here().is_none() {
             self.outcome = "the engine answered for a place the line has left";
+            return Vec::new();
+        }
+        if !self.replay_possible() {
+            self.replayed_at = None;
+            self.outcome = "the engine answered while the line was changing";
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -1065,19 +1066,18 @@ impl Overlay {
 
     /// The engine did not answer the request `replay_wanted` last returned,
     /// or could not be reached. The first time for a place, the request is
-    /// sent once more a while later, if the line is still there then.
+    /// sent once more a while later, if the line is still there then and
+    /// shows its text.
     pub fn on_unanswered(&mut self, now: Instant) {
         self.now = now;
-        if !self.replay_still_wanted() {
-            self.outcome = "the engine was asked for a place the line has left";
-            return;
-        }
         match &mut self.replayed_at {
             Some((_, again @ Again::Unused)) => {
                 *again = Again::At(now + REPLAY_AGAIN);
                 self.outcome = "the engine is to be asked once more";
             }
-            _ => self.outcome = "the engine did not answer again",
+            Some(_) => self.outcome = "the engine did not answer again",
+            // A frame the adapter handed over since.
+            None => {}
         }
     }
 
@@ -1640,10 +1640,18 @@ mod tests {
         let answer = || engine_frame(2, 1, b"\x1b[3;4H[git]\x1b[2;5H");
         // What happens between the request and its answer.
         type Meanwhile = (&'static str, fn(&mut Session));
-        let cases: [Meanwhile; 5] = [
+        let cases: [Meanwhile; 6] = [
             ("the line moves up", |s| {
                 s.shell_writes(b"\x1b[H\x1b[2JP> g")
             }),
+            (
+                "the line moves up with other text, and gets its text back",
+                |s| {
+                    s.shell_writes(b"\x1b[H\x1b[2JP> l");
+                    assert!(s.replay_wanted().is_none());
+                    s.shell_writes(b"\x08g");
+                },
+            ),
             ("the terminal is resized", |s| {
                 let out = s.overlay.on_resize(9, 30, s.now);
                 s.terminal.process(&out);
@@ -1733,6 +1741,16 @@ mod tests {
         s.shell_writes(&report(b"clear"));
         s.wait(REPLAY_AGAIN);
         assert!(s.overlay.replay_wanted(s.now).is_none());
+        // The shell draws the line again in two writes, and the engine is
+        // given up on in between: it is asked once more all the same.
+        let mut s = Session::new(8, 30);
+        let first = asked(&mut s);
+        s.shell_writes(b"\r");
+        s.overlay.on_unanswered(s.now);
+        s.shell_writes(b"\x1b[KP> g");
+        s.wait(REPLAY_AGAIN);
+        let again = s.overlay.replay_wanted(s.now).map(|(_, place)| place);
+        assert_eq!(again, Some(first));
         // The line has moved on to other text before the engine is given up
         // on: there is nothing to ask once more about.
         let mut s = Session::new(8, 30);
@@ -1741,6 +1759,32 @@ mod tests {
         assert!(s.replay_wanted().is_none());
         s.overlay.on_unanswered(s.now);
         assert!(s.overlay.replay_due().is_none());
+    }
+
+    #[test]
+    fn an_answer_that_comes_while_the_shell_writes_is_asked_for_again() {
+        let mut s = Session::new(4, 30);
+        s.shell_writes(b"P> g");
+        s.shell_writes(&requested("g", 0));
+        // The line goes to the last row: the popup needs the screen scrolled.
+        s.shell_writes(b"\x1b[H\x1b[2J\r\n\r\n\r\nP> g");
+        let (_, (cursor, _)) = s.replay_wanted().expect("a request to send");
+        assert_eq!(cursor, (3, 4));
+        let answer = || engine_frame(3, 2, b"\x1b[1S\x1b[4;4H[git]\x1b[3;5H");
+        // The answer comes in the middle of a sequence of the shell's: the
+        // scroll would land inside it.
+        s.shell_writes(b"\x1b[");
+        let out = s.overlay.on_replayed(answer(), s.now);
+        assert!(out.is_empty(), "{out:?}");
+        s.shell_writes(b"m");
+        s.assert_terminal_is_the_mirror();
+        // Once the shell is quiet, the request goes again.
+        let (_, (cursor, _)) = s.replay_wanted().expect("the request again");
+        assert_eq!(cursor, (3, 4));
+        let out = s.overlay.on_replayed(answer(), s.now);
+        s.terminal.process(&out);
+        assert_eq!(s.screen(), "\n\nP> g\n   [git]");
+        assert_eq!(s.terminal.screen().cursor_position(), (2, 4));
     }
 
     #[test]

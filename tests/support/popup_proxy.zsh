@@ -93,7 +93,7 @@ row4="${pty_output##*$'\e[4;'}"
 [[ "$pty_output" != *59269672* ]] || fail "a report for the proxy reached the terminal"
 [[ "$(<"$HOME/proxy.log")" == *'asked the engine again'* ]] || fail 'the popup did not come from the daemon'
 [[ "$ZACRS_TEST_CASE" != silent ||
-    "$(<"$HOME/proxy.log")" == *'the engine did not answer'*'asked the engine again'*'the engine answered'* ]] ||
+    "$(<"$HOME/proxy.log")" == *'the engine did not answer'*'asked the engine again'*'the engine answered: size='* ]] ||
     fail 'the popup did not come from asking once more'
 print -r -- "ok: under the proxy the popup comes back after a resize without a key ($ZACRS_TEST_CASE)"
 # What follows is the same whether the daemon answered at once.

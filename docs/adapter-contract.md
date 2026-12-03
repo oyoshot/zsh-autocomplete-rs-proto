@@ -171,7 +171,7 @@ Where it falls short of the rules, open:
   does not start it.
 - Rule 9: when the daemon does not answer the proxy's request, the proxy asks
   once more a second later. If it does not answer then either, the shell waits
-  with no popup until the next key.
+  with no popup until the line moves again or the next key.
 
 Which side of the contract the proxy is on, the adapter's or the engine's, is
 not settled.
