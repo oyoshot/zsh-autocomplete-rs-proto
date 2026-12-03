@@ -42,6 +42,16 @@ settle
     fail 'the proxy asked the daemon again for a popup the adapter had handed it'
 print -r -- 'ok: the proxy shows the popup the adapter hands it'
 
+wait_log() {
+    local attempt
+    for attempt in {1..300}; do
+        drain_pty
+        [[ "$(<"$HOME/proxy.log")" == *"$1"* ]] && return 0
+        sleep 0.01
+    done
+    fail "waiting for the proxy to log ${(qqq)1}"
+}
+
 # A resize with the popup up. The terminal may have moved the popup anywhere
 # before the proxy heard of it, so the proxy draws the screen again from what
 # it knows the shell drew. Zsh redraws its line; the adapter is not called,
@@ -50,6 +60,24 @@ pty_output=''
 case "$ZACRS_TEST_CASE" in
     narrow) stty cols 80 < "$(<"$HOME/tty")" ;;
     moved) stty rows 30 < "$(<"$HOME/tty")" ;;
+    silent)
+        # The daemon is busy and does not answer when first asked; it is
+        # asked once more a while later. Its own runtime directory says
+        # which daemon is this test's.
+        typeset daemon='' proc environ
+        for proc in /proc/<->(N); do
+            { environ=$(<$proc/environ) } 2>/dev/null || continue
+            (( ${${(0)environ}[(Ie)XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR]} )) || continue
+            [[ "$(<$proc/cmdline)" == "$ZACRS_BIN"$'\0daemon\0start\0' ]] || continue
+            daemon=${proc:t}
+        done
+        [[ -n "$daemon" ]] || fail "the test's daemon is not found"
+        trap 'kill -CONT $daemon 2>/dev/null || :; cleanup' EXIT
+        kill -STOP $daemon
+        stty cols 80 < "$(<"$HOME/tty")"
+        wait_log 'the engine did not answer'
+        kill -CONT $daemon
+        ;;
 esac
 wait_output 'the screen drawn again and the popup back' $'\e[2J' $'\e[4;' '┌' '┘'
 settle
@@ -63,6 +91,9 @@ row4="${pty_output##*$'\e[4;'}"
 [[ "$pty_output" != *$'\e[6n'* ]] || fail 'asked the terminal about a screen the proxy had just drawn'
 [[ "$pty_output" != *59269672* ]] || fail "a report for the proxy reached the terminal"
 [[ "$(<"$HOME/proxy.log")" == *'asked the engine again'* ]] || fail 'the popup did not come from the daemon'
+[[ "$ZACRS_TEST_CASE" != silent ||
+    "$(<"$HOME/proxy.log")" == *'the engine did not answer'*'asked the engine again'*'the engine answered'* ]] ||
+    fail 'the popup did not come from asking once more'
 print -r -- "ok: under the proxy the popup comes back after a resize without a key ($ZACRS_TEST_CASE)"
 
 # With the line emptied the popup goes, and a resize does not bring it back.
@@ -73,7 +104,7 @@ settle
 sleep 0.2
 pty_output=''
 case "$ZACRS_TEST_CASE" in
-    narrow) stty cols 90 < "$(<"$HOME/tty")" ;;
+    narrow|silent) stty cols 90 < "$(<"$HOME/tty")" ;;
     moved) stty rows 24 < "$(<"$HOME/tty")" ;;
 esac
 wait_output 'the terminal asked again' $'\e[6n'

@@ -422,7 +422,7 @@ fn zsh_resize_leaves_the_popup_to_the_next_key() {
 
 #[test]
 fn zsh_under_the_proxy_gets_the_popup_back_after_a_resize_without_a_key() {
-    for case in ["narrow", "moved"] {
+    for case in ["narrow", "moved", "silent"] {
         run_popup_script(
             include_str!("support/popup_proxy.zsh"),
             &[("ZACRS_TEST_CASE", case)],

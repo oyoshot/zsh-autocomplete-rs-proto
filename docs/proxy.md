@@ -61,7 +61,9 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
   daemon that does not take the connection at once is not waited for. Keys
   and the shell's output pass while the daemon renders, for up to a second;
   an answer that comes after the line has moved, the terminal has changed or
-  the adapter has reported is not shown.
+  the adapter has reported is not shown. A daemon that cannot be reached or
+  has not answered in that second is asked once more a second later, if the
+  line is still there.
 - What the shell writes after a frame's start mark is held until its end mark.
   An end mark that has not come after a second, or after more than a frame can
   be, never will: the adapter was cut off. What was held then goes to the
@@ -129,8 +131,9 @@ the new cursor and size with the options it was shown with, and only if
 - Without a daemon the adapter shows no automatic popup under the proxy, nor
   with one that does not name `proxy_frame=2` in its handshake, such as a
   daemon that was running before an update.
-- If the daemon does not answer when asked again, there is no popup until the
-  next key.
+- If the daemon does not answer when asked once more either, there is no popup
+  until the next key. A daemon that has started again in between has forgotten
+  the popup and answers that it has none.
 - After a resize only the cursor's row in the model is put right. A terminal
   that rewraps its lines can leave the model wrong elsewhere until the shell
   redraws.

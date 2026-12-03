@@ -559,7 +559,10 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                         "the engine answered"
                     }
                     Ok(None) => "the engine answered: no popup",
-                    Err(_) => "the engine did not answer",
+                    Err(_) => {
+                        overlay.on_unanswered(Instant::now());
+                        "the engine did not answer"
+                    }
                 };
                 log.event(|| event.into(), &overlay);
             }
@@ -570,7 +573,10 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 asking = Asking::start(&request, place, Instant::now()).ok();
                 let event = match asking {
                     Some(_) => "asked the engine again",
-                    None => "asked the engine again: no connection",
+                    None => {
+                        overlay.on_unanswered(Instant::now());
+                        "asked the engine again: no connection"
+                    }
                 };
                 log.event(|| event.into(), &overlay);
             }
