@@ -13,7 +13,7 @@
 /// The OSC number of a report and its separator. The key follows.
 const REPORT_NUMBER: &[u8] = b"59269672;";
 /// A report longer than this is dropped.
-const MAX_REPORT: usize = 64 * 1024;
+pub const MAX_REPORT: usize = 64 * 1024;
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;

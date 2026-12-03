@@ -157,7 +157,7 @@ their form.
 
 | Part of the contract | Without the proxy | Under the proxy |
 |---|---|---|
-| Draw | Write the given bytes | Write the given bytes. The request names the proxy's key (`proxy_key=`), and the engine has put the frame between a `frame-begin` and a `frame-end` report. The first says where the popup is, how far the engine scrolled, the terminal size it was rendered for, and how to ask the daemon for it again. A daemon that does not name `proxy_frame=1` in its handshake is not asked, and there is no popup |
+| Draw | Write the given bytes | Write the given bytes. The request names the proxy's key (`proxy_key=`), and the engine has put the frame between a `frame-begin` and a `frame-end` report. The first says where the popup is, how far the engine scrolled, the terminal size it was rendered for, and how to ask the daemon for it again. A daemon that does not name `proxy_frame=1` in its handshake is not asked, and there is no popup. Nor is there for a reply whose first line does not say `proxy_frame=1` |
 | Clear | Remove the popup | Report `clear` |
 | Terminal cursor position | Asked of the terminal | Asked of the proxy (`cursor?`), which answers from its model of the screen |
 | Tab | The picker is told where the popup is, so that it can take it away | Report `clear`; the picker then draws on the terminal itself |

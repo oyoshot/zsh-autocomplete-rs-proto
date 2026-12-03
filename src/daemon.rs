@@ -1575,7 +1575,7 @@ impl DaemonServer {
                 );
                 // Render metadata is for popup position only; auto-insert is handled
                 // exclusively via FRAME headers in the complete (interactive) path.
-                let metadata = popup.format_metadata(
+                let mut metadata = popup.format_metadata(
                     cursor_row_final,
                     reuse_token,
                     filtered_count,
@@ -1583,6 +1583,9 @@ impl DaemonServer {
                     None,
                 );
                 if let Some(handover) = handover {
+                    // Says so: a daemon that does not know the proxy's key
+                    // answers the same request with the frame as it is.
+                    metadata.push_str(" proxy_frame=1");
                     let frame = EngineFrame {
                         row: popup.row,
                         height: popup.height,
@@ -2288,7 +2291,6 @@ mod tests {
     use crate::config::Config;
     use crate::fuzzy::FuzzyMatcher;
     use crate::protocol::{TextCompleteRequest, TextCompleteResult, TextFrameHeader, TextOkHeader};
-    use crate::proxy::overlay::{EngineFrame, Handover, Replay};
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Cursor, Read, Write};
     use std::net::Shutdown;
@@ -5429,55 +5431,67 @@ mod tests {
         let mut server = test_server();
         let tsv = "git\tcommand\tcommand\ngist\tcommand\tcommand\n";
         server.store_cached_tsv("ctx-1", "gi".to_string(), tsv.to_string(), Arc::default());
+        server.store_cached_tsv(
+            "ctx-2",
+            "README.m".to_string(),
+            OVERSHOOT_CACHED_FILES.into(),
+            Arc::default(),
+        );
+        let socket = server.socket_path.display().to_string();
         let without_length = |header: &str| header.split(" tty_len=").next().unwrap().to_string();
-        // With candidates, and from the cache.
-        for (header, candidates) in [
+        // With candidates on the last row, so that the screen scrolls; from
+        // the cache; and rescued from names typed past.
+        for (asked_row, options, prefix, candidates) in [
+            (11, "popup_key=77 command_position=1", "gi", Some(tsv)),
             (
-                "render 5 2 40 12 popup_key=77 command_position=1",
-                Some(tsv),
+                5,
+                "context_key=ctx-1 popup_key=77 command_position=1",
+                "gi",
+                None,
             ),
             (
-                "render 5 2 40 12 context_key=ctx-1 popup_key=77 command_position=1",
+                5,
+                "context_key=ctx-2 popup_key=77 candidates_present=1",
+                "README.mdx",
                 None,
             ),
         ] {
-            let plain = run_text_request(&mut server, text_request_input(header, "gi", candidates));
+            let header = format!("render {asked_row} 2 40 12 {options}");
+            let plain =
+                run_text_request(&mut server, text_request_input(&header, prefix, candidates));
             let (plain_header, plain_tty) = read_text_ok(&plain);
             let handed = run_text_request(
                 &mut server,
-                text_request_input(&format!("{header} proxy_key=k3y"), "gi", candidates),
+                text_request_input(&format!("{header} proxy_key=k3y"), prefix, candidates),
             );
             let (handed_header, handed_tty) = read_text_ok(&handed);
-            let geometry = TextOkHeader::parse(&plain_header).unwrap();
-            let rendered = EngineFrame {
-                row: geometry.popup_row,
-                height: geometry.popup_height,
-                cursor_row: geometry.cursor_row,
-                bytes: plain_tty.into_bytes(),
-            };
-            let expected = Handover {
-                key: "k3y".to_string(),
-                replay: Some(Replay {
-                    socket: server.socket_path.clone(),
-                    popup_key: "77".to_string(),
-                    prefix: b"gi".to_vec(),
-                }),
-            }
-            .frame(rendered, 5, (12, 40));
-            assert_eq!(handed_tty.as_bytes(), expected, "{header}");
-            // The same reply, but for the length.
+            let place = TextOkHeader::parse(&plain_header).unwrap();
+            let scrolled = asked_row - place.cursor_row;
+            assert_eq!(scrolled > 0, asked_row == 11, "{header}");
+            let expected = format!(
+                "\x1b]59269672;k3y;frame-begin;{};{};{scrolled};12;40\x1f{socket}\x1f77\x1f{prefix}\x07\
+                 {plain_tty}\x1b]59269672;k3y;frame-end\x07",
+                place.popup_row, place.popup_height,
+            );
+            assert_eq!(handed_tty, expected, "{header}");
+            // The same reply, but for the length and saying it was handed over.
             assert_eq!(
                 without_length(&handed_header),
-                without_length(&plain_header)
+                without_length(&plain_header) + " proxy_frame=1"
             );
         }
 
-        // A popup shown again for the proxy goes to it as before.
+        // The proxy's own request for the last popup gets it as before.
         let again = run_text_request(
             &mut server,
-            text_request_input("render 3 2 40 12 popup_key=77 popup_again=1", "gi", None),
+            text_request_input(
+                "render 3 2 40 12 popup_key=77 popup_again=1",
+                "README.mdx",
+                None,
+            ),
         );
-        assert!(!read_text_ok(&again).1.contains("frame-begin"));
+        let (header, tty) = read_text_ok(&again);
+        assert!(!header.contains("proxy_frame") && !tty.contains("frame-begin"));
     }
 
     #[test]

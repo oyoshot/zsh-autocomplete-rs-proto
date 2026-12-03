@@ -59,11 +59,15 @@ typeset -g _zacrs_popup_visible=0
 # another terminal has no proxy listening and works as usual. The reports
 # carry ZACRS_PROXY_KEY, so that the proxy can tell them from what a program
 # prints.
+# The key is read once: the reports and the requests must carry the same one.
+# The daemon takes only letters and digits.
 typeset -gi _zacrs_proxy=0
-typeset -g _zacrs_proxy_mark=""
-if [[ -n "${ZACRS_PROXY:-}" && -n "${ZACRS_PROXY_KEY:-}" && "$ZACRS_PROXY" == "${TTY:-}" ]]; then
+typeset -g _zacrs_proxy_key="" _zacrs_proxy_mark=""
+if [[ -n "${ZACRS_PROXY:-}" && -n "${ZACRS_PROXY_KEY:-}" && "$ZACRS_PROXY" == "${TTY:-}" &&
+    "$ZACRS_PROXY_KEY" != *[^0-9A-Za-z]* ]]; then
     _zacrs_proxy=1
-    _zacrs_proxy_mark=$'\e]59269672;'"$ZACRS_PROXY_KEY;"
+    _zacrs_proxy_key=$ZACRS_PROXY_KEY
+    _zacrs_proxy_mark=$'\e]59269672;'"$_zacrs_proxy_key;"
 fi
 _zacrs_proxy_report() {
     printf '%s%s\a' "$_zacrs_proxy_mark" "$1" > /dev/tty
@@ -125,6 +129,8 @@ _zacrs_invalidate_candidate_cache() {
 # globals keep describing the popup on screen if drawing fails.
 typeset -gi _zacrs_parsed_tty_len=0
 typeset -gi _zacrs_parsed_popup_row=0 _zacrs_parsed_popup_height=0 _zacrs_parsed_cursor_row=0
+# The daemon put the frame between the reports to the proxy.
+typeset -gi _zacrs_parsed_proxy_frame=0
 # Daemon send helper (set by _zacrs_daemon_send_render on OK)
 typeset -gi _zacrs_send_render_fd=0
 
@@ -392,6 +398,7 @@ _zacrs_parse_render_header() {
     _zacrs_parsed_popup_row=0
     _zacrs_parsed_popup_height=0
     _zacrs_parsed_cursor_row=0
+    _zacrs_parsed_proxy_frame=0
     local token
     for token in ${(s: :)header}; do
         local key="${token%%=*}" val="${token#*=}"
@@ -401,6 +408,7 @@ _zacrs_parse_render_header() {
             popup_height)           _zacrs_parsed_popup_height=$val ;;
             cursor_row)             _zacrs_parsed_cursor_row=$val ;;
             tty_len)                _zacrs_parsed_tty_len=$val ;;
+            proxy_frame)            _zacrs_parsed_proxy_frame=$val ;;
         esac
     done
 }
@@ -462,7 +470,7 @@ _zacrs_daemon_send_render() {
     (( _cands_present )) && render_cmd+=" candidates_present=1"
     render_cmd+=" popup_key=$$"
     [[ -n "$_sel" ]] && render_cmd+=" selected=$_sel"
-    (( _zacrs_proxy )) && render_cmd+=" proxy_key=$ZACRS_PROXY_KEY"
+    (( _zacrs_proxy )) && render_cmd+=" proxy_key=$_zacrs_proxy_key"
     local flag
     local -a reply
     if (( _cands_present && _zacrs_filesystem_requested )); then
@@ -489,6 +497,14 @@ _zacrs_daemon_send_render() {
     IFS= read -r -u $fd header
     if [[ "$header" == OK* ]]; then
         _zacrs_parse_render_header "$header"
+        # A daemon that took the socket over since the handshake may not know
+        # the proxy's key. It sends the frame as it is, which must not reach
+        # the terminal; the next handshake says what it can do.
+        if (( _zacrs_proxy && ! _zacrs_parsed_proxy_frame )); then
+            exec {fd}<&-
+            _zacrs_mark_daemon_unavailable
+            return 2
+        fi
         _zacrs_send_render_fd=$fd
         return 0
     elif [[ "$header" == EMPTY ]]; then
@@ -1278,7 +1294,17 @@ _zacrs_auto_popup() {
     fi
     # Under the proxy only a daemon that hands the popup over to it shows one.
     # Without such a daemon, asking where the cursor is and gathering would
-    # be for nothing.
+    # be for nothing. One that cannot is asked again at most once a second:
+    # after an update, one that can may have taken its place.
+    if (( _zacrs_proxy && _zacrs_daemon_available && ! _zacrs_daemon_proxy_frame &&
+        SECONDS >= _zacrs_daemon_next_retry )); then
+        _zacrs_daemon_next_retry=$(( SECONDS + 1 ))
+        if _zacrs_ping_daemon; then
+            _zacrs_read_capabilities "$REPLY"
+        else
+            _zacrs_mark_daemon_unavailable
+        fi
+    fi
     if (( _zacrs_proxy && ! (_zacrs_daemon_available && _zacrs_daemon_proxy_frame) )); then
         _zacrs_clear_popup
         return

@@ -71,7 +71,7 @@ The proxy puts two variables in the shell's environment:
 | Variable | Value |
 |---|---|
 | `ZACRS_PROXY` | The name of the terminal the proxy made. The adapter reports only when this is its own `$TTY`, so a shell that inherits the variable on another terminal works as usual. |
-| `ZACRS_PROXY_KEY` | A key made up for this run. |
+| `ZACRS_PROXY_KEY` | A key made up for this run, of letters and digits. The adapter reads it once, and with any other key does not report. |
 
 A report is an escape sequence in the shell's output, which the proxy takes out
 of the stream. The daemon writes `frame-begin` and `frame-end` around a frame
@@ -95,7 +95,14 @@ on to the terminal like any other.
 
 The adapter adds `proxy_key=<key>` to a render request, so that the daemon
 puts the frame between `frame-begin` and `frame-end` reports with that key.
-It asks this only of a daemon that names `proxy_frame=1` in its handshake.
+It asks this only of a daemon that names `proxy_frame=1` in its handshake,
+and asks a daemon that does not again at most once a second, since one that
+does may take its place after an update. The daemon's first line then says
+`proxy_frame=1` too. A daemon that took the socket over since the handshake
+may not know the key, and would send the frame as it is: the adapter writes
+no frame whose first line does not say so, and asks the daemon again what it
+can do. When the request is too long for a report, the daemon leaves it out of
+`frame-begin`, and the popup comes back with the next key instead.
 
 The proxy asks for a popup again with:
 

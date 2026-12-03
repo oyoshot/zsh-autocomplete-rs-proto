@@ -16,7 +16,7 @@
 //! the time it happened at; the proxy wakes at [`Overlay::next_deadline`] and
 //! calls [`Overlay::on_tick`].
 
-use super::stream::{Scanner, Segment, US, report};
+use super::stream::{MAX_REPORT, Scanner, Segment, US, report};
 use crate::protocol::is_plain_word;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -212,7 +212,11 @@ impl Handover {
             frame.row, frame.height
         )
         .into_bytes();
-        if let Some(request) = self.replay.as_ref().and_then(Replay::to_report) {
+        // A start mark too long for the proxy would be dropped, and the
+        // frame taken for the shell's output. The request is what can go.
+        if let Some(request) = self.replay.as_ref().and_then(Replay::to_report)
+            && begin.len() + 1 + request.len() <= MAX_REPORT
+        {
             begin.push(US);
             begin.extend(request);
         }
@@ -1329,6 +1333,26 @@ mod tests {
             let rendered = engine_frame(1, 0, popup.as_bytes());
             assert_eq!(handover.frame(rendered, 0, (8, 30)), handed(1, 1, 0, popup));
         }
+    }
+
+    #[test]
+    fn a_request_too_long_for_a_report_is_left_out_and_the_frame_is_shown() {
+        let mut s = Session::new(8, 30);
+        s.shell_writes(b"P> g");
+        let handover = Handover {
+            key: String::from_utf8(KEY.to_vec()).unwrap(),
+            replay: Some(Replay {
+                socket: PathBuf::from("/run/zacrs.sock"),
+                popup_key: "77".to_string(),
+                prefix: vec![b'g'; stream::MAX_REPORT],
+            }),
+        };
+        let popup = "\x1b[2;4H[git]\x1b[1;5H";
+        let bytes = handover.frame(engine_frame(1, 0, popup.as_bytes()), 0, (8, 30));
+        assert_eq!(bytes, handed(1, 1, 0, popup));
+        s.shell_writes(&bytes);
+        assert_eq!(s.screen(), "P> g\n   [git]");
+        assert_eq!(s.overlay.mirror().contents(), "P> g");
     }
 
     #[test]
