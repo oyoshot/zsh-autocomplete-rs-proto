@@ -10,13 +10,19 @@
 //! terminal: the popup removed, the shell's bytes, the popup drawn again if
 //! the line is still where the frame was placed for. The proxy writes bytes
 //! of its own only where the shell's stream is between sequences.
+//!
+//! What waits for time keeps its own deadline here. Every event comes with
+//! the time it happened at; the proxy wakes at [`Overlay::next_deadline`] and
+//! calls [`Overlay::on_tick`].
 
 use super::stream::{Scanner, Segment};
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::num::NonZeroU16;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
@@ -24,6 +30,23 @@ const SYNC_END: &[u8] = b"\x1b[?2026l";
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 /// A frame longer than this is not kept.
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
+/// How long the terminal has to say where its cursor is.
+const CURSOR_REPLY_TIMEOUT: Duration = Duration::from_millis(300);
+/// How long after that an answer is still taken for one and not for a key.
+const CURSOR_REPLY_LATE: Duration = Duration::from_secs(3);
+/// How long the start of what may be the terminal's answer is kept from the
+/// shell while the rest has not come.
+const INPUT_HELD: Duration = Duration::from_millis(20);
+/// How long after a popup was drawn or removed a resize may still be heard
+/// of that the terminal had seen before.
+const RESIZE_LATE: Duration = Duration::from_millis(250);
+/// How long a frame may be on its way. The adapter writes it at once, so a
+/// frame whose end mark has not come by then never will: the adapter was cut
+/// off while writing it. What the shell wrote since is held until then.
+const FRAME_LATE: Duration = Duration::from_secs(1);
+/// How long the shell has to be quiet before a request is sent again for a
+/// popup that went when its line moved.
+const REPLAY_QUIET: Duration = Duration::from_millis(30);
 
 /// The rows a popup is on. A frame clears its rows from edge to edge, so
 /// they are put back whole.
@@ -50,6 +73,14 @@ pub struct Output {
     pub terminal: Vec<u8>,
     /// Bytes for the shell to read as input.
     pub shell: Vec<u8>,
+}
+
+/// What came due by a time.
+#[derive(Default, Debug)]
+pub struct Tick {
+    pub output: Output,
+    /// What happened, for the debug log.
+    pub events: Vec<&'static str>,
 }
 
 /// A popup the engine rendered, to be shown.
@@ -96,6 +127,8 @@ struct Incoming {
     /// shell's output after all.
     bytes: Vec<u8>,
     request: Option<Replay>,
+    /// When the start mark came.
+    since: Instant,
 }
 
 /// What the proxy needs to ask the engine again for the popup the adapter
@@ -318,17 +351,20 @@ pub struct Overlay {
     ask_due: bool,
     /// The mirror's cursor when the terminal was last asked for its own.
     asked_at: (u16, u16),
-    /// Answers the terminal still owes. Each is kept from the shell.
-    questions: usize,
-    /// How many of `questions` were asked before the last timeout. They are
-    /// the oldest, answered first, and forgotten when the late window ends.
-    late: usize,
+    /// When the terminal was last asked.
+    asked_when: Instant,
+    /// When each question the terminal still owes an answer to was asked,
+    /// oldest first: the terminal answers in order. Each answer is kept from
+    /// the shell, until the question is too old to be answered.
+    questions: VecDeque<Instant>,
     /// The row the terminal answered, until the shell's stream is between
     /// sequences and the mirror can be moved.
     answer_due: Option<u16>,
     /// The end of the last read from the terminal, where it may be the start
     /// of an answer.
     input_held: Vec<u8>,
+    /// When that read came.
+    held_since: Instant,
     /// The whole screen is to be drawn again from the mirror as soon as the
     /// shell's stream allows it.
     repaint_due: bool,
@@ -338,6 +374,12 @@ pub struct Overlay {
     touches: u64,
     /// `touches` when the terminal and the mirror were last known to agree.
     settled_touches: u64,
+    /// When a popup was last drawn or removed.
+    touched_when: Instant,
+    /// When the shell last wrote or the terminal last changed size.
+    quiet_since: Instant,
+    /// When the event being handled happened.
+    now: Instant,
     /// Why the last attempt to draw ended as it did, for the debug log.
     outcome: &'static str,
     /// What the terminal last answered and what was done with it, for the
@@ -347,7 +389,7 @@ pub struct Overlay {
 
 impl Overlay {
     /// `key` is what the adapter's reports carry; see [`Scanner::new`].
-    pub fn new(rows: u16, cols: u16, key: &[u8]) -> Self {
+    pub fn new(rows: u16, cols: u16, key: &[u8], now: Instant) -> Self {
         Self {
             mirror: Mirror::new(rows, cols),
             scanner: Scanner::new(key),
@@ -360,15 +402,84 @@ impl Overlay {
             holding: false,
             ask_due: false,
             asked_at: (0, 0),
-            questions: 0,
-            late: 0,
+            asked_when: now,
+            questions: VecDeque::new(),
             answer_due: None,
             input_held: Vec::new(),
+            held_since: now,
             repaint_due: false,
             touches: 0,
             settled_touches: 0,
+            touched_when: now,
+            quiet_since: now,
+            now,
             outcome: "nothing handed over",
             answered: None,
+        }
+    }
+
+    /// When something is next due, if anything is: call [`Self::on_tick`]
+    /// then.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.awaiting_cursor()
+                .then(|| self.asked_when + CURSOR_REPLY_TIMEOUT),
+            self.questions
+                .front()
+                .map(|&asked| asked + CURSOR_REPLY_TIMEOUT + CURSOR_REPLY_LATE),
+            (!self.input_held.is_empty()).then(|| self.held_since + INPUT_HELD),
+            self.incoming
+                .as_ref()
+                .map(|incoming| incoming.since + FRAME_LATE),
+            self.replay_pending()
+                .then(|| self.quiet_since + REPLAY_QUIET),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Does what has come due by `now`.
+    pub fn on_tick(&mut self, now: Instant) -> Tick {
+        self.now = now;
+        let mut tick = Tick::default();
+        self.forget_old_questions();
+        if self.awaiting_cursor() && now >= self.asked_when + CURSOR_REPLY_TIMEOUT {
+            // The terminal has not answered in time: go on with the mirror
+            // as it is. A late answer is still kept from the shell.
+            self.stop_holding();
+            tick.output.terminal.extend(self.redraw());
+            tick.events.push("no answer from the terminal");
+        }
+        if !self.input_held.is_empty() && now >= self.held_since + INPUT_HELD {
+            // Nothing more came: what was kept is keys for the shell.
+            tick.output.shell.append(&mut self.input_held);
+        }
+        if self
+            .incoming
+            .as_ref()
+            .is_some_and(|incoming| now >= incoming.since + FRAME_LATE)
+        {
+            // The adapter was cut off while writing the frame. A popup is
+            // not drawn while a frame is open, but one may be left from
+            // before it.
+            self.erase(&mut tick.output.terminal);
+            self.give_up_frame(&mut tick.output.terminal);
+            tick.events.push("gave up a frame without its end");
+        }
+        tick
+    }
+
+    /// The terminal will not answer questions this old any more. Past that,
+    /// what looks like an answer to one is a key.
+    fn forget_old_questions(&mut self) {
+        let window = CURSOR_REPLY_TIMEOUT + CURSOR_REPLY_LATE;
+        while self
+            .questions
+            .front()
+            .is_some_and(|&asked| self.now >= asked + window)
+        {
+            self.questions.pop_front();
         }
     }
 
@@ -390,7 +501,9 @@ impl Overlay {
     }
 
     /// Takes bytes the shell wrote and returns what to write where.
-    pub fn on_output(&mut self, data: &[u8]) -> Output {
+    pub fn on_output(&mut self, data: &[u8], now: Instant) -> Output {
+        self.now = now;
+        self.quiet_since = now;
         // Where the last read ended inside a sequence or a character, this
         // one starts inside it, and nothing of ours may come first.
         let starts_clean = self.scanner.at_boundary();
@@ -496,6 +609,7 @@ impl Overlay {
                         fits,
                         bytes: Vec::new(),
                         request,
+                        since: self.now,
                     }),
                     _ => None,
                 };
@@ -526,24 +640,6 @@ impl Overlay {
             }
             _ => {}
         }
-    }
-
-    /// Whether a frame is being handed over. What the shell writes meanwhile
-    /// is held until the frame's end mark.
-    pub fn frame_open(&self) -> bool {
-        self.incoming.is_some()
-    }
-
-    /// Gives up a frame whose end mark has not come, as when the adapter was
-    /// cut off while writing it: what came since the start mark was the
-    /// shell's output after all. Returns bytes for the terminal.
-    pub fn abandon_frame(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
-        // A popup is not drawn while a frame is open, but one may be left
-        // from before it.
-        self.erase(&mut out);
-        self.give_up_frame(&mut out);
-        out
     }
 
     /// Ends the frame being handed over, if any, without its end mark: what
@@ -597,7 +693,14 @@ impl Overlay {
     /// terminal moves its content on a resize in ways the mirror does not
     /// follow: a question about where its cursor is now, or, with a popup up
     /// or just drawn or removed, the whole screen drawn again.
-    pub fn on_resize(&mut self, rows: u16, cols: u16) -> Vec<u8> {
+    pub fn on_resize(&mut self, rows: u16, cols: u16, now: Instant) -> Vec<u8> {
+        self.now = now;
+        self.quiet_since = now;
+        // No resize was heard of for a while after the last popup was drawn
+        // or removed: the terminal had the mirror's size then.
+        if now >= self.touched_when + RESIZE_LATE {
+            self.settled_touches = self.touches;
+        }
         // A signal without a new size (a multiplexer attaching, for one)
         // makes the shell redraw nothing, so a popup that is up stays up.
         // The size may have gone and come back in between, though.
@@ -615,7 +718,7 @@ impl Overlay {
         if self.shown.is_none() && !self.touched() {
             // Nothing of the proxy's is on the terminal: only where the line
             // is has to be found out.
-            return self.ask_cursor();
+            return self.ask_cursor(now);
         }
         // The terminal has rearranged its content, and the shell redraws
         // from the prompt down only. A popup drawn or removed since the
@@ -634,19 +737,14 @@ impl Overlay {
 
     /// Whether a popup was drawn or removed since the terminal and the
     /// mirror were last known to agree.
-    pub fn touched(&self) -> bool {
+    fn touched(&self) -> bool {
         self.touches != self.settled_touches
     }
 
-    /// A count that changes whenever a popup is drawn or removed.
-    pub fn touches(&self) -> u64 {
-        self.touches
-    }
-
-    /// No resize was heard of for a while after the last popup was drawn or
-    /// removed: the terminal had the mirror's size then.
-    pub fn settle_touches(&mut self) {
-        self.settled_touches = self.touches;
+    /// A popup was drawn or removed.
+    fn touch(&mut self) {
+        self.touches += 1;
+        self.touched_when = self.now;
     }
 
     /// Draws the whole screen again from the mirror if that is due and the
@@ -667,12 +765,13 @@ impl Overlay {
     }
 
     /// Holds the popup back until the terminal has said where its cursor is,
-    /// or `on_cursor_timeout`. Returns the question for the terminal, or
+    /// or does not in time. Returns the question for the terminal, or
     /// nothing if it has to wait: it is written once the shell's stream is
     /// between sequences and the shell's own screen is the one shown.
     /// Asked once at the start too: the mirror begins as an empty screen with
     /// the cursor at the top, and the terminal the proxy starts in does not.
-    pub fn ask_cursor(&mut self) -> Vec<u8> {
+    pub fn ask_cursor(&mut self, now: Instant) -> Vec<u8> {
+        self.now = now;
         self.hold();
         let mut out = Vec::new();
         self.ask(&mut out);
@@ -686,20 +785,23 @@ impl Overlay {
         if !self.ask_due {
             out.extend(CURSOR_QUERY);
             self.asked_at = self.mirror.cursor();
-            self.questions += 1;
+            self.asked_when = self.now;
+            self.questions.push_back(self.now);
         }
     }
 
     /// Whether the terminal has been asked and has not answered.
-    pub fn awaiting_cursor(&self) -> bool {
+    fn awaiting_cursor(&self) -> bool {
         self.holding && !self.ask_due
     }
 
     /// Takes bytes the terminal sent and returns what to write where. The
     /// terminal's answers to the proxy's own questions are taken out; the
     /// keys around them go on to the shell in order.
-    pub fn on_input(&mut self, data: &[u8]) -> Output {
-        if self.questions == 0 && self.input_held.is_empty() {
+    pub fn on_input(&mut self, data: &[u8], now: Instant) -> Output {
+        self.now = now;
+        self.forget_old_questions();
+        if self.questions.is_empty() && self.input_held.is_empty() {
             return Output {
                 terminal: Vec::new(),
                 shell: data.to_vec(),
@@ -709,16 +811,15 @@ impl Overlay {
         let mut input = std::mem::take(&mut self.input_held);
         input.extend_from_slice(data);
         let mut rest = &input[..];
-        while self.questions > 0
+        while !self.questions.is_empty()
             && let Some((range, (row, _))) = find_cursor_report(rest)
         {
             out.shell.extend(&rest[..range.start]);
             rest = &rest[range.end..];
-            self.questions -= 1;
-            self.late = self.late.saturating_sub(1);
+            self.questions.pop_front();
             // Only the answer to the last question is about the size the
             // mirror has now, and only while the popup still waits for it.
-            let wanted = self.questions == 0 && self.holding && !self.ask_due;
+            let wanted = self.questions.is_empty() && self.holding && !self.ask_due;
             self.answered = Some(Answer {
                 row,
                 asked_at: self.asked_at,
@@ -731,35 +832,14 @@ impl Overlay {
             }
         }
         // An answer may be cut in two by the read.
-        let keep = match self.questions {
-            0 => rest.len(),
-            _ => unfinished_report(rest),
+        let keep = match self.questions.is_empty() {
+            true => rest.len(),
+            false => unfinished_report(rest),
         };
         out.shell.extend(&rest[..keep]);
         self.input_held = rest[keep..].to_vec();
+        self.held_since = now;
         out
-    }
-
-    /// Whether the end of the last read from the terminal is being kept
-    /// until it is known to be a key or an answer.
-    pub fn input_held(&self) -> bool {
-        !self.input_held.is_empty()
-    }
-
-    /// Nothing more came: what was kept is keys for the shell.
-    pub fn release_input(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.input_held)
-    }
-
-    /// The terminal has not answered in time: go on with the mirror as it
-    /// is. A late answer is still kept from the shell.
-    pub fn on_cursor_timeout(&mut self) -> Vec<u8> {
-        self.late = self.questions;
-        if !self.holding {
-            return Vec::new();
-        }
-        self.stop_holding();
-        self.redraw()
     }
 
     /// Holds the popup back until the terminal says where its cursor is.
@@ -773,14 +853,6 @@ impl Overlay {
         self.holding = false;
         self.ask_due = false;
         self.answer_due = None;
-    }
-
-    /// The terminal will not answer the questions asked before the last
-    /// timeout any more. One asked since is still waited for; past that,
-    /// what looks like an answer is a key.
-    pub fn forget_questions(&mut self) {
-        self.questions -= self.late;
-        self.late = 0;
     }
 
     /// Moves the mirror to where the terminal said its cursor is, once the
@@ -818,7 +890,7 @@ impl Overlay {
 
     /// Whether the popup the adapter asked for is off the screen and its
     /// request has not been sent again for where the line is now.
-    pub fn replay_pending(&self) -> bool {
+    fn replay_pending(&self) -> bool {
         self.wanted.is_some()
             && self.handed.is_none()
             && self.incoming.is_none()
@@ -830,11 +902,12 @@ impl Overlay {
     }
 
     /// The request to send the engine again, with the cursor and the size to
-    /// send it for. Call when the shell has been quiet for a moment: a frame
-    /// goes when the line moves, and the shell may be in the middle of moving
-    /// it. Nothing is returned twice for the same place.
-    pub fn replay_wanted(&mut self) -> Option<(Replay, Place)> {
-        if !self.replay_pending() {
+    /// send it for, once the shell has been quiet for a moment: a frame goes
+    /// when the line moves, and the shell may be in the middle of moving it.
+    /// Nothing is returned twice for the same place.
+    pub fn replay_wanted(&mut self, now: Instant) -> Option<(Replay, Place)> {
+        self.now = now;
+        if !self.replay_pending() || now < self.quiet_since + REPLAY_QUIET {
             return None;
         }
         let replay = self.wanted.clone()?;
@@ -858,7 +931,8 @@ impl Overlay {
 
     /// The engine answered the request `replay_wanted` returned. Returns
     /// bytes for the terminal.
-    pub fn on_replayed(&mut self, frame: EngineFrame) -> Vec<u8> {
+    pub fn on_replayed(&mut self, frame: EngineFrame, now: Instant) -> Vec<u8> {
+        self.now = now;
         let mut out = Vec::new();
         self.take_frame(frame, None, &mut out);
         out.extend(self.redraw());
@@ -881,7 +955,7 @@ impl Overlay {
         };
         self.mirror.repaint(rows, out);
         self.mirror.restore_state(out);
-        self.touches += 1;
+        self.touch();
         true
     }
 
@@ -913,7 +987,7 @@ impl Overlay {
             self.column_lead = i32::from(column) - i32::from(self.mirror.cursor().1);
         }
         self.mirror.restore_state(out);
-        self.touches += 1;
+        self.touch();
         self.outcome = "drawn";
         true
     }
@@ -997,34 +1071,52 @@ mod tests {
         handed(row + 1, 1, 0, &format!("\x1b[{};4H[git]\x1b[1;1H", row + 2))
     }
 
-    /// A proxy between a shell and a terminal, both played by the test.
+    /// A proxy between a shell and a terminal, both played by the test, on
+    /// a clock the test moves.
     struct Session {
         overlay: Overlay,
         terminal: vt100::Parser,
         /// What the proxy has written for the shell to read.
         to_shell: Vec<u8>,
+        now: Instant,
     }
 
     impl Session {
         fn new(rows: u16, cols: u16) -> Self {
             SIZE.set((rows, cols));
+            let now = Instant::now();
             Self {
-                overlay: Overlay::new(rows, cols, KEY),
+                overlay: Overlay::new(rows, cols, KEY, now),
                 terminal: vt100::Parser::new(non_zero(rows), non_zero(cols), 0),
                 to_shell: Vec::new(),
+                now,
             }
         }
 
         fn shell_writes(&mut self, bytes: &[u8]) {
-            let out = self.overlay.on_output(bytes);
+            let out = self.overlay.on_output(bytes, self.now);
             self.terminal.process(&out.terminal);
             self.to_shell.extend(out.shell);
         }
 
         fn terminal_sends(&mut self, bytes: &[u8]) {
-            let out = self.overlay.on_input(bytes);
+            let out = self.overlay.on_input(bytes, self.now);
             self.terminal.process(&out.terminal);
             self.to_shell.extend(out.shell);
+        }
+
+        /// Time passes with nothing written either way.
+        fn wait(&mut self, by: Duration) {
+            self.now += by;
+            let tick = self.overlay.on_tick(self.now);
+            self.terminal.process(&tick.output.terminal);
+            self.to_shell.extend(tick.output.shell);
+        }
+
+        /// The request to send again once the shell has been quiet.
+        fn replay_wanted(&mut self) -> Option<(Replay, Place)> {
+            self.wait(REPLAY_QUIET);
+            self.overlay.replay_wanted(self.now)
         }
 
         fn screen(&self) -> String {
@@ -1046,7 +1138,7 @@ mod tests {
     fn the_adapter_is_told_the_cursor_without_asking_the_terminal() {
         let mut s = Session::new(8, 30);
         s.shell_writes(b"one\r\nP> gi");
-        let out = s.overlay.on_output(&report(b"cursor?"));
+        let out = s.overlay.on_output(&report(b"cursor?"), s.now);
         assert_eq!(out.shell, b"\x1b[2;6R");
         assert!(out.terminal.is_empty(), "{:?}", out.terminal);
     }
@@ -1144,7 +1236,7 @@ mod tests {
         let mut s = Session::new(8, 30);
         s.shell_writes(b"P> gi");
         s.shell_writes(&git_under(0));
-        let out = s.overlay.on_output(b"\x1b[3").terminal;
+        let out = s.overlay.on_output(b"\x1b[3", s.now).terminal;
         assert!(s.overlay.popup().is_none());
         assert!(
             out.ends_with(b"\x1b[?2026l\x1b[3"),
@@ -1184,7 +1276,7 @@ mod tests {
         assert!(s.overlay.popup().is_some());
         // A resize takes it off the terminal wherever the terminal put it.
         s.terminal.screen_mut().set_size(non_zero(6), non_zero(20));
-        let out = s.overlay.on_resize(6, 20);
+        let out = s.overlay.on_resize(6, 20, s.now);
         s.terminal.process(&out);
         assert!(s.overlay.popup().is_none());
         s.assert_terminal_is_the_mirror();
@@ -1201,11 +1293,12 @@ mod tests {
         s.shell_writes(&frame_begin(1, 1, 0, SIZE.get(), ""));
         s.shell_writes(b"\x1b[2;1H");
         s.shell_writes(b"\r\nP> next");
-        assert!(s.overlay.frame_open());
+        // Counted from the start mark.
+        s.wait(FRAME_LATE - Duration::from_millis(1));
+        assert!(s.overlay.incoming.is_some());
         assert_eq!(s.screen(), "P> g");
-        let out = s.overlay.abandon_frame();
-        s.terminal.process(&out);
-        assert!(!s.overlay.frame_open());
+        s.wait(Duration::from_millis(1));
+        assert!(s.overlay.incoming.is_none());
         assert!(s.overlay.popup().is_none());
         s.assert_terminal_is_the_mirror();
         assert!(s.screen().ends_with("P> next"), "{:?}", s.screen());
@@ -1236,7 +1329,7 @@ mod tests {
                 }
             }
             assert!(s.screen().contains("P> next"), "{next}: {:?}", s.screen());
-            assert!(!s.overlay.frame_open());
+            assert!(s.overlay.incoming.is_none());
         }
     }
 
@@ -1251,7 +1344,7 @@ mod tests {
         for _ in 0..=MAX_FRAME / chunk.len() {
             s.shell_writes(&chunk);
         }
-        assert!(!s.overlay.frame_open());
+        assert!(s.overlay.incoming.is_none());
         s.shell_writes(b"\x1b[H\x1b[2JP> after");
         s.shell_writes(&report(b"frame-end"));
         assert!(s.overlay.popup().is_none());
@@ -1267,7 +1360,9 @@ mod tests {
         s.shell_writes(&stream::report(b"other", b"frame-begin;1;1;0"));
         s.shell_writes(b"\r\nnext");
         assert_eq!(s.overlay.mirror().contents(), "P> g\nnext");
-        let out = s.overlay.on_output(&stream::report(b"other", b"cursor?"));
+        let out = s
+            .overlay
+            .on_output(&stream::report(b"other", b"cursor?"), s.now);
         assert!(out.shell.is_empty());
     }
 
@@ -1281,16 +1376,20 @@ mod tests {
         // A widget clears the screen without telling the adapter.
         s.shell_writes(b"\x1b[H\x1b[2JP> g");
         assert!(s.overlay.popup().is_none());
-        let (replay, (cursor, size)) = s.overlay.replay_wanted().expect("a request to send");
+        // Not while the shell may still be moving the line: the proxy wakes
+        // once it has been quiet for a moment.
+        assert!(s.overlay.replay_wanted(s.now).is_none());
+        assert_eq!(s.overlay.next_deadline(), Some(s.now + REPLAY_QUIET));
+        let (replay, (cursor, size)) = s.replay_wanted().expect("a request to send");
         assert_eq!(replay.socket, PathBuf::from("/run/zacrs.sock"));
         assert_eq!(replay.popup_key, "77");
         assert_eq!(replay.prefix, b"g");
         assert_eq!((cursor, size), ((0, 4), (8, 30)));
         // The same place is not asked about twice, answered or not.
-        assert!(s.overlay.replay_wanted().is_none());
+        assert!(s.replay_wanted().is_none());
         let out = s
             .overlay
-            .on_replayed(engine_frame(1, 0, b"\x1b[2;4H[git]\x1b[1;5H"));
+            .on_replayed(engine_frame(1, 0, b"\x1b[2;4H[git]\x1b[1;5H"), s.now);
         s.terminal.process(&out);
         assert_eq!(s.screen(), "P> g\n   [git]");
         assert_eq!(s.overlay.mirror().contents(), "P> g");
@@ -1307,17 +1406,17 @@ mod tests {
         s.shell_writes(b"i");
         for _ in 0..2 {
             s.shell_writes(b"\x1b[H\x1b[2JP> gi");
-            let (_, (cursor, _)) = s.overlay.replay_wanted().expect("a request to send");
+            let (_, (cursor, _)) = s.replay_wanted().expect("a request to send");
             assert_eq!(cursor, (0, 4), "one column before the cursor, as at first");
             let frame = engine_frame(1, 0, b"\x1b[2;4H[git]\x1b[1;5H");
-            let out = s.overlay.on_replayed(frame);
+            let out = s.overlay.on_replayed(frame, s.now);
             s.terminal.process(&out);
             assert_eq!(s.terminal.screen().cursor_position(), (0, 5));
             // Moved again, it is asked again the same way.
             s.shell_writes(b"\x1b[H\x1b[2J\r\nP> gi");
-            let (_, (cursor, _)) = s.overlay.replay_wanted().expect("a request to send");
+            let (_, (cursor, _)) = s.replay_wanted().expect("a request to send");
             assert_eq!(cursor, (1, 4));
-            let out = s.overlay.on_replayed(engine_frame(2, 1, b""));
+            let out = s.overlay.on_replayed(engine_frame(2, 1, b""), s.now);
             s.terminal.process(&out);
         }
     }
@@ -1329,7 +1428,7 @@ mod tests {
         s.shell_writes(&requested("a-long-na", 2));
         s.shell_writes(b"\x1b[H\x1b[2JP> ls a-long-na");
         assert_eq!(s.overlay.mirror().cursor(), (1, 5));
-        assert!(s.overlay.replay_wanted().is_some());
+        assert!(s.replay_wanted().is_some());
     }
 
     #[test]
@@ -1339,7 +1438,7 @@ mod tests {
         s.shell_writes(&requested("g", 1));
         // The line is drawn elsewhere with other text.
         s.shell_writes(b"\x1b[H\x1b[2JP> ls");
-        assert!(s.overlay.replay_wanted().is_none());
+        assert!(s.replay_wanted().is_none());
         // The adapter takes the popup away: the request goes with it.
         s.shell_writes(b"\x1b[H\x1b[2JP> g");
         assert!(s.overlay.replay_pending());
@@ -1361,7 +1460,7 @@ mod tests {
         // has put the popup's rows somewhere the mirror does not know.
         s.terminal.screen_mut().set_size(non_zero(6), non_zero(20));
         s.terminal.process(b"\x1b[1;1H[git] stray");
-        let out = s.overlay.on_resize(6, 20);
+        let out = s.overlay.on_resize(6, 20, s.now);
         assert!(
             !out.ends_with(CURSOR_QUERY),
             "the mirror is what is shown now"
@@ -1370,7 +1469,7 @@ mod tests {
         s.assert_terminal_is_the_mirror();
         assert_eq!(s.screen(), "one\ntwo\nP> g");
         s.shell_writes(b"\r\x1b[JP> g");
-        let (_, (cursor, size)) = s.overlay.replay_wanted().expect("a request to send");
+        let (_, (cursor, size)) = s.replay_wanted().expect("a request to send");
         assert_eq!((cursor, size), ((2, 4), (6, 20)));
     }
 
@@ -1380,7 +1479,7 @@ mod tests {
         s.shell_writes(b"1\r\n2\r\n3\r\n4\r\n5\r\nP> g");
         s.shell_writes(&git_under(5));
         s.terminal.screen_mut().set_size(non_zero(4), non_zero(30));
-        let out = s.overlay.on_resize(4, 30);
+        let out = s.overlay.on_resize(4, 30, s.now);
         s.terminal.process(&out);
         s.assert_terminal_is_the_mirror();
         assert_eq!(s.screen(), "3\n4\n5\nP> g");
@@ -1395,7 +1494,7 @@ mod tests {
         // row down meanwhile. The shell redraws nothing.
         s.terminal
             .process(b"\x1b[2J\x1b[2;1HP> g\x1b[3;4H[git]\x1b[2;5H");
-        let out = s.overlay.on_resize(8, 30);
+        let out = s.overlay.on_resize(8, 30, s.now);
         s.terminal.process(&out);
         assert_eq!(s.screen(), "P> g\n   [git]");
         assert!(s.overlay.popup().is_some());
@@ -1406,25 +1505,30 @@ mod tests {
 
     #[test]
     fn a_resize_long_after_the_last_popup_only_asks_where_the_line_is() {
-        let mut s = Session::new(8, 30);
-        s.shell_writes(b"P> g");
-        s.shell_writes(&git_under(0));
-        s.shell_writes(&report(b"clear"));
-        // Heard of at once, the terminal may have had the size already when
-        // the popup was removed.
-        assert!(s.overlay.touched());
-        s.overlay.settle_touches();
-        assert_eq!(s.overlay.on_resize(8, 20), CURSOR_QUERY);
-        assert_eq!(s.overlay.on_resize(8, 20), CURSOR_QUERY);
+        for (after, repaints) in [
+            (RESIZE_LATE - Duration::from_millis(1), true),
+            (RESIZE_LATE, false),
+        ] {
+            let mut s = Session::new(8, 30);
+            s.shell_writes(b"P> g");
+            s.shell_writes(&git_under(0));
+            s.shell_writes(&report(b"clear"));
+            // Heard of soon after, the terminal may have had the size
+            // already when the popup was removed, and put it elsewhere.
+            s.wait(after);
+            let out = s.overlay.on_resize(8, 20, s.now);
+            assert_eq!(out != CURSOR_QUERY, repaints, "{after:?}: {out:?}");
+            assert_eq!(s.overlay.on_resize(8, 20, s.now), CURSOR_QUERY);
+        }
     }
 
     #[test]
     fn the_terminal_is_asked_when_the_shells_own_screen_is_back() {
         let mut s = Session::new(8, 30);
         s.shell_writes(b"one\r\nP> vim\r\n");
-        let out = s.overlay.on_output(b"\x1b[?1049h\x1b[H~");
+        let out = s.overlay.on_output(b"\x1b[?1049h\x1b[H~", s.now);
         assert!(!out.terminal.ends_with(CURSOR_QUERY));
-        let out = s.overlay.on_output(b"\x1b[?1049l");
+        let out = s.overlay.on_output(b"\x1b[?1049l", s.now);
         assert!(out.terminal.ends_with(CURSOR_QUERY), "{:?}", out.terminal);
         // The terminal has the line a row lower than the mirror.
         s.shell_writes(b"P> g");
@@ -1438,12 +1542,12 @@ mod tests {
     fn an_answer_that_comes_on_the_alternate_screen_is_asked_for_again() {
         let mut s = Session::new(8, 30);
         s.shell_writes(b"one\r\nP> ");
-        assert_eq!(s.overlay.on_resize(8, 20), CURSOR_QUERY);
+        assert_eq!(s.overlay.on_resize(8, 20, s.now), CURSOR_QUERY);
         s.shell_writes(b"\x1b[?1049h\x1b[5;1H");
         s.terminal_sends(b"\x1b[2;4R");
         // Nothing of the program's screen is moved.
         assert_eq!(s.overlay.mirror().cursor(), (4, 0));
-        let out = s.overlay.on_output(b"\x1b[?1049l");
+        let out = s.overlay.on_output(b"\x1b[?1049l", s.now);
         assert!(out.terminal.ends_with(CURSOR_QUERY), "{:?}", out.terminal);
         assert_eq!(s.overlay.mirror().cursor(), (1, 3));
     }
@@ -1455,41 +1559,41 @@ mod tests {
         let frame = requested("g", 0);
         let (first, second) = frame.split_at(frame.len() - 30);
         s.shell_writes(first);
-        s.overlay.on_resize(8, 20);
+        s.overlay.on_resize(8, 20, s.now);
         s.shell_writes(second);
         // Nothing of the frame is taken for the shell's own output.
         assert_eq!(s.overlay.mirror().contents(), "P> g");
         assert!(s.overlay.popup().is_none());
         s.terminal_sends(b"\x1b[1;5R");
-        assert!(s.overlay.replay_wanted().is_some());
+        assert!(s.replay_wanted().is_some());
     }
 
     #[test]
     fn the_terminal_is_not_asked_inside_a_sequence_or_on_the_alternate_screen() {
         let mut s = Session::new(8, 30);
         s.shell_writes(b"P> \x1b[3");
-        assert!(s.overlay.on_resize(8, 20).is_empty());
-        let out = s.overlay.on_output(b"1mg");
+        assert!(s.overlay.on_resize(8, 20, s.now).is_empty());
+        let out = s.overlay.on_output(b"1mg", s.now);
         assert!(out.terminal.ends_with(CURSOR_QUERY), "{:?}", out.terminal);
         s.terminal_sends(b"\x1b[1;5R");
 
         s.shell_writes(b"\x1b[?1049h");
-        assert!(s.overlay.on_resize(8, 30).is_empty());
+        assert!(s.overlay.on_resize(8, 30, s.now).is_empty());
         // A program's own question is answered to the program.
         s.terminal_sends(b"\x1b[3;4R");
         assert_eq!(s.to_shell, b"\x1b[3;4R");
-        let out = s.overlay.on_output(b"\x1b[?1049l");
+        let out = s.overlay.on_output(b"\x1b[?1049l", s.now);
         assert!(out.terminal.ends_with(CURSOR_QUERY), "{:?}", out.terminal);
     }
 
     #[test]
     fn the_terminals_answer_is_kept_from_the_shell_and_keys_are_not() {
         let mut s = Session::new(8, 30);
-        s.overlay.ask_cursor();
+        s.overlay.ask_cursor(s.now);
         // Cut in two by the read, with keys on both sides.
         s.terminal_sends(b"ab\x1b[3;");
         assert_eq!(s.to_shell, b"ab");
-        assert!(s.overlay.input_held());
+        assert!(!s.overlay.input_held.is_empty());
         s.terminal_sends(b"1Rcd");
         assert_eq!(s.to_shell, b"abcd");
         assert_eq!(s.overlay.mirror().cursor(), (2, 0));
@@ -1501,20 +1605,22 @@ mod tests {
     #[test]
     fn a_key_that_starts_like_an_answer_is_passed_on_when_nothing_follows() {
         let mut s = Session::new(8, 30);
-        s.overlay.ask_cursor();
+        s.overlay.ask_cursor(s.now);
         s.terminal_sends(b"\x1b");
+        s.wait(INPUT_HELD - Duration::from_millis(1));
         assert!(s.to_shell.is_empty());
-        assert_eq!(s.overlay.release_input(), b"\x1b");
+        s.wait(Duration::from_millis(1));
+        assert_eq!(s.to_shell, b"\x1b");
         // An arrow key is not held at all.
         s.terminal_sends(b"\x1b[A");
-        assert_eq!(s.to_shell, b"\x1b[A");
+        assert_eq!(s.to_shell, b"\x1b\x1b[A");
     }
 
     #[test]
     fn only_the_answer_to_the_last_question_moves_the_mirror() {
         let mut s = Session::new(8, 30);
-        s.overlay.ask_cursor();
-        s.overlay.on_resize(8, 20);
+        s.overlay.ask_cursor(s.now);
+        s.overlay.on_resize(8, 20, s.now);
         s.terminal_sends(b"\x1b[5;1R");
         assert_eq!(s.overlay.mirror().cursor(), (0, 0));
         assert!(s.overlay.awaiting_cursor());
@@ -1528,30 +1634,34 @@ mod tests {
     fn a_terminal_that_does_not_answer_is_not_waited_for_forever() {
         let mut s = Session::new(8, 30);
         s.shell_writes(b"P> g");
-        s.overlay.ask_cursor();
+        s.overlay.ask_cursor(s.now);
         s.shell_writes(&git_under(0));
         assert!(s.overlay.popup().is_none(), "no popup before the answer");
-        let out = s.overlay.on_cursor_timeout();
-        s.terminal.process(&out);
+        s.wait(CURSOR_REPLY_TIMEOUT - Duration::from_millis(1));
+        assert!(s.overlay.popup().is_none(), "no popup before the answer");
+        s.wait(Duration::from_millis(1));
         assert_eq!(s.screen(), "P> g\n   [git]");
         // A late answer is still not a key.
+        s.wait(CURSOR_REPLY_LATE - Duration::from_millis(1));
         s.terminal_sends(b"\x1b[1;5R");
         assert!(s.to_shell.is_empty());
-        s.overlay.forget_questions();
+        // An answer later than its question's window is a key.
+        s.overlay.ask_cursor(s.now);
+        s.wait(CURSOR_REPLY_TIMEOUT + CURSOR_REPLY_LATE);
         s.terminal_sends(b"\x1b[1;5R");
         assert_eq!(s.to_shell, b"\x1b[1;5R");
     }
 
     #[test]
     fn a_question_asked_after_a_timeout_outlives_the_late_window() {
-        // The first answer is late, and a resize asks again before the late
-        // window ends. Its answer is still the proxy's, not keys.
+        // The first question is not answered in time, and a resize asks
+        // again shortly before the first one's late window ends. The answer
+        // that then comes is the proxy's, not keys.
         let mut s = Session::new(8, 30);
-        s.overlay.ask_cursor();
-        s.overlay.on_cursor_timeout();
-        s.terminal_sends(b"\x1b[1;1R");
-        assert_eq!(s.overlay.on_resize(8, 20), CURSOR_QUERY);
-        s.overlay.forget_questions();
+        s.overlay.ask_cursor(s.now);
+        s.wait(CURSOR_REPLY_TIMEOUT + CURSOR_REPLY_LATE - Duration::from_millis(100));
+        assert_eq!(s.overlay.on_resize(8, 20, s.now), CURSOR_QUERY);
+        s.wait(Duration::from_millis(100));
         s.terminal_sends(b"\x1b[3;1R");
         assert!(s.to_shell.is_empty());
         assert_eq!(s.overlay.mirror().cursor(), (2, 0));
@@ -1563,11 +1673,11 @@ mod tests {
         // What was on the screen before the proxy started; the mirror has
         // not seen it.
         s.terminal.process(b"old 1\r\nold 2\r\nold 3\r\n");
-        assert_eq!(s.overlay.ask_cursor(), CURSOR_QUERY);
+        assert_eq!(s.overlay.ask_cursor(s.now), CURSOR_QUERY);
         s.shell_writes(b"P> g");
         s.terminal_sends(b"\x1b[4;1R");
         // The adapter is told the row the terminal has the line on.
-        let out = s.overlay.on_output(&report(b"cursor?"));
+        let out = s.overlay.on_output(&report(b"cursor?"), s.now);
         assert_eq!(out.shell, b"\x1b[4;5R");
         s.shell_writes(&git_under(3));
         assert_eq!(s.screen(), "old 1\nold 2\nold 3\nP> g\n   [git]");
@@ -1622,39 +1732,51 @@ mod tests {
     /// A terminal, a shell with the adapter, and a multiplexer that resizes
     /// the terminal, with everything that can be late arriving late: the
     /// resize signal to the proxy and to the shell, and the terminal's
-    /// answers. The steps are drawn from a seed, so a run can be repeated.
+    /// answers. Time passes on a clock of the simulation's own, and the proxy
+    /// does what comes due as its loop would. The steps are drawn from a
+    /// seed, so a run can be repeated.
+    ///
+    /// The terminal answers within a second, and the proxy hears of a resize
+    /// within `SIGNAL_LATE` of the terminal changing: that is what the
+    /// 250 ms rule for a repaint after a resize relies on.
     struct Simulation {
         overlay: Overlay,
         terminal: vt100::Parser,
         rng: u64,
+        now: Instant,
         /// The size the shell believes the terminal has.
         shell_size: (u16, u16),
         line: String,
         in_program: bool,
-        proxy_signal_due: bool,
+        /// When the proxy will have heard of a resize it has not yet.
+        proxy_signal_by: Option<Instant>,
         shell_signal_due: Option<(u16, u16)>,
-        answers_due: std::collections::VecDeque<Vec<u8>>,
+        /// The terminal's answers on their way, and when each arrives.
+        answers_due: std::collections::VecDeque<(Instant, Vec<u8>)>,
         trace: Vec<String>,
     }
 
     const POPUP_ROWS: u16 = 2;
+    const SIGNAL_LATE: Duration = Duration::from_millis(200);
 
     impl Simulation {
         fn new(seed: u64) -> Self {
             let (rows, cols) = (10, 30);
+            let now = Instant::now();
             let mut sim = Self {
-                overlay: Overlay::new(rows, cols, KEY),
+                overlay: Overlay::new(rows, cols, KEY, now),
                 terminal: vt100::Parser::new(non_zero(rows), non_zero(cols), 0),
                 rng: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+                now,
                 shell_size: (rows, cols),
                 line: String::new(),
                 in_program: false,
-                proxy_signal_due: false,
+                proxy_signal_by: None,
                 shell_signal_due: None,
                 answers_due: Default::default(),
                 trace: Vec::new(),
             };
-            let query = sim.overlay.ask_cursor();
+            let query = sim.overlay.ask_cursor(now);
             sim.terminal_gets(&query);
             sim.shell_writes(b"P> ");
             sim
@@ -1667,8 +1789,13 @@ mod tests {
             self.rng % below
         }
 
+        fn pick_of<T: Copy>(&mut self, values: &[T]) -> T {
+            values[usize::try_from(self.pick(values.len() as u64)).unwrap()]
+        }
+
         /// The terminal takes bytes, and answers a cursor question with
-        /// where its cursor is when it reads the question.
+        /// where its cursor is when it reads the question. Answers arrive in
+        /// order, some soon and some after the proxy has stopped waiting.
         fn terminal_gets(&mut self, bytes: &[u8]) {
             let mut rest = bytes;
             while let Some(at) = rest
@@ -1677,8 +1804,15 @@ mod tests {
             {
                 self.terminal.process(&rest[..at]);
                 let (row, col) = self.terminal.screen().cursor_position();
-                self.answers_due
-                    .push_back(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
+                let late = Duration::from_millis(self.pick_of(&[0, 1, 10, 100, 400, 1000]));
+                let arrives = self
+                    .answers_due
+                    .back()
+                    .map_or(self.now + late, |&(last, _)| last.max(self.now + late));
+                self.answers_due.push_back((
+                    arrives,
+                    format!("\x1b[{};{}R", row + 1, col + 1).into_bytes(),
+                ));
                 rest = &rest[at + CURSOR_QUERY.len()..];
             }
             self.terminal.process(rest);
@@ -1694,7 +1828,7 @@ mod tests {
             let mut answered = Vec::new();
             for part in [&bytes[..cut], &bytes[cut..]] {
                 if !part.is_empty() {
-                    let out = self.overlay.on_output(part);
+                    let out = self.overlay.on_output(part, self.now);
                     self.terminal_gets(&out.terminal);
                     answered.extend(out.shell);
                 }
@@ -1779,21 +1913,28 @@ mod tests {
                     let cols = 20 + u16::try_from(self.pick(20)).unwrap();
                     self.trace
                         .push(format!("the terminal becomes {rows}x{cols}"));
+                    // Like a real one, and unlike `vt100`, a terminal that
+                    // loses rows keeps the line the cursor is on and lets the
+                    // top go.
+                    let below =
+                        (self.terminal.screen().cursor_position().0 + 1).saturating_sub(rows);
+                    if below > 0 {
+                        self.terminal
+                            .process(format!("\x1b[{below}S\x1b[{below}A").as_bytes());
+                    }
                     self.terminal
                         .screen_mut()
                         .set_size(non_zero(rows), non_zero(cols));
-                    self.proxy_signal_due = true;
+                    // One signal is on its way for any number of changes.
+                    let late = Duration::from_millis(self.pick(SIGNAL_LATE.as_millis() as u64));
+                    self.proxy_signal_by.get_or_insert(self.now + late);
                 }
-                5 if self.proxy_signal_due => self.signal_proxy(),
+                5 if self.proxy_signal_by.is_some() => self.signal_proxy(),
                 6 if self.shell_signal_due.is_some() => self.signal_shell(),
                 7 if !self.answers_due.is_empty() => self.answer(),
                 8 => {
-                    // No signal is on its way: the terminal has the size the
-                    // proxy knows, and has had it since the last popup.
-                    if !self.proxy_signal_due {
-                        self.overlay.settle_touches();
-                    }
-                    self.quiet();
+                    let by = Duration::from_millis(self.pick_of(&[1, 10, 40, 100, 260, 400]));
+                    self.wait(by);
                 }
                 9 if !self.in_program => {
                     self.trace.push("a program takes the screen".into());
@@ -1820,9 +1961,9 @@ mod tests {
 
         fn signal_proxy(&mut self) {
             self.trace.push("the proxy hears of the resize".into());
-            self.proxy_signal_due = false;
+            self.proxy_signal_by = None;
             let (rows, cols) = self.terminal.screen().size();
-            let query = self.overlay.on_resize(rows.get(), cols.get());
+            let query = self.overlay.on_resize(rows.get(), cols.get(), self.now);
             self.terminal_gets(&query);
             self.shell_signal_due = Some((rows.get(), cols.get()));
         }
@@ -1838,19 +1979,53 @@ mod tests {
 
         fn answer(&mut self) {
             self.trace.push("the terminal answers".into());
-            let answer = self.answers_due.pop_front().unwrap();
-            let out = self.overlay.on_input(&answer);
+            let (_, answer) = self.answers_due.pop_front().unwrap();
+            let out = self.overlay.on_input(&answer, self.now);
             self.terminal_gets(&out.terminal);
             assert!(out.shell.is_empty(), "an answer reached the shell");
         }
 
-        /// The shell has been quiet for a moment.
-        fn quiet(&mut self) {
-            if let Some((_, (cursor, size))) = self.overlay.replay_wanted() {
-                self.trace.push("the engine is asked again".into());
-                if let Some(frame) = Self::engine(cursor, size) {
-                    let out = self.overlay.on_replayed(frame);
-                    self.terminal_gets(&out);
+        /// Time passes: what is on its way arrives when it is due, and the
+        /// proxy wakes when it asks to, does what came due, and asks the
+        /// engine again once the shell has been quiet.
+        fn wait(&mut self, by: Duration) {
+            self.trace.push(format!("{by:?} pass"));
+            let until = self.now + by;
+            for turn in 0.. {
+                assert!(turn < 1000, "the proxy wakes without end");
+                let next = [
+                    Some(until),
+                    self.proxy_signal_by,
+                    self.answers_due.front().map(|&(at, _)| at),
+                    self.overlay.next_deadline(),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap();
+                self.now = self.now.max(next);
+                if self.proxy_signal_by.is_some_and(|at| at <= self.now) {
+                    self.signal_proxy();
+                }
+                while self
+                    .answers_due
+                    .front()
+                    .is_some_and(|&(at, _)| at <= self.now)
+                {
+                    self.answer();
+                }
+                let tick = self.overlay.on_tick(self.now);
+                self.terminal_gets(&tick.output.terminal);
+                assert!(tick.output.shell.is_empty(), "an answer reached the shell");
+                if let Some((_, (cursor, size))) = self.overlay.replay_wanted(self.now) {
+                    self.trace.push("the engine is asked again".into());
+                    if let Some(frame) = Self::engine(cursor, size) {
+                        let out = self.overlay.on_replayed(frame, self.now);
+                        self.terminal_gets(&out);
+                    }
+                }
+                if self.now >= until {
+                    break;
                 }
             }
         }
@@ -1858,7 +2033,7 @@ mod tests {
         /// Everything that was late arrives.
         fn settle(&mut self) {
             for _ in 0..8 {
-                if self.proxy_signal_due {
+                if self.proxy_signal_by.is_some() {
                     self.signal_proxy();
                 }
                 if self.shell_signal_due.is_some() {
@@ -1867,7 +2042,7 @@ mod tests {
                 while !self.answers_due.is_empty() {
                     self.answer();
                 }
-                self.quiet();
+                self.wait(REPLAY_QUIET);
             }
         }
 

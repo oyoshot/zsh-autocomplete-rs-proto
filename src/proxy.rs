@@ -43,23 +43,6 @@ pub const ENV_ACTIVE: &str = "ZACRS_PROXY";
 pub const ENV_KEY: &str = "ZACRS_PROXY_KEY";
 /// Set to a file to have the proxy write what it does there.
 const ENV_LOG: &str = "ZACRS_PROXY_LOG";
-/// How long the terminal has to say where its cursor is.
-const CURSOR_REPLY_TIMEOUT: Duration = Duration::from_millis(300);
-/// How long after that an answer is still taken for one and not for a key.
-const CURSOR_REPLY_LATE: Duration = Duration::from_secs(3);
-/// How long the start of what may be the terminal's answer is kept from the
-/// shell while the rest has not come.
-const INPUT_HELD: Duration = Duration::from_millis(20);
-/// How long after a popup was drawn or removed a resize may still be heard
-/// of that the terminal had seen before.
-const RESIZE_LATE: Duration = Duration::from_millis(250);
-/// How long a frame may be on its way. The adapter writes it at once, so a
-/// frame whose end mark has not come by then never will: the adapter was cut
-/// off while writing it. What the shell wrote since is held until then.
-const FRAME_LATE: Duration = Duration::from_secs(1);
-/// How long the shell has to be quiet before a request is sent again for a
-/// popup that went when its line moved.
-const REPLAY_QUIET: Duration = Duration::from_millis(30);
 /// How long the engine has to answer a request sent again. The proxy passes
 /// nothing on while it waits.
 const REPLAY_TIMEOUT: Duration = Duration::from_millis(200);
@@ -356,7 +339,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
     // Asked to end: leave the loop, so that the terminal is put back.
     let stopped = Signals::on(&[SIGTERM, SIGHUP])?;
 
-    let mut overlay = Overlay::new(rows, cols, key.as_bytes());
+    let mut overlay = Overlay::new(rows, cols, key.as_bytes(), Instant::now());
     // A workaround for herdr; nothing elsewhere.
     let mut herdr = Herdr::inside(child.process_id());
     let raw = RawMode::enable()?;
@@ -366,33 +349,11 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
     let mut pending: Vec<u8> = Vec::new();
     // The terminal is not empty and its cursor is not at the top when the
     // proxy starts. Ask where it is before anything is drawn.
-    to_terminal.write_all(&overlay.ask_cursor())?;
-    let mut cursor_asked: Option<Instant> = None;
-    let mut cursor_late: Option<Instant> = None;
-    let mut input_held: Option<Instant> = None;
-    // The count of popups drawn and removed, and when it last changed.
-    let mut touched: (u64, Instant) = (0, Instant::now());
-    // When the shell last wrote or the screen last changed.
-    let mut quiet_since = Instant::now();
+    to_terminal.write_all(&overlay.ask_cursor(Instant::now()))?;
     let mut exited = None;
-    // When a frame was seen to start whose end mark has not come.
-    let mut frame_since: Option<Instant> = None;
 
     let result: io::Result<Ended> = (|| {
         loop {
-            if overlay.awaiting_cursor() {
-                cursor_asked.get_or_insert_with(Instant::now);
-            } else {
-                cursor_asked = None;
-            }
-            if overlay.frame_open() {
-                frame_since.get_or_insert_with(Instant::now);
-            } else {
-                frame_since = None;
-            }
-            if touched.0 != overlay.touches() {
-                touched = (overlay.touches(), Instant::now());
-            }
             let shell_events = if pending.is_empty() {
                 POLLIN
             } else {
@@ -413,23 +374,16 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 waiting(&stopped.reader, POLLIN),
             ];
             let timeout = [
-                cursor_asked.map(|at| CURSOR_REPLY_TIMEOUT.saturating_sub(at.elapsed())),
-                cursor_late.map(|at| CURSOR_REPLY_LATE.saturating_sub(at.elapsed())),
-                input_held.map(|at| INPUT_HELD.saturating_sub(at.elapsed())),
-                frame_since.map(|at| FRAME_LATE.saturating_sub(at.elapsed())),
-                herdr.as_ref().map(Herdr::wait),
                 overlay
-                    .replay_pending()
-                    .then(|| REPLAY_QUIET.saturating_sub(quiet_since.elapsed())),
+                    .next_deadline()
+                    .map(|at| at.saturating_duration_since(Instant::now())),
+                herdr.as_ref().map(Herdr::wait),
             ]
             .into_iter()
             .flatten()
             .min();
             poll(&mut fds, timeout)?;
             let [shell_fd, terminal_fd, resized_fd, child_fd, stopped_fd] = fds;
-            if shell_fd.revents & POLLIN != 0 || resized_fd.revents != 0 {
-                quiet_since = Instant::now();
-            }
 
             if stopped_fd.revents != 0 {
                 return Ok(Ended::Stopped);
@@ -437,11 +391,6 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
 
             if resized_fd.revents != 0 {
                 resized.drain();
-                // No resize was heard of for a while after the last popup
-                // was drawn or removed: the terminal had the mirror's size.
-                if touched.1.elapsed() >= RESIZE_LATE {
-                    overlay.settle_touches();
-                }
                 let (cols, rows) = crossterm::terminal::size()?;
                 pty.master
                     .resize(PtySize {
@@ -451,8 +400,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                         pixel_height: 0,
                     })
                     .map_err(io::Error::other)?;
-                to_terminal.write_all(&overlay.on_resize(rows, cols))?;
-                cursor_asked = None;
+                to_terminal.write_all(&overlay.on_resize(rows, cols, Instant::now()))?;
                 log.event(|| format!("resize to {rows}x{cols}"), &overlay);
             }
 
@@ -462,10 +410,9 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                     // The terminal has gone.
                     return Ok(Ended::Stopped);
                 }
-                let input = overlay.on_input(&buffer[..n]);
+                let input = overlay.on_input(&buffer[..n], Instant::now());
                 to_terminal.write_all(&input.terminal)?;
                 pending.extend(input.shell);
-                input_held = overlay.input_held().then(Instant::now);
                 if let Some(answered) = overlay.take_answered() {
                     log.event(|| answered.to_string(), &overlay);
                 }
@@ -490,7 +437,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                         Err(err) => return Err(err),
                         Ok(n) => {
-                            let output = overlay.on_output(&buffer[..n]);
+                            let output = overlay.on_output(&buffer[..n], Instant::now());
                             to_terminal.write_all(&output.terminal)?;
                             pending.extend(output.shell);
                             log.event(
@@ -508,9 +455,11 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 }
             }
 
-            if input_held.is_some_and(|at| at.elapsed() >= INPUT_HELD) {
-                pending.extend(overlay.release_input());
-                input_held = None;
+            let tick = overlay.on_tick(Instant::now());
+            to_terminal.write_all(&tick.output.terminal)?;
+            pending.extend(tick.output.shell);
+            for event in tick.events {
+                log.event(|| event.into(), &overlay);
             }
 
             if !pending.is_empty() {
@@ -526,34 +475,16 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 }
             }
 
-            if cursor_asked.is_some_and(|at| at.elapsed() >= CURSOR_REPLY_TIMEOUT) {
-                to_terminal.write_all(&overlay.on_cursor_timeout())?;
-                cursor_asked = None;
-                cursor_late = Some(Instant::now());
-                log.event(|| "no answer from the terminal".into(), &overlay);
-            }
-            if cursor_late.is_some_and(|at| at.elapsed() >= CURSOR_REPLY_LATE) {
-                overlay.forget_questions();
-                cursor_late = None;
-            }
-            if frame_since.is_some_and(|at| at.elapsed() >= FRAME_LATE) {
-                to_terminal.write_all(&overlay.abandon_frame())?;
-                frame_since = None;
-                log.event(|| "gave up a frame without its end".into(), &overlay);
-            }
-
             if let Some(herdr) = &mut herdr
                 && let Some(news) = herdr.update(|| pty.master.process_group_leader())
             {
                 log.event(|| news, &overlay);
             }
 
-            if quiet_since.elapsed() >= REPLAY_QUIET
-                && let Some((request, (cursor, size))) = overlay.replay_wanted()
-            {
+            if let Some((request, (cursor, size))) = overlay.replay_wanted(Instant::now()) {
                 let event = match replay(&request, cursor, size) {
                     Ok(Some(frame)) => {
-                        to_terminal.write_all(&overlay.on_replayed(frame))?;
+                        to_terminal.write_all(&overlay.on_replayed(frame, Instant::now()))?;
                         "asked the engine again"
                     }
                     Ok(None) => "asked the engine again: no popup",

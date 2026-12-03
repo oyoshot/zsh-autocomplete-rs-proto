@@ -119,8 +119,10 @@ the new cursor and size with the options it was shown with, and only if
   a line the model cut when the terminal narrowed stays cut when it widens.
 - The check that the screen still shows the popup's text compares the word
   the popup is for. For an empty word, as after `git `, nothing is compared.
-- A terminal's answer and Shift+F3 are the same bytes. While an answer is
-  awaited, 300 ms after the start and after a resize, the key is taken for it.
+- A terminal's answer and Shift+F3 are the same bytes. Until the terminal
+  answers a question of the proxy's, for at most 3.3 s, the key is taken for
+  the answer. The proxy asks at the start, after a resize, and when a
+  full-screen program gives the screen back.
 - Tested in tmux and on a pseudo-terminal a test plays the terminal of, and
   used day to day in herdr inside Ghostty, on Linux under WSL. Not yet tried
   in other terminal emulators, or on macOS.
