@@ -35,9 +35,11 @@ proxy="${$(<"$HOME/state")#*:}"
 shells=("${(@f)$(<"$HOME/shells")}")
 waiting=$shells[1] inner=$shells[2]
 
-# <pid>: sets reply to the group in front on its terminal and its own.
+# <pid>: sets reply to the group in front on its terminal and its own. Fails
+# for a process that has gone.
 groups_of() {
-    local stat="$(<"/proc/$1/stat")"
+    local stat
+    { stat="$(<"/proc/$1/stat")" } 2>/dev/null || return 1
     local -a fields=(${=${stat##*\) }})
     reply=($fields[6] $fields[3])
 }
@@ -50,11 +52,14 @@ hinted() {
         kids+=(${=${"$(<$task/children)"}})
     done
     REPLY=''
+    local environ
     for kid in $kids; do
-        [[ -r /proc/$kid/environ ]] || continue
-        groups_of $kid
+        # A child may be on its way out, and its files under /proc no longer
+        # readable, between one look and the next.
+        groups_of $kid || continue
         (( reply[2] == front )) || continue
-        REPLY+="${${(0)"$(</proc/$kid/environ)"}[(r)HERDR_AGENT=*]} "
+        { environ=$(</proc/$kid/environ) } 2>/dev/null || continue
+        REPLY+="${${(0)environ}[(r)HERDR_AGENT=*]} "
     done
 }
 # The proxy and the terminal's front are in <group>, for <what>.
