@@ -61,11 +61,12 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
   daemon that does not take the connection at once is not waited for. Keys
   and the shell's output pass while the daemon renders, for up to a second;
   an answer that comes after the line has moved, the terminal has changed or
-  the adapter has reported is not shown. One that comes while the shell is in
-  the middle of writing is not shown either, and the daemon is asked again
-  once the shell is quiet. A daemon that cannot be reached or has not answered
-  in that second is asked once more a second later, if the line is still
-  there.
+  the adapter has reported is not shown. A daemon that cannot be reached or
+  has not answered in that second is asked once more a second later, if the
+  line is still there. So is one whose answer comes while the line cannot take
+  it, such as with the shell's output stopped inside a sequence or the cursor
+  elsewhere for the moment, once the line is back and the shell quiet. The
+  daemon is asked once more at most for a place.
 - What the shell writes after a frame's start mark is held until its end mark.
   An end mark that has not come after a second, or after more than a frame can
   be, never will: the adapter was cut off. What was held then goes to the
@@ -144,6 +145,10 @@ the new cursor and size with the options it was shown with, and only if
   a line the model cut when the terminal narrowed stays cut when it widens.
 - The check that the screen still shows the popup's text compares the word
   the popup is for. For an empty word, as after `git `, nothing is compared.
+- A popup is drawn again where it was as long as the line stays on its row.
+  When the shell draws the line again at another column without the adapter
+  being called, such as with a prompt that changes width, the popup stays
+  where it was until the next key.
 - A terminal's answer and Shift+F3 are the same bytes. Until the terminal
   answers a question of the proxy's, for at most 3.3 s, the key is taken for
   the answer. The proxy asks at the start, after a resize, and when a

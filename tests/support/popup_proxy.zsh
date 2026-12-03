@@ -92,9 +92,14 @@ row4="${pty_output##*$'\e[4;'}"
 [[ "$pty_output" != *$'\e[6n'* ]] || fail 'asked the terminal about a screen the proxy had just drawn'
 [[ "$pty_output" != *59269672* ]] || fail "a report for the proxy reached the terminal"
 [[ "$(<"$HOME/proxy.log")" == *'asked the engine again'* ]] || fail 'the popup did not come from the daemon'
-[[ "$ZACRS_TEST_CASE" != silent ||
-    "$(<"$HOME/proxy.log")" == *'the engine did not answer'*'asked the engine again'*'the engine answered: size='* ]] ||
-    fail 'the popup did not come from asking once more'
+if [[ "$ZACRS_TEST_CASE" == silent ]]; then
+    # The popup drawn is the frame the daemon gave when asked once more.
+    typeset -a log_lines=("${(@f)$(<"$HOME/proxy.log")}")
+    integer unanswered=${log_lines[(i)the engine did not answer: *]}
+    integer drawn=${log_lines[(I)the engine answered: size=*-> drawn]}
+    (( unanswered <= $#log_lines && drawn > unanswered )) ||
+        fail "the popup did not come from asking once more: ${(F)log_lines}"
+fi
 print -r -- "ok: under the proxy the popup comes back after a resize without a key ($ZACRS_TEST_CASE)"
 # What follows is the same whether the daemon answered at once.
 [[ "$ZACRS_TEST_CASE" != silent ]] || exit 0
