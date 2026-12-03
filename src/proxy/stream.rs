@@ -17,6 +17,8 @@ const MAX_REPORT: usize = 64 * 1024;
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
+/// The unit separator, between the fields of a frame's request.
+pub const US: u8 = 0x1f;
 const CAN: u8 = 0x18;
 const SUB: u8 = 0x1a;
 
@@ -293,7 +295,7 @@ impl Scanner {
     }
 }
 
-/// The bytes of a report with `key`, as the adapter writes one.
+/// The bytes of a report with `key`, as the adapter or the daemon writes one.
 pub fn report(key: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut bytes = b"\x1b]".to_vec();
     bytes.extend_from_slice(REPORT_NUMBER);

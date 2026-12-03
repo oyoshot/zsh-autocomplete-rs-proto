@@ -14,7 +14,7 @@ use crate::handoff::compute_reuse_token;
 use crate::input::{self, Action};
 use crate::protocol::{
     self, Request, Response, TextClearRequest, TextCompleteRequest, TextCompleteResult,
-    TextFrameHeader, TextOkHeader, TextRenderRequest, TextRequest, TextSessionRequest,
+    TextFrameHeader, TextRenderRequest, TextRequest, TextSessionRequest,
 };
 use crate::proxy::overlay::{EngineFrame, Handover, Replay};
 use crate::ui;
@@ -847,8 +847,6 @@ impl DaemonServer {
                     };
                 let handover = proxy_key.map(|key| Handover {
                     key,
-                    asked_row: cursor_row,
-                    size: (term_rows, term_cols),
                     replay: popup_key.clone().map(|popup_key| Replay {
                         socket: self.socket_path.clone(),
                         popup_key,
@@ -881,7 +879,7 @@ impl DaemonServer {
                         .as_deref()
                         .and_then(|key| self.overshoot_rescue_tsv(key, &prefix))
                         .unwrap_or_default();
-                    let response = self.handle_render(
+                    let response = self.handle_render_for(
                         RenderParams {
                             filesystem: file_candidates.clone(),
                             prefix: prefix.clone(),
@@ -894,6 +892,7 @@ impl DaemonServer {
                             command_context: command_context.clone(),
                         },
                         rescued.as_bytes(),
+                        handover.as_ref(),
                     );
                     match response {
                         Response::Success {
@@ -909,7 +908,9 @@ impl DaemonServer {
                                     shown_with.clone(),
                                 );
                             }
-                            write_rendered(&mut writer, tty_bytes, metadata, handover.as_ref());
+                            let meta = metadata.unwrap_or_default();
+                            let _ = protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
+                            let _ = writer.write_all(&tty_bytes);
                             let _ = writer.flush();
                         }
                         Response::Empty => {
@@ -936,7 +937,7 @@ impl DaemonServer {
                         })
                         .and_then(|key| self.get_active_popup(key));
                     let response = match shown {
-                        Some(shown) => self.handle_render(
+                        Some(shown) => self.handle_render_for(
                             RenderParams {
                                 filesystem: shown.filesystem,
                                 prefix,
@@ -949,6 +950,7 @@ impl DaemonServer {
                                 command_context: shown.shown_with.command_context,
                             },
                             shown.tsv.as_bytes(),
+                            handover.as_ref(),
                         ),
                         None => Response::Empty,
                     };
@@ -957,7 +959,9 @@ impl DaemonServer {
                             tty_bytes,
                             metadata,
                         } => {
-                            write_rendered(&mut writer, tty_bytes, metadata, handover.as_ref());
+                            let meta = metadata.unwrap_or_default();
+                            let _ = protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
+                            let _ = writer.write_all(&tty_bytes);
                         }
                         Response::Empty => {
                             let _ = writeln!(writer, "EMPTY");
@@ -988,7 +992,7 @@ impl DaemonServer {
                                 payload_bytes = cached_tsv.len()
                             )
                             .entered();
-                            let response = self.handle_render(
+                            let response = self.handle_render_for(
                                 RenderParams {
                                     filesystem: file_candidates.clone(),
                                     prefix: prefix.clone(),
@@ -1001,6 +1005,7 @@ impl DaemonServer {
                                     command_context: command_context.clone(),
                                 },
                                 cached_tsv.as_bytes(),
+                                handover.as_ref(),
                             );
                             match response {
                                 Response::Success {
@@ -1016,12 +1021,13 @@ impl DaemonServer {
                                             shown_with.clone(),
                                         );
                                     }
-                                    write_rendered(
+                                    let meta = metadata.unwrap_or_default();
+                                    let _ = protocol::write_text_ok(
                                         &mut writer,
-                                        tty_bytes,
-                                        metadata,
-                                        handover.as_ref(),
+                                        &meta,
+                                        tty_bytes.len(),
                                     );
+                                    let _ = writer.write_all(&tty_bytes);
                                     let _ = writer.flush();
                                 }
                                 Response::Empty => {
@@ -1068,7 +1074,7 @@ impl DaemonServer {
                     payload_bytes = tsv.len()
                 )
                 .entered();
-                let response = self.handle_render(
+                let response = self.handle_render_for(
                     RenderParams {
                         filesystem: file_candidates.clone(),
                         prefix: prefix.clone(),
@@ -1081,6 +1087,7 @@ impl DaemonServer {
                         command_context,
                     },
                     tsv.as_bytes(),
+                    handover.as_ref(),
                 );
 
                 match response {
@@ -1097,7 +1104,9 @@ impl DaemonServer {
                                 shown_with.clone(),
                             );
                         }
-                        write_rendered(&mut writer, tty_bytes, metadata, handover.as_ref());
+                        let meta = metadata.unwrap_or_default();
+                        let _ = protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
+                        let _ = writer.write_all(&tty_bytes);
                         let _ = writer.flush();
                     }
                     Response::Empty => {
@@ -1476,6 +1485,17 @@ impl DaemonServer {
     }
 
     fn handle_render(&mut self, params: RenderParams, candidates_tsv: &[u8]) -> Response {
+        self.handle_render_for(params, candidates_tsv, None)
+    }
+
+    /// Renders as [`Self::handle_render`]. With `handover`, for a shell under
+    /// the proxy, the frame comes between the reports the proxy takes it by.
+    fn handle_render_for(
+        &mut self,
+        params: RenderParams,
+        candidates_tsv: &[u8],
+        handover: Option<&Handover>,
+    ) -> Response {
         let RenderParams {
             filesystem,
             prefix,
@@ -1562,6 +1582,15 @@ impl DaemonServer {
                     selected_original_idx,
                     None,
                 );
+                if let Some(handover) = handover {
+                    let frame = EngineFrame {
+                        row: popup.row,
+                        height: popup.height,
+                        cursor_row: cursor_row_final,
+                        bytes: tty_bytes,
+                    };
+                    tty_bytes = handover.frame(frame, cursor_row, (term_rows, term_cols));
+                }
                 Response::Success {
                     tty_bytes,
                     metadata: Some(metadata),
@@ -1990,32 +2019,6 @@ impl DaemonServer {
 }
 
 const SESSION_TIMED_OUT: &str = "ERROR session timed out";
-
-/// Writes the reply for a rendered popup. For a shell under the proxy, the
-/// frame goes between the reports the proxy takes it by, and its length
-/// counts them.
-fn write_rendered<W: Write>(
-    writer: &mut W,
-    tty_bytes: Vec<u8>,
-    metadata: Option<String>,
-    handover: Option<&Handover>,
-) {
-    let meta = metadata.unwrap_or_default();
-    let tty_bytes = match handover {
-        None => tty_bytes,
-        Some(handover) => match TextOkHeader::of(&meta, tty_bytes.len()) {
-            Some(header) => handover.frame(EngineFrame::new(&header, tty_bytes)),
-            // The proxy places a frame by where it is. Without that, the
-            // frame would reach the terminal as the shell's own output.
-            None => {
-                let _ = writeln!(writer, "EMPTY");
-                return;
-            }
-        },
-    };
-    let _ = protocol::write_text_ok(writer, &meta, tty_bytes.len());
-    let _ = writer.write_all(&tty_bytes);
-}
 
 /// The last line of a popup session that ends without a result: a request
 /// could not be read, or a frame could not be made. Every request gets a
@@ -5446,17 +5449,21 @@ mod tests {
             );
             let (handed_header, handed_tty) = read_text_ok(&handed);
             let geometry = TextOkHeader::parse(&plain_header).unwrap();
+            let rendered = EngineFrame {
+                row: geometry.popup_row,
+                height: geometry.popup_height,
+                cursor_row: geometry.cursor_row,
+                bytes: plain_tty.into_bytes(),
+            };
             let expected = Handover {
                 key: "k3y".to_string(),
-                asked_row: 5,
-                size: (12, 40),
                 replay: Some(Replay {
-                    socket: PathBuf::from("/tmp/zacrs-test.sock"),
+                    socket: server.socket_path.clone(),
                     popup_key: "77".to_string(),
                     prefix: b"gi".to_vec(),
                 }),
             }
-            .frame(EngineFrame::new(&geometry, plain_tty.into_bytes()));
+            .frame(rendered, 5, (12, 40));
             assert_eq!(handed_tty.as_bytes(), expected, "{header}");
             // The same reply, but for the length.
             assert_eq!(

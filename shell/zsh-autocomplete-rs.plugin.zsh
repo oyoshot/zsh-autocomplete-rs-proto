@@ -1276,6 +1276,13 @@ _zacrs_auto_popup() {
     if (( !_zacrs_daemon_available )) && (( ${+functions[_zacrs_maybe_retry_daemon]} )); then
         _zacrs_maybe_retry_daemon
     fi
+    # Under the proxy only a daemon that hands the popup over to it shows one.
+    # Without such a daemon, asking where the cursor is and gathering would
+    # be for nothing.
+    if (( _zacrs_proxy && ! (_zacrs_daemon_available && _zacrs_daemon_proxy_frame) )); then
+        _zacrs_clear_popup
+        return
+    fi
     if (( _zacrs_daemon_available )); then
         _zacrs_current_context_key
         context_key="$REPLY"

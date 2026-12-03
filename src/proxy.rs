@@ -221,7 +221,12 @@ fn replay(
         {
             reply.truncate(start + header.tty_len);
             reply.drain(..start);
-            return Ok(Some(EngineFrame::new(&header, reply)));
+            return Ok(Some(EngineFrame {
+                row: header.popup_row,
+                height: header.popup_height,
+                cursor_row: header.cursor_row,
+                bytes: reply,
+            }));
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -255,7 +260,7 @@ fn under_a_proxy() -> bool {
     )
 }
 
-/// A key for the adapter's reports that nothing else on the terminal knows.
+/// A key for the reports to the proxy that nothing else on the terminal knows.
 fn new_key() -> io::Result<String> {
     let mut bytes = [0u8; 8];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;

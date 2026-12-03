@@ -72,6 +72,35 @@ render_status() {
     assert_equal 'render 3 5 '"$COLUMNS $LINES"' command_position=1 candidates_present=1 popup_key='"$$"' proxy_key=k3y' \
         "${${(f)"$(<"$sent")"}[1]}" 'with the key of the proxy to hand it to'
 
+    # The automatic popup stops before it asks where the cursor is or
+    # gathers, with a daemon that cannot hand the popup over and with none.
+    typeset -a called
+    _zacrs_get_cursor_pos() { called+=(cursor); }
+    _zacrs_collect_candidates() { called+=(gather); return 1; }
+    _zacrs_clear_popup() { called+=(clear); }
+    auto_popup() {
+        # The adapter is not written for ERR_EXIT.
+        setopt localoptions noerrexit
+        called=()
+        LBUFFER=gi BUFFER=gi RBUFFER='' CURSOR=2 PENDING=0 LASTWIDGET=self-insert LINES=24 COLUMNS=80
+        _zacrs_prev_lbuffer=''
+        _zacrs_auto_popup
+    }
+    _zacrs_daemon_available=1
+    _zacrs_read_capabilities "$old"
+    auto_popup
+    assert_equal clear "${called[*]}" 'under the proxy, a daemon that cannot hand the popup over is not worth gathering for'
+    _zacrs_mark_daemon_unavailable
+    _zacrs_daemon_next_retry=$(( SECONDS + 60 ))
+    auto_popup
+    assert_equal clear "${called[*]}" 'nor is no daemon'
+    _zacrs_daemon_available=1
+    _zacrs_read_capabilities "$new"
+    auto_popup
+    # The first word has no stored set to look in, so it gathers first.
+    assert_equal gather "${called[1]:-}" 'a daemon that can is worth gathering for'
+    unfunction _zacrs_get_cursor_pos _zacrs_collect_candidates _zacrs_clear_popup
+
     _zacrs_proxy=0
     _zacrs_daemon_available=1
     _zacrs_read_capabilities "$new"

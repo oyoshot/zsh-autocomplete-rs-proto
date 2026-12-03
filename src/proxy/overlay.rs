@@ -9,15 +9,15 @@
 //! reports ([`Handover`]), and passes it on to the proxy. Each read from the
 //! shell becomes one write to the terminal: the popup removed, the shell's
 //! bytes, the popup drawn again if the line is still where the frame was
-//! placed for. The proxy writes bytes
-//! of its own only where the shell's stream is between sequences.
+//! placed for. The proxy writes bytes of its own only where the shell's
+//! stream is between sequences.
 //!
 //! What waits for time keeps its own deadline here. Every event comes with
 //! the time it happened at; the proxy wakes at [`Overlay::next_deadline`] and
 //! calls [`Overlay::on_tick`].
 
-use super::stream::{Scanner, Segment, report};
-use crate::protocol::TextOkHeader;
+use super::stream::{Scanner, Segment, US, report};
+use crate::protocol::is_plain_word;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::num::NonZeroU16;
@@ -66,18 +66,6 @@ pub struct EngineFrame {
     pub height: u16,
     pub cursor_row: u16,
     pub bytes: Vec<u8>,
-}
-
-impl EngineFrame {
-    /// The frame of an engine's reply: its first line, and the bytes after.
-    pub fn new(header: &TextOkHeader, bytes: Vec<u8>) -> Self {
-        Self {
-            row: header.popup_row,
-            height: header.popup_height,
-            cursor_row: header.cursor_row,
-            bytes,
-        }
-    }
 }
 
 /// What a read from the shell or from the terminal turns into.
@@ -163,11 +151,11 @@ impl Replay {
     /// Reads `<socket> US <popup key> US <prefix>`. The fields are apart by
     /// the unit separator, which a terminal driver passes on as it is.
     fn parse(payload: &[u8]) -> Option<Self> {
-        let mut fields = payload.splitn(3, |&byte| byte == 0x1f);
+        let mut fields = payload.splitn(3, |&byte| byte == US);
         let socket = fields.next().filter(|socket| !socket.is_empty())?;
         let popup_key = std::str::from_utf8(fields.next()?).ok()?;
         let prefix = fields.next()?;
-        if !usable_popup_key(popup_key) {
+        if !is_plain_word(popup_key) {
             return None;
         }
         Some(Self {
@@ -188,22 +176,17 @@ impl Replay {
         if socket.is_empty()
             || !carried(socket)
             || !carried(&self.prefix)
-            || !usable_popup_key(&self.popup_key)
+            || !is_plain_word(&self.popup_key)
         {
             return None;
         }
         let mut payload = socket.to_vec();
         for field in [self.popup_key.as_bytes(), &self.prefix] {
-            payload.push(0x1f);
+            payload.push(US);
             payload.extend_from_slice(field);
         }
         Some(payload)
     }
-}
-
-/// Whether `key` can be a word of a request line, as a popup key becomes.
-fn usable_popup_key(key: &str) -> bool {
-    !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 /// How the engine hands a frame over to the proxy a shell runs under: between
@@ -213,27 +196,24 @@ fn usable_popup_key(key: &str) -> bool {
 pub struct Handover {
     /// The proxy's key.
     pub key: String,
-    /// The cursor row the frame is rendered for.
-    pub asked_row: u16,
-    /// The terminal size it is rendered for, as (rows, columns).
-    pub size: (u16, u16),
     /// How to ask the engine for the popup again, if it can.
     pub replay: Option<Replay>,
 }
 
 impl Handover {
-    pub fn frame(&self, frame: EngineFrame) -> Vec<u8> {
-        let (rows, cols) = self.size;
+    /// `frame` as the proxy takes it, rendered for the cursor on `asked_row`
+    /// in a terminal of `(rows, cols)`.
+    pub fn frame(&self, frame: EngineFrame, asked_row: u16, (rows, cols): (u16, u16)) -> Vec<u8> {
         // The engine scrolled the screen by as many rows as it moved the
         // cursor up.
-        let scrolled = self.asked_row.saturating_sub(frame.cursor_row);
+        let scrolled = asked_row.saturating_sub(frame.cursor_row);
         let mut begin = format!(
             "frame-begin;{};{};{scrolled};{rows};{cols}",
             frame.row, frame.height
         )
         .into_bytes();
         if let Some(request) = self.replay.as_ref().and_then(Replay::to_report) {
-            begin.push(0x1f);
+            begin.push(US);
             begin.extend(request);
         }
         let mut bytes = report(self.key.as_bytes(), &begin);
@@ -655,7 +635,7 @@ impl Overlay {
     fn on_report(&mut self, report: &[u8], body: &mut Vec<u8>, shell: &mut Vec<u8>) {
         // A frame's start may be followed by the request behind it, which
         // holds any bytes.
-        let (report, request) = match report.iter().position(|&byte| byte == 0x1f) {
+        let (report, request) = match report.iter().position(|&byte| byte == US) {
             Some(at) => (&report[..at], Replay::parse(&report[at + 1..])),
             None => (report, None),
         };
@@ -1098,7 +1078,8 @@ mod tests {
         stream::report(KEY, payload)
     }
 
-    /// What the adapter writes to hand over a frame the engine rendered.
+    /// A frame as the proxy takes it, put together by hand in the form
+    /// `docs/proxy.md` gives.
     fn handed(row: u16, height: u16, scrolled: u16, popup: &str) -> Vec<u8> {
         frame(row, height, scrolled, popup, "")
     }
@@ -1295,33 +1276,29 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_the_engine_hands_over_is_shown_and_asked_for_again() {
-        let mut s = Session::new(4, 30);
-        s.shell_writes(b"one\r\ntwo\r\nthree\r\nP> g");
-        let replay = Replay {
-            socket: PathBuf::from("/run/zacrs.sock"),
-            popup_key: "77".to_string(),
-            prefix: b"g".to_vec(),
-        };
+    fn the_engine_hands_a_frame_over_in_the_form_the_proxy_reads() {
+        SIZE.set((4, 30));
+        let popup = "\x1b[2S\x1b[3;4H[git]\x1b[4;4H[gist]\x1b[2;5H";
         let handover = Handover {
             key: String::from_utf8(KEY.to_vec()).unwrap(),
-            asked_row: 3,
-            size: (4, 30),
-            replay: Some(replay.clone()),
+            replay: Some(Replay {
+                socket: PathBuf::from("/run/zacrs.sock"),
+                popup_key: "77".to_string(),
+                prefix: b"g".to_vec(),
+            }),
         };
-        // The engine scrolled two rows to make room, and says the cursor is
-        // two rows up.
-        s.shell_writes(&handover.frame(EngineFrame {
+        // Rendered for the cursor on the last row, which the engine moved two
+        // rows up to make room.
+        let rendered = EngineFrame {
             row: 2,
             height: 2,
             cursor_row: 1,
-            bytes: b"\x1b[2S\x1b[3;4H[git]\x1b[4;4H[gist]\x1b[2;5H".to_vec(),
-        }));
-        assert_eq!(s.screen(), "three\nP> g\n   [git]\n   [gist]");
-        assert_eq!(s.overlay.mirror().contents(), "three\nP> g");
-        s.shell_writes(b"\x1b[H\x1b[2JP> g");
-        let (wanted, _) = s.replay_wanted().expect("a request to send");
-        assert_eq!(wanted, replay);
+            bytes: popup.as_bytes().to_vec(),
+        };
+        assert_eq!(
+            handover.frame(rendered, 3, (4, 30)),
+            frame(2, 2, 2, popup, "\x1f/run/zacrs.sock\x1f77\x1fg")
+        );
     }
 
     #[test]
@@ -1333,6 +1310,8 @@ mod tests {
         };
         let fine = replay("/run/zacrs.sock", "77", "gi 日本".as_bytes());
         assert_eq!(Replay::parse(&fine.to_report().unwrap()), Some(fine));
+        SIZE.set((8, 30));
+        let popup = "\x1b[2;4H[git]\x1b[1;5H";
         for unfit in [
             replay("", "77", b"g"),
             replay("/run/z\x07.sock", "77", b"g"),
@@ -1343,18 +1322,12 @@ mod tests {
         ] {
             assert_eq!(unfit.to_report(), None, "{unfit:?}");
             // The frame still goes, without a request.
-            let mut s = Session::new(8, 30);
-            s.shell_writes(b"P> g");
             let handover = Handover {
                 key: String::from_utf8(KEY.to_vec()).unwrap(),
-                asked_row: 0,
-                size: (8, 30),
                 replay: Some(unfit),
             };
-            s.shell_writes(&handover.frame(engine_frame(1, 0, b"\x1b[2;4H[git]\x1b[1;5H")));
-            assert_eq!(s.screen(), "P> g\n   [git]");
-            s.shell_writes(b"\x1b[H\x1b[2JP> g");
-            assert!(s.replay_wanted().is_none());
+            let rendered = engine_frame(1, 0, popup.as_bytes());
+            assert_eq!(handover.frame(rendered, 0, (8, 30)), handed(1, 1, 0, popup));
         }
     }
 
@@ -2003,24 +1976,22 @@ mod tests {
 
         fn key(&mut self) {
             // The adapter asks where the cursor is, has the engine render,
-            // hands the frame over, and then the shell draws the key.
+            // passes the frame on, and then the shell draws the key.
             let answer = self.shell_writes(&report(b"cursor?"));
             let (_, cursor) = find_cursor_report(&answer).expect("an answer for the adapter");
             self.line.push('x');
             let mut bytes = Vec::new();
             match Self::engine(cursor, self.shell_size) {
                 Some(frame) => {
-                    let scrolled = cursor.0 - frame.cursor_row;
-                    let request = format!("\x1f/s\x1f7\x1f{}", self.line);
-                    bytes.extend(frame_begin(
-                        frame.row,
-                        frame.height,
-                        scrolled,
-                        self.shell_size,
-                        &request,
-                    ));
-                    bytes.extend(frame.bytes);
-                    bytes.extend(report(b"frame-end"));
+                    let handover = Handover {
+                        key: String::from_utf8(KEY.to_vec()).unwrap(),
+                        replay: Some(Replay {
+                            socket: PathBuf::from("/s"),
+                            popup_key: "7".to_string(),
+                            prefix: self.line.clone().into_bytes(),
+                        }),
+                    };
+                    bytes.extend(handover.frame(frame, cursor.0, self.shell_size));
                 }
                 None => bytes.extend(report(b"clear")),
             }

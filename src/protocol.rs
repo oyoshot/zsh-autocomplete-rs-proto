@@ -646,10 +646,8 @@ impl TextRequest {
                     } else if *token == POPUP_AGAIN {
                         popup_again = true;
                     } else if let Some(value) = token.strip_prefix("proxy_key=") {
-                        // It goes into the reports around the frame, which
-                        // end at a control character and part at `;`. The
-                        // frame must not go out without them.
-                        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                        // The frame must not go out without the reports.
+                        if !is_plain_word(value) {
                             return None;
                         }
                         proxy_key = Some(value.to_string());
@@ -1115,6 +1113,13 @@ fn decode_text_hex(hex: &str, field: &str) -> io::Result<String> {
 /// showed.
 const POPUP_AGAIN: &str = "popup_again=1";
 
+/// Whether `value` is letters and digits of ASCII, and not empty: a word of a
+/// request line, and a field of a report to the proxy (which ends at a control
+/// character, and whose fields part at `;`), as it is.
+pub fn is_plain_word(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 /// A render request for the popup `popup_key` last showed, at `cursor` (row,
 /// column) in a terminal of `size` (rows, columns). `prefix` is the text it
 /// was shown for; the engine answers for no other.
@@ -1167,23 +1172,14 @@ impl TextOkHeader {
             tty_len: tty_len?,
         })
     }
-
-    /// The header [`write_text_ok`] writes for `metadata` and `tty_len`.
-    pub fn of(metadata: &str, tty_len: usize) -> Option<Self> {
-        Self::parse(&text_ok_line(metadata, tty_len))
-    }
-}
-
-fn text_ok_line(metadata: &str, tty_len: usize) -> String {
-    if metadata.is_empty() {
-        format!("OK tty_len={tty_len}")
-    } else {
-        format!("OK {metadata} tty_len={tty_len}")
-    }
 }
 
 pub fn write_text_ok(writer: &mut impl Write, metadata: &str, tty_len: usize) -> io::Result<()> {
-    writeln!(writer, "{}", text_ok_line(metadata, tty_len))
+    if metadata.is_empty() {
+        writeln!(writer, "OK tty_len={tty_len}")
+    } else {
+        writeln!(writer, "OK {metadata} tty_len={tty_len}")
+    }
 }
 
 pub fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
