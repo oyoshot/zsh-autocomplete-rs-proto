@@ -121,8 +121,9 @@ the new cursor and size with the options it was shown with, and only if
   the popup is for. For an empty word, as after `git `, nothing is compared.
 - A terminal's answer and Shift+F3 are the same bytes. While an answer is
   awaited, 300 ms after the start and after a resize, the key is taken for it.
-- Verified in tmux and on a pseudo-terminal a test plays the terminal of, not
-  yet in a terminal emulator.
+- Tested in tmux and on a pseudo-terminal a test plays the terminal of, and
+  used day to day in herdr inside Ghostty, on Linux under WSL. Not yet tried
+  in other terminal emulators, or on macOS.
 
 ## Inside herdr
 

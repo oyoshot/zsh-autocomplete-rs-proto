@@ -145,6 +145,35 @@ changes it.
 Without a daemon the adapter starts one process per render or completion. That
 path keeps behavior, not speed.
 
+## Under the proxy (experimental)
+
+[`proxy.md`](proxy.md) describes a process that runs the shell on a
+pseudo-terminal of its own and shows the popup itself (issue #246). Under it
+the adapter gathers and asks the daemon as above, but writes nothing to the
+terminal. It reports to the proxy by escape sequences in the shell's output,
+which the proxy takes out of the stream; "How the adapter is heard" there
+gives their form.
+
+| Part of the contract | Without the proxy | Under the proxy |
+|---|---|---|
+| Draw | Write the given bytes | Write them between a `frame-begin` and a `frame-end` report. The first says where the popup is, how far the engine scrolled, the terminal size it was rendered for, and how to ask the daemon for it again |
+| Clear | Remove the popup | Report `clear` |
+| Terminal cursor position | Asked of the terminal | Asked of the proxy (`cursor?`), which answers from its model of the screen |
+| Tab | The picker is told where the popup is, so that it can take it away | Report `clear`; the picker then draws on the terminal itself |
+| A resize | The adapter forgets the popup; there is none until the next key (the rule 9 row below) | The adapter does nothing. The proxy asks the daemon for the popup again (`popup_again=1`), without a call into the shell |
+
+Where it falls short of the rules, open:
+
+- Rule 4: where the automatic popup would be rendered by a subprocess, as
+  without a daemon, there is none. The subprocess draws on the terminal
+  itself, which the proxy would take for the shell's output, so the adapter
+  does not start it.
+- Rule 9: when the daemon does not answer the proxy's request, the shell waits
+  with no popup until the next key.
+
+Which side of the contract the proxy is on, the adapter's or the engine's, is
+not settled.
+
 ## Not yet specified
 
 The contract says who decides. It does not yet give numbers or rules for:
