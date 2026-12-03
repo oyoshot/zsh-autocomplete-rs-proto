@@ -84,8 +84,9 @@ typeset -gi _zacrs_daemon_filesystem=0
 typeset -gi _zacrs_daemon_snapshot=0
 # The daemon last asked understands abbreviation requests (edit_context=2).
 typeset -gi _zacrs_daemon_edit=0
-# The daemon last asked hands a popup over to the proxy (proxy_frame=1).
-typeset -gi _zacrs_daemon_proxy_frame=0
+# The daemon last asked hands a popup over to the proxy (proxy_frame=2), and
+# when it said what it can do, in SECONDS.
+typeset -gi _zacrs_daemon_proxy_frame=0 _zacrs_capabilities_read_at=0
 # The fields _zacrs_current_context_key last recorded.
 typeset -ga _zacrs_snapshot=()
 typeset -g _zacrs_snapshot_frame=""
@@ -129,8 +130,6 @@ _zacrs_invalidate_candidate_cache() {
 # globals keep describing the popup on screen if drawing fails.
 typeset -gi _zacrs_parsed_tty_len=0
 typeset -gi _zacrs_parsed_popup_row=0 _zacrs_parsed_popup_height=0 _zacrs_parsed_cursor_row=0
-# The daemon put the frame between the reports to the proxy.
-typeset -gi _zacrs_parsed_proxy_frame=0
 # Daemon send helper (set by _zacrs_daemon_send_render on OK)
 typeset -gi _zacrs_send_render_fd=0
 
@@ -281,18 +280,21 @@ if zmodload zsh/net/socket 2>/dev/null || zmodload zsh/net/unix 2>/dev/null; the
         _zacrs_daemon_snapshot=0
         _zacrs_daemon_edit=0
         _zacrs_daemon_proxy_frame=0
+        _zacrs_capabilities_read_at=$SECONDS
         [[ " $1 " == *' filesystem=2 '* ]] && _zacrs_daemon_filesystem=1
         [[ " $1 " == *' snapshot=1 '* ]] && _zacrs_daemon_snapshot=1
-        [[ " $1 " == *' proxy_frame=1 '* ]] && _zacrs_daemon_proxy_frame=1
+        [[ " $1 " == *' proxy_frame=2 '* ]] && _zacrs_daemon_proxy_frame=1
         [[ "$1" == OK* && " $1 " == *' edit_context=2 '* ]] && _zacrs_daemon_edit=1
         return 0
     }
 
+    # Asks with the requests $@, or with both pings.
     _zacrs_ping_daemon() {
         local fd resp request
         # Older daemons close the connection for an unknown request. Confirm
         # liveness with the original ping before trying to start another daemon.
-        for request in 'ping shell' ping; do
+        (( $# )) || set -- 'ping shell' ping
+        for request in "$@"; do
             zsocket "$_zacrs_socket_path" 2>/dev/null || return 1
             fd=$REPLY
             print -r -u $fd -- "$request" 2>/dev/null
@@ -398,7 +400,6 @@ _zacrs_parse_render_header() {
     _zacrs_parsed_popup_row=0
     _zacrs_parsed_popup_height=0
     _zacrs_parsed_cursor_row=0
-    _zacrs_parsed_proxy_frame=0
     local token
     for token in ${(s: :)header}; do
         local key="${token%%=*}" val="${token#*=}"
@@ -408,7 +409,6 @@ _zacrs_parse_render_header() {
             popup_height)           _zacrs_parsed_popup_height=$val ;;
             cursor_row)             _zacrs_parsed_cursor_row=$val ;;
             tty_len)                _zacrs_parsed_tty_len=$val ;;
-            proxy_frame)            _zacrs_parsed_proxy_frame=$val ;;
         esac
     done
 }
@@ -500,7 +500,7 @@ _zacrs_daemon_send_render() {
         # A daemon that took the socket over since the handshake may not know
         # the proxy's key. It sends the frame as it is, which must not reach
         # the terminal; the next handshake says what it can do.
-        if (( _zacrs_proxy && ! _zacrs_parsed_proxy_frame )); then
+        if (( _zacrs_proxy )) && [[ " $header " != *' handed_over=1 '* ]]; then
             exec {fd}<&-
             _zacrs_mark_daemon_unavailable
             return 2
@@ -1294,12 +1294,12 @@ _zacrs_auto_popup() {
     fi
     # Under the proxy only a daemon that hands the popup over to it shows one.
     # Without such a daemon, asking where the cursor is and gathering would
-    # be for nothing. One that cannot is asked again at most once a second:
-    # after an update, one that can may have taken its place.
+    # be for nothing. One that cannot is asked again now and then: after an
+    # update, one that can may have taken its place. SECONDS counts whole
+    # seconds, so two of them apart is at least one second.
     if (( _zacrs_proxy && _zacrs_daemon_available && ! _zacrs_daemon_proxy_frame &&
-        SECONDS >= _zacrs_daemon_next_retry )); then
-        _zacrs_daemon_next_retry=$(( SECONDS + 1 ))
-        if _zacrs_ping_daemon; then
+        SECONDS >= _zacrs_capabilities_read_at + 2 )); then
+        if _zacrs_ping_daemon 'ping shell'; then
             _zacrs_read_capabilities "$REPLY"
         else
             _zacrs_mark_daemon_unavailable

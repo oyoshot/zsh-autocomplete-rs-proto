@@ -1,9 +1,9 @@
 #!/usr/bin/env zsh
 
 # Under the proxy (issue #246) the daemon hands a popup over to it, which a
-# daemon names in its handshake as proxy_frame=1. One that does not would
-# send a frame the adapter could only write as it is, and the proxy would take
-# it for the shell's own output.
+# daemon names in its handshake as proxy_frame=2 and in its reply as
+# handed_over=1. One that does not would send a frame the adapter could only
+# write as it is, and the proxy would take it for the shell's own output.
 
 set -eu
 
@@ -40,8 +40,10 @@ assert_equal() {
 }
 
 typeset real_ping="$functions[_zacrs_ping_daemon]"
-typeset new='OK enter_expansion=1 edit_context=2 filesystem=2 proxy_frame=1 snapshot=1 space_expansion=0'
+typeset new='OK enter_expansion=1 edit_context=2 filesystem=2 proxy_frame=2 snapshot=1 space_expansion=0'
 typeset old='OK enter_expansion=1 edit_context=2 filesystem=2 snapshot=1 space_expansion=0'
+# A daemon of a revision that framed without saying so in its reply.
+typeset interim='OK enter_expansion=1 edit_context=2 filesystem=2 proxy_frame=1 snapshot=1 space_expansion=0'
 
 render_status() {
     local -i rc=0
@@ -54,6 +56,8 @@ render_status() {
     assert_equal 1 "$_zacrs_daemon_proxy_frame" 'a handshake that names handing a popup over is read'
     _zacrs_read_capabilities "$old"
     assert_equal 0 "$_zacrs_daemon_proxy_frame" 'a later handshake without it replaces it'
+    _zacrs_read_capabilities "$interim"
+    assert_equal 0 "$_zacrs_daemon_proxy_frame" 'as does one of the revision that did not say so in its reply'
     _zacrs_read_capabilities "$new"
     _zacrs_mark_daemon_unavailable
     assert_equal 0 "$_zacrs_daemon_proxy_frame" 'a failed request forgets it with the other capabilities'
@@ -76,17 +80,16 @@ render_status() {
     # The automatic popup stops before it asks where the cursor is or
     # gathers, with a daemon that cannot hand the popup over and with none.
     # A second word, so that a stored set would be looked for first.
-    typeset -a called
-    typeset -i pings=0
+    typeset -a called asked
     typeset daemon_says
     _zacrs_get_cursor_pos() { called+=(cursor); }
     _zacrs_collect_candidates() { called+=(gather); return 1; }
     _zacrs_clear_popup() { called+=(clear); }
-    _zacrs_ping_daemon() { (( ++pings )); REPLY=$daemon_says; }
+    _zacrs_ping_daemon() { asked+=("${*:-both}"); REPLY=$daemon_says; }
     auto_popup() {
         # The adapter is not written for ERR_EXIT.
         setopt localoptions noerrexit
-        called=()
+        called=() asked=()
         LBUFFER='git a' BUFFER='git a' RBUFFER='' CURSOR=5 PENDING=0 LASTWIDGET=self-insert LINES=24 COLUMNS=80
         _zacrs_prev_lbuffer=''
         _zacrs_auto_popup
@@ -94,18 +97,28 @@ render_status() {
     daemon_says=$old
     _zacrs_daemon_available=1
     _zacrs_read_capabilities "$old"
-    _zacrs_daemon_next_retry=0
     auto_popup
     assert_equal clear "${called[*]}" 'under the proxy, a daemon that cannot hand the popup over is not worth asking or gathering for'
-    assert_equal 1 "$pings" 'it is asked again what it can do'
+    assert_equal '' "${asked[*]}" 'nor asked again what it can do right after it said'
+    _zacrs_capabilities_read_at=$(( SECONDS - 2 ))
     auto_popup
-    assert_equal 1 "$pings" 'but not again within the second'
-    # A second later, one that can has taken its place.
+    assert_equal 'ping shell' "${(j:,:)asked}" 'two seconds of the clock later, it is asked once'
+    auto_popup
+    assert_equal '' "${asked[*]}" 'and not again straight after'
+    # One that can has taken its place.
     daemon_says=$new
-    _zacrs_daemon_next_retry=$(( SECONDS ))
+    _zacrs_capabilities_read_at=$(( SECONDS - 2 ))
     auto_popup
-    assert_equal 2 "$pings" 'a second later it is asked again'
-    assert_equal cursor "${called[1]:-}" 'and one that can now is worth asking where the cursor is for'
+    assert_equal 'ping shell' "${(j:,:)asked}" 'the next time it is asked'
+    assert_equal cursor "${called[1]:-}" 'one that can now is worth asking where the cursor is for'
+    # The daemon went and came back as one that cannot: the handshake that
+    # finds it is the only question in that pass.
+    daemon_says=$old
+    _zacrs_mark_daemon_unavailable
+    _zacrs_daemon_next_retry=0
+    auto_popup
+    assert_equal both "${(j:,:)asked}" 'a daemon found again is asked once'
+    assert_equal clear "${called[*]}" 'and shows no popup if it cannot hand it over'
     _zacrs_mark_daemon_unavailable
     _zacrs_daemon_next_retry=$(( SECONDS + 60 ))
     auto_popup
@@ -126,13 +139,14 @@ render_status() {
 # A daemon that does not know the proxy's key took the socket over after a
 # handshake with one that did. It answers with the frame as it is, which the
 # adapter must not write. A real socket, and a stand-in that answers every
-# render with the header in the file $3 and a frame.
+# render with the header in the file $3 and a frame. The socket's path is
+# relative, as one must fit in 108 bytes.
 unfunction zsocket zmodload
 zmodload zsh/net/socket
-# A short path: a socket's must fit in 108 bytes.
-typeset socket_dir="$(mktemp -d /tmp/zx.XXXXXX)"
-_zacrs_socket_path="$socket_dir/s"
-print -r -- 'OK popup_row=2 popup_height=1 cursor_row=1 tty_len=5' > "$socket_dir/header"
+typeset socket_dir="$(mktemp -d "${TMPDIR:-/tmp}/zx.XXXXXX")"
+cd -- "$socket_dir"
+_zacrs_socket_path=s
+print -r -- 'OK popup_row=2 popup_height=1 cursor_row=1 tty_len=5' > header
 zsh -fc '
     zmodload zsh/net/socket
     zsocket -l "$1"; integer listener=$REPLY client
@@ -146,29 +160,41 @@ zsh -fc '
         print -rn -u $client -- hello
         exec {client}>&-
     done
-' zsh "$_zacrs_socket_path" "$socket_dir/started" "$socket_dir/header" &!
+' zsh s started header &!
 typeset -i server=$!
 {
     typeset -i waited=0
-    while [[ ! -e "$socket_dir/started" ]]; do
-        (( ++waited <= 500 )) || { print -u2 -r -- 'not ok: the stand-in daemon did not start'; exit 1; }
+    while [[ ! -e started ]] && (( ++waited <= 500 )); do
         sleep 0.01
     done
-    _zacrs_proxy=1
-    _zacrs_daemon_available=1
-    _zacrs_read_capabilities "$new"
-    render_status
-    assert_equal 2 "$REPLY" 'a frame the daemon did not say it handed over is not drawn'
-    assert_equal render "$(<"$socket_dir/started")" 'though the daemon answered'
-    assert_equal 0 "$_zacrs_daemon_available" 'and the daemon is asked again what it can do'
-    print -r -- 'OK popup_row=2 popup_height=1 cursor_row=1 proxy_frame=1 tty_len=5' > "$socket_dir/header"
-    _zacrs_daemon_available=1
-    _zacrs_read_capabilities "$new"
-    render_status
-    assert_equal 0 "$REPLY" 'one it says it handed over is'
-    exec {_zacrs_send_render_fd}<&-
+    if [[ ! -e started ]]; then
+        print -u2 -r -- 'not ok: the stand-in daemon did not start'
+        (( ++failures ))
+    else
+        _zacrs_proxy=1
+        _zacrs_daemon_available=1
+        _zacrs_read_capabilities "$new"
+        render_status
+        assert_equal 2 "$REPLY" 'a frame the daemon did not say it handed over is not drawn'
+        assert_equal render "$(<started)" 'though the daemon answered'
+        assert_equal 0 "$_zacrs_daemon_available" 'and the daemon is asked again what it can do'
+        for said in proxy_frame=1 handed_over=2 handed_over=10; do
+            print -r -- "OK popup_row=2 popup_height=1 cursor_row=1 $said tty_len=5" > header
+            _zacrs_daemon_available=1
+            _zacrs_read_capabilities "$new"
+            render_status
+            assert_equal 2 "$REPLY" "nor one that says only $said"
+        done
+        print -r -- 'OK popup_row=2 popup_height=1 cursor_row=1 handed_over=1 tty_len=5' > header
+        _zacrs_daemon_available=1
+        _zacrs_read_capabilities "$new"
+        render_status
+        assert_equal 0 "$REPLY" 'one it says it handed over is'
+        exec {_zacrs_send_render_fd}<&-
+    fi
 } always {
     kill $server 2>/dev/null || :
+    cd /
     rm -rf -- "$socket_dir"
 }
 

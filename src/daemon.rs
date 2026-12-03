@@ -1361,7 +1361,7 @@ impl DaemonServer {
                 self.maybe_reload_config();
                 let _ = writeln!(
                     writer,
-                    "OK enter_expansion={} edit_context=2 filesystem=2 proxy_frame=1 snapshot=1 space_expansion={}",
+                    "OK enter_expansion={} edit_context=2 filesystem=2 proxy_frame=2 snapshot=1 space_expansion={}",
                     u8::from(self.config.expand_abbreviation_on_enter),
                     u8::from(self.config.expand_abbreviation_on_space)
                 );
@@ -1585,7 +1585,7 @@ impl DaemonServer {
                 if let Some(handover) = handover {
                     // Says so: a daemon that does not know the proxy's key
                     // answers the same request with the frame as it is.
-                    metadata.push_str(" proxy_frame=1");
+                    metadata.push_str(" handed_over=1");
                     let frame = EngineFrame {
                         row: popup.row,
                         height: popup.height,
@@ -5477,7 +5477,7 @@ mod tests {
             // The same reply, but for the length and saying it was handed over.
             assert_eq!(
                 without_length(&handed_header),
-                without_length(&plain_header) + " proxy_frame=1"
+                without_length(&plain_header) + " handed_over=1"
             );
         }
 
@@ -5491,7 +5491,7 @@ mod tests {
             ),
         );
         let (header, tty) = read_text_ok(&again);
-        assert!(!header.contains("proxy_frame") && !tty.contains("frame-begin"));
+        assert!(!header.contains("handed_over") && !tty.contains("frame-begin"));
     }
 
     #[test]

@@ -95,13 +95,13 @@ on to the terminal like any other.
 
 The adapter adds `proxy_key=<key>` to a render request, so that the daemon
 puts the frame between `frame-begin` and `frame-end` reports with that key.
-It asks this only of a daemon that names `proxy_frame=1` in its handshake,
-and asks a daemon that does not again at most once a second, since one that
-does may take its place after an update. The daemon's first line then says
-`proxy_frame=1` too. A daemon that took the socket over since the handshake
-may not know the key, and would send the frame as it is: the adapter writes
-no frame whose first line does not say so, and asks the daemon again what it
-can do. When the request is too long for a report, the daemon leaves it out of
+It asks this only of a daemon that names `proxy_frame=2` in its handshake.
+It asks a daemon that does not again what it can do, on a key at least a
+second after it last said, since one that can may take its place after an
+update. The daemon's reply then says `handed_over=1` in its first line. A
+daemon that took the socket over since the handshake may not know the key,
+and would send the frame as it is: the adapter writes no frame whose first
+line does not say so, and asks the daemon again what it can do. When the request is too long for a report, the daemon leaves it out of
 `frame-begin`, and the popup comes back with the next key instead.
 
 The proxy asks for a popup again with:
@@ -124,7 +124,7 @@ the new cursor and size with the options it was shown with, and only if
 - No key is taken from the shell. The picker opened by Tab draws itself as
   before; the adapter tells the proxy to take the popup away first.
 - Without a daemon the adapter shows no automatic popup under the proxy, nor
-  with one that does not name `proxy_frame=1` in its handshake, such as a
+  with one that does not name `proxy_frame=2` in its handshake, such as a
   daemon that was running before an update.
 - If the daemon does not answer when asked again, there is no popup until the
   next key.

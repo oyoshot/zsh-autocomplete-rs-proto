@@ -1337,22 +1337,33 @@ mod tests {
 
     #[test]
     fn a_request_too_long_for_a_report_is_left_out_and_the_frame_is_shown() {
-        let mut s = Session::new(8, 30);
-        s.shell_writes(b"P> g");
-        let handover = Handover {
-            key: String::from_utf8(KEY.to_vec()).unwrap(),
-            replay: Some(Replay {
-                socket: PathBuf::from("/run/zacrs.sock"),
-                popup_key: "77".to_string(),
-                prefix: vec![b'g'; stream::MAX_REPORT],
-            }),
-        };
+        let begin = "frame-begin;1;1;0;8;30";
+        let fixed = format!("{begin}\x1f/run/zacrs.sock\x1f77\x1f").len();
         let popup = "\x1b[2;4H[git]\x1b[1;5H";
-        let bytes = handover.frame(engine_frame(1, 0, popup.as_bytes()), 0, (8, 30));
-        assert_eq!(bytes, handed(1, 1, 0, popup));
-        s.shell_writes(&bytes);
-        assert_eq!(s.screen(), "P> g\n   [git]");
-        assert_eq!(s.overlay.mirror().contents(), "P> g");
+        // A start mark of the longest a report can be, and one byte longer.
+        for (prefix_len, carried) in [
+            (stream::MAX_REPORT - fixed, true),
+            (stream::MAX_REPORT - fixed + 1, false),
+        ] {
+            let prefix = "g".repeat(prefix_len);
+            let handover = Handover {
+                key: String::from_utf8(KEY.to_vec()).unwrap(),
+                replay: Some(Replay {
+                    socket: PathBuf::from("/run/zacrs.sock"),
+                    popup_key: "77".to_string(),
+                    prefix: prefix.clone().into_bytes(),
+                }),
+            };
+            let mut s = Session::new(8, 30);
+            s.shell_writes(b"P> g");
+            let bytes = handover.frame(engine_frame(1, 0, popup.as_bytes()), 0, (8, 30));
+            let request = format!("\x1f/run/zacrs.sock\x1f77\x1f{prefix}");
+            let expected = frame(1, 1, 0, popup, if carried { &request } else { "" });
+            assert!(bytes == expected, "prefix of {prefix_len} bytes");
+            s.shell_writes(&bytes);
+            assert_eq!(s.screen(), "P> g\n   [git]");
+            assert_eq!(s.overlay.mirror().contents(), "P> g");
+        }
     }
 
     #[test]
