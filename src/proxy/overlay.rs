@@ -1979,6 +1979,26 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_answer_is_drawn_once_the_terminal_answers_with_nothing_more_from_the_shell() {
+        // A resize signal without a new size: the shell draws nothing, and
+        // only the terminal is asked where its cursor is. Its answer alone
+        // lets the line take the engine's answer, at an idle prompt.
+        let mut s = Session::new(4, 30);
+        let place = s.request_out_on(3);
+        s.wait(RESIZE_LATE);
+        s.resize(4, 30);
+        let due = s.now + REPLAY_QUIET;
+        s.request_ends(engine(place));
+        assert!(s.overlay.popup().is_none());
+        s.terminal_sends(b"\x1b[4;5R");
+        assert_eq!(s.overlay.next_deadline(s.out), Some(due));
+        s.wait(REPLAY_QUIET);
+        assert_eq!(s.screen(), "\nP> g\n  [pop]\n  [pop]");
+        assert_eq!(s.terminal.screen().cursor_position(), (1, 4));
+        s.assert_idle();
+    }
+
+    #[test]
     fn a_kept_answer_goes_when_a_request_goes_elsewhere_or_the_adapter_speaks() {
         // What happens meanwhile, and whether a request behind a popup still
         // stands to be sent for the line once it is back.

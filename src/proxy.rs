@@ -571,7 +571,8 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 }
             }
 
-            // Keys reach the shell before the proxy connects to the engine.
+            // Keys are written to the shell, as far as it takes them, before
+            // the proxy connects to the engine.
             if let Some((request, place)) = tick.request {
                 asking = Asking::start(&request, place, Instant::now()).ok();
                 let failed = if asking.is_none() {

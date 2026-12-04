@@ -47,8 +47,9 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
 - It writes bytes of its own only where the shell's output is between escape
   sequences and between characters.
 - It asks the terminal where the cursor is at the start, after a resize, and
-  when a full-screen program gives the screen back. The adapter's own question
-  on each key is answered from the model.
+  when a full-screen program gives the screen back, unless it draws the whole
+  screen again from the model then, which puts the cursor where the model has
+  it. The adapter's own question on each key is answered from the model.
 - A terminal has its new size a moment before the proxy hears of it, and a
   popup drawn or removed in that moment lands on rows the model does not
   expect. On a resize with a popup up, or within 250 ms of one being drawn or
@@ -70,7 +71,8 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
   would be the same. A line that passes elsewhere and comes back, with no
   request gone for where it passed, is not asked for again.
 - It draws an answer once the line is where it asked for, the shell's output
-  is between sequences, the terminal's cursor is known, the screen shows the
+  is between sequences, no full-screen program has the screen, the terminal
+  has said where its cursor is or not said so in 300 ms, the screen shows the
   text the popup was for, and the shell has been quiet for 30 ms. Every
   answer waits for that. One that comes before then, such as with the cursor
   elsewhere for the moment or the shell's output stopped inside a sequence,
@@ -176,7 +178,12 @@ the new cursor and size with the options it was shown with, and only if
 - A terminal's answer and Shift+F3 are the same bytes. Until the terminal
   answers a question of the proxy's, for at most 3.3 s, the key is taken for
   the answer. The proxy asks at the start, after a resize, and when a
-  full-screen program gives the screen back.
+  full-screen program gives the screen back, unless it draws the whole screen
+  again then.
+- The terminal's answer about its cursor moves the model only where the
+  shell's output is between sequences. If the shell's output stays inside one
+  until 300 ms after the question, the proxy stops waiting and drops the
+  answer, and the model keeps the row it had, which the adapter is then told.
 - Tested in tmux and on a pseudo-terminal a test plays the terminal of, and
   used day to day in herdr inside Ghostty, on Linux under WSL. Not yet tried
   in other terminal emulators, or on macOS.
