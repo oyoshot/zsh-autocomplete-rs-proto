@@ -52,16 +52,6 @@ settle
     fail 'the proxy asked the daemon again for a popup the adapter had handed it'
 print -r -- 'ok: the proxy shows the popup the adapter hands it'
 
-wait_log() {
-    local attempt
-    for attempt in {1..300}; do
-        drain_pty
-        [[ "$(<"$HOME/proxy.log")" == *"$1"* ]] && return 0
-        sleep 0.01
-    done
-    fail "waiting for the proxy to log ${(qqq)1}"
-}
-
 # A resize with the popup up. The terminal may have moved the popup anywhere
 # before the proxy heard of it, so the proxy draws the screen again from what
 # it knows the shell drew. Zsh redraws its line; the adapter is not called,
@@ -71,12 +61,14 @@ case "$ZACRS_TEST_CASE" in
     narrow) stty cols 80 < "$(<"$HOME/tty")" ;;
     moved) stty rows 30 < "$(<"$HOME/tty")" ;;
     silent)
-        # The daemon is busy and does not answer when first asked; it is
-        # asked once more a while later.
+        # The daemon is busy when asked: the proxy waits for its answer and
+        # does not ask again meanwhile. Busy for longer than a second, so a
+        # proxy that gave up sooner and asked again would show here.
         trap 'kill -CONT $daemon 2>/dev/null || :; cleanup' EXIT
         kill -STOP $daemon
         stty cols 80 < "$(<"$HOME/tty")"
-        wait_log 'the engine did not answer'
+        wait_log 'asked the engine again for'
+        sleep 1.5
         kill -CONT $daemon
         ;;
 esac
@@ -93,23 +85,17 @@ row4="${pty_output##*$'\e[4;'}"
 [[ "$pty_output" != *59269672* ]] || fail "a report for the proxy reached the terminal"
 [[ "$(<"$HOME/proxy.log")" == *'asked the engine again'* ]] || fail 'the popup did not come from the daemon'
 if [[ "$ZACRS_TEST_CASE" == silent ]]; then
-    # The popup drawn is the frame the daemon gave when asked once more, for
-    # the place it did not answer for.
-    typeset -a log_lines=("${(@f)$(<"$HOME/proxy.log")}") asked_before asked_after
-    integer unanswered=${log_lines[(i)the engine did not answer: *]} n
-    integer drawn=${log_lines[(I)the engine answered: size=*-> drawn]}
-    for (( n = 1; n <= $#log_lines; n++ )); do
-        [[ "${log_lines[n]}" == 'asked the engine again for '* ]] || continue
-        # The cursor and the size the request went for.
-        if (( n < unanswered )); then
-            asked_before+=("${${log_lines[n]#asked the engine again for }%%: size=*}")
-        else
-            asked_after+=("${${log_lines[n]#asked the engine again for }%%: size=*}")
-        fi
-    done
-    (( unanswered <= $#log_lines && drawn > unanswered && $#asked_before && $#asked_after == 1 )) &&
-        [[ "${asked_after[1]}" == "${asked_before[-1]}" ]] ||
-        fail "the popup did not come from asking once more: ${(F)log_lines}"
+    # The popup drawn is the daemon's answer to the one request sent after
+    # the resize, which the proxy waited for.
+    typeset -a log_lines=("${(@f)$(<"$HOME/proxy.log")}")
+    integer resized=${log_lines[(i)resize to *]}
+    typeset -a after=("${(@)log_lines[resized+1,-1]}")
+    typeset -a requests=(${(M)after:#asked the engine again for *})
+    integer asked=${after[(i)asked the engine again for *]}
+    integer drawn=${after[(I)the engine answered: size=*-> drawn]}
+    (( resized <= $#log_lines && $#requests == 1 && drawn > asked )) &&
+        [[ "${(F)log_lines}" != *'did not answer'* ]] ||
+        fail "the popup did not come from the one request: ${(F)log_lines}"
 fi
 print -r -- "ok: under the proxy the popup comes back after a resize without a key ($ZACRS_TEST_CASE)"
 # What follows is the same whether the daemon answered at once.

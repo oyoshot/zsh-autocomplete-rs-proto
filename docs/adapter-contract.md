@@ -169,9 +169,10 @@ Where it falls short of the rules, open:
   without a daemon, there is none. The subprocess draws on the terminal
   itself, which the proxy would take for the shell's output, so the adapter
   does not start it.
-- Rule 9: when the daemon does not answer the proxy's request, the proxy asks
-  once more a second later. If it does not answer then either, the shell waits
-  with no popup until the line moves again or the next key.
+- Rule 9: the proxy waits up to 5 seconds for the daemon to answer its
+  request, and does not ask again while the line stays where it asked for. If
+  no answer comes, the shell waits with no popup until the line moves again
+  or the next key.
 
 Which side of the contract the proxy is on, the adapter's or the engine's, is
 not settled.

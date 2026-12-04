@@ -53,6 +53,17 @@ wait_file() {
     done
     fail "waiting for $file = ${(qqq)expected}"
 }
+# wait_log <text>: wait until the proxy's debug log, "$HOME/proxy.log",
+# contains the text.
+wait_log() {
+    local attempt
+    for attempt in {1..300}; do
+        drain_pty
+        [[ -f "$HOME/proxy.log" && "$(<"$HOME/proxy.log")" == *"$1"* ]] && return 0
+        sleep 0.01
+    done
+    fail "waiting for the proxy to log ${(qqq)1}"
+}
 # wait_output <what> <text>...: wait until the output contains every text.
 wait_output() {
     local what="$1" attempt text missing

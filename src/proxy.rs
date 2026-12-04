@@ -43,9 +43,13 @@ pub const ENV_ACTIVE: &str = "ZACRS_PROXY";
 pub const ENV_KEY: &str = "ZACRS_PROXY_KEY";
 /// Set to a file to have the proxy write what it does there.
 const ENV_LOG: &str = "ZACRS_PROXY_LOG";
-/// How long the engine has to answer a request sent again. Keys and the
-/// shell's output pass on meanwhile.
-const REPLAY_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the engine has to answer a request sent again: as long as the
+/// daemon gives a connection to read from or write to. The daemon serves one
+/// connection at a time, so a request not answered yet is still in its
+/// queue, to be rendered once those before it are done. Asking again would
+/// put a second request behind the first. Keys and the shell's output pass
+/// on meanwhile.
+const REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A reply whose first line is longer than this is not the engine's.
 const MAX_HEADER: usize = 4096;
 /// Reads of what the shell wrote before the loop looks at anything else.
@@ -559,10 +563,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                         "the engine answered"
                     }
                     Ok(None) => "the engine answered: no popup",
-                    Err(_) => {
-                        overlay.on_unanswered(Instant::now());
-                        "the engine did not answer"
-                    }
+                    Err(_) => "the engine did not answer",
                 };
                 log.event(|| event.into(), &overlay);
             }
@@ -571,15 +572,13 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
             // still on its way.
             if let Some((request, place)) = overlay.replay_wanted(Instant::now()) {
                 asking = Asking::start(&request, place, Instant::now()).ok();
-                let connected = asking.is_some();
-                if !connected {
-                    overlay.on_unanswered(Instant::now());
-                }
+                let failed = if asking.is_none() {
+                    ": no connection"
+                } else {
+                    ""
+                };
                 log.event(
-                    || {
-                        let failed = if connected { "" } else { ": no connection" };
-                        format!("asked the engine again for {place:?}{failed}")
-                    },
+                    || format!("asked the engine again for {place:?}{failed}"),
                     &overlay,
                 );
             }

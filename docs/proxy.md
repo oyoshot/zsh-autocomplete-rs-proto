@@ -58,16 +58,18 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
   that clears the screen), it waits until the shell has been quiet for 30 ms,
   checks that the screen still shows the text the popup was for, and asks the
   daemon for the popup again at the new place. No widget runs in the shell. A
-  daemon that does not take the connection at once is not waited for. Keys
-  and the shell's output pass while the daemon renders, for up to a second;
-  an answer that comes after the line has moved, the terminal has changed or
-  the adapter has reported is not shown. A daemon that cannot be reached or
-  has not answered in that second is asked once more a second later, if the
-  line is still there. So is one whose answer comes while the line cannot take
-  it, such as with the shell's output stopped inside a sequence or the cursor
-  elsewhere for the moment, once the line is back and the shell quiet. The
-  daemon is asked once more at most for a place, until a popup drawn from its
-  answer goes.
+  daemon that does not take the connection at once is not waited for.
+- It asks once for a place while the line stays there, and waits up to
+  5 seconds for the answer, the time the daemon gives a connection to read
+  and write. Keys and the shell's output pass meanwhile. The daemon serves
+  one connection at a time, so a second request would wait behind the first,
+  and the answer for the same place and text would be the same.
+- It keeps an answer that comes while the line cannot take it, such as with
+  the cursor elsewhere for the moment or the shell's output stopped inside a
+  sequence. It draws the answer once the line is back where it asked for and
+  the shell has been quiet for 30 ms. It drops the answer when the adapter
+  reports, or when a request goes for another place. Once a popup drawn from
+  an answer goes, its place may be asked for again.
 - What the shell writes after a frame's start mark is held until its end mark.
   An end mark that has not come after a second, or after more than a frame can
   be, never will: the adapter was cut off. What was held then goes to the
@@ -96,7 +98,7 @@ on to the terminal like any other.
 
 | Report | Meaning |
 |---|---|
-| `cursor?` | Where is the cursor? The proxy answers on the shell's input in the terminal's form, `ESC [ row ; column R`. The adapter asks before it hands a frame over or takes the popup away, so the request for the popup before is no longer sent again. |
+| `cursor?` | Where is the cursor? The proxy answers on the shell's input in the terminal's form, `ESC [ row ; column R`. The adapter asks before it hands a frame over or takes the popup away, so the proxy drops the request for the popup before, and any answer to it. After asking, the adapter may instead put its pass off for keys typed ahead, and then reports `clear` only if it has a popup up. Either way the proxy holds no request until a later pass of the adapter's hands a frame over, so a resize before then brings no popup back. |
 | `frame-begin;<row>;<height>;<scrolled>;<rows>;<columns>` | The bytes up to `frame-end` are a popup on `height` rows from `row`, for which the engine scrolled the screen by `scrolled` rows, rendered for a terminal of `rows` by `columns`. A frame for another size than the terminal has is not shown. May be followed by `US <socket> US <popup key> US <prefix>`: how to ask the daemon for this popup again. |
 | `frame-end` | The end of the frame. |
 | `clear` | No popup belongs on the screen. |
@@ -136,10 +138,9 @@ the new cursor and size with the options it was shown with, and only if
 - Without a daemon the adapter shows no automatic popup under the proxy, nor
   with one that does not name `proxy_frame=2` in its handshake, such as a
   daemon that was running before an update.
-- If the daemon does not answer when asked once more either, or both its
-  answers come while the line cannot take them, there is no popup until the
-  line moves again or the next key. A daemon that has started again in
-  between has forgotten the popup and answers that it has none.
+- A daemon that has not answered in 5 seconds gives no popup until the line
+  moves again or the next key. Nor does one that has started again since the
+  popup was shown: it has forgotten the popup and answers that it has none.
 - After a resize only the cursor's row in the model is put right. A terminal
   that rewraps its lines can leave the model wrong elsewhere until the shell
   redraws.
@@ -156,6 +157,13 @@ the new cursor and size with the options it was shown with, and only if
   When the shell draws the line again at another column without the adapter
   being called, such as with a prompt that changes width, the popup stays
   where it was until the next key or until the line leaves its row.
+- A request sent again is for the column the adapter asked for. The proxy
+  learns how far that is from where the cursor rests when it draws the
+  adapter's frame, after the shell has drawn the key. A frame rendered for
+  the size before a resize is not drawn, so the distance measured for the
+  popup before it is used. After a key of another width than that popup's,
+  such as a wide character after a narrow one, the popup asked for again is a
+  column off until the next key.
 - A terminal's answer and Shift+F3 are the same bytes. Until the terminal
   answers a question of the proxy's, for at most 3.3 s, the key is taken for
   the answer. The proxy asks at the start, after a resize, and when a
