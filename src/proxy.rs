@@ -44,10 +44,11 @@ pub const ENV_KEY: &str = "ZACRS_PROXY_KEY";
 /// Set to a file to have the proxy write what it does there.
 const ENV_LOG: &str = "ZACRS_PROXY_LOG";
 /// How long the proxy waits for the engine to answer a request for the popup
-/// again. An answer later than this no longer counts. The overlay hands over
-/// no other request while one is out, so this is also how long a request for
-/// a new place waits behind one that will not end. Keys and the shell's
-/// output pass on meanwhile.
+/// again. After this the proxy stops waiting, though a whole reply already
+/// there when it looks still counts. The overlay hands over no other request
+/// while one is out, so this is also how long a request for a new place waits
+/// behind one that will not end. Keys and the shell's output pass on
+/// meanwhile.
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A reply whose first line is longer than this is not the engine's.
 const MAX_HEADER: usize = 4096;
@@ -400,7 +401,8 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
     to_terminal.write_all(&overlay.ask_cursor(Instant::now()))?;
     let mut exited = None;
     // The request for the popup again whose exchange with the engine has not
-    // ended. The overlay hands over one at a time.
+    // ended. The overlay is told whether there is one, and hands over no
+    // other until it ends.
     let mut asking: Option<Asking> = None;
 
     let result: io::Result<Ended> = (|| {
@@ -436,7 +438,7 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
             let now = Instant::now();
             let timeout = [
                 overlay
-                    .next_deadline()
+                    .next_deadline(asking.is_some())
                     .map(|at| at.saturating_duration_since(now)),
                 asking
                     .as_ref()
@@ -527,22 +529,25 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
             }
 
             // The exchange with the engine ends before the tick, which draws
-            // the frame it brings if the line can take it.
+            // the frame it brings if the line can take it, and may hand the
+            // next request over at once.
             let mut exchanged = None;
             if let Some(request) = &mut asking
                 && (asking_fd.revents != 0 || Instant::now() >= request.deadline)
                 && let Some(answer) = request.advance(Instant::now())
             {
                 asking = None;
-                exchanged = Some(match &answer {
-                    Ok(Some(_)) => "the engine answered",
+                exchanged = Some(match answer {
+                    Ok(Some(frame)) => {
+                        overlay.on_replayed(frame);
+                        "the engine answered"
+                    }
                     Ok(None) => "the engine answered: no popup",
                     Err(_) => "the engine did not answer",
                 });
-                overlay.on_replayed(answer.ok().flatten(), Instant::now());
             }
 
-            let tick = overlay.on_tick(Instant::now());
+            let tick = overlay.on_tick(Instant::now(), asking.is_some());
             to_terminal.write_all(&tick.output.terminal)?;
             pending.extend(tick.output.shell);
             // Logged after the tick, to say what came of the answer.
@@ -551,19 +556,6 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
             }
             for event in tick.events {
                 log.event(|| event.into(), &overlay);
-            }
-            if let Some((request, place)) = tick.request {
-                asking = Asking::start(&request, place, Instant::now()).ok();
-                let failed = if asking.is_none() {
-                    overlay.on_replayed(None, Instant::now());
-                    ": no connection"
-                } else {
-                    ""
-                };
-                log.event(
-                    || format!("asked the engine again for {place:?}{failed}"),
-                    &overlay,
-                );
             }
 
             if !pending.is_empty() {
@@ -577,6 +569,20 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                     Err(err) if err.raw_os_error() == Some(libc::EIO) => return Ok(Ended::Shell),
                     Err(err) => return Err(err),
                 }
+            }
+
+            // Keys reach the shell before the proxy connects to the engine.
+            if let Some((request, place)) = tick.request {
+                asking = Asking::start(&request, place, Instant::now()).ok();
+                let failed = if asking.is_none() {
+                    ": no connection"
+                } else {
+                    ""
+                };
+                log.event(
+                    || format!("asked the engine again for {place:?}{failed}"),
+                    &overlay,
+                );
             }
 
             if let Some(herdr) = &mut herdr

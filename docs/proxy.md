@@ -69,12 +69,13 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
   popup drawn from the answer goes: the answer for the same place and text
   would be the same. A line that passes elsewhere and comes back, with no
   request gone for where it passed, is not asked for again.
-- It keeps an answer that comes while the line cannot take it, such as with
-  the cursor elsewhere for the moment or the shell's output stopped inside a
-  sequence. It draws the answer once the line is back where it asked for,
-  the shell's output is between sequences, and the shell has been quiet for
-  30 ms. It drops the answer when the adapter reports, or when a request
-  goes for another place.
+- It draws an answer once the line is where it asked for, the shell's output
+  is between sequences, the terminal's cursor is known, the screen shows the
+  text the popup was for, and the shell has been quiet for 30 ms. Every
+  answer waits for that. One that comes before then, such as with the cursor
+  elsewhere for the moment or the shell's output stopped inside a sequence,
+  is kept. It drops a kept answer when the adapter reports, or when a
+  request goes for another place.
 - What the shell writes after a frame's start mark is held until its end mark.
   An end mark that has not come after a second, or after more than a frame can
   be, never will: the adapter was cut off. What was held then goes to the
