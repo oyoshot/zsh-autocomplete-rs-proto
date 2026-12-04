@@ -43,12 +43,11 @@ pub const ENV_ACTIVE: &str = "ZACRS_PROXY";
 pub const ENV_KEY: &str = "ZACRS_PROXY_KEY";
 /// Set to a file to have the proxy write what it does there.
 const ENV_LOG: &str = "ZACRS_PROXY_LOG";
-/// How long the engine has to answer a request sent again: as long as the
-/// daemon gives a connection to read from or write to. The daemon serves one
-/// connection at a time, so a request not answered yet is still in its
-/// queue, to be rendered once those before it are done. Asking again would
-/// put a second request behind the first. Keys and the shell's output pass
-/// on meanwhile.
+/// How long the proxy waits for the engine to answer a request for the popup
+/// again. An answer later than this no longer counts. The overlay hands over
+/// no other request while one is out, so this is also how long a request for
+/// a new place waits behind one that will not end. Keys and the shell's
+/// output pass on meanwhile.
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A reply whose first line is longer than this is not the engine's.
 const MAX_HEADER: usize = 4096;
@@ -400,7 +399,8 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
     // proxy starts. Ask where it is before anything is drawn.
     to_terminal.write_all(&overlay.ask_cursor(Instant::now()))?;
     let mut exited = None;
-    // A request for the popup again that the engine has yet to answer.
+    // The request for the popup again whose exchange with the engine has not
+    // ended. The overlay hands over one at a time.
     let mut asking: Option<Asking> = None;
 
     let result: io::Result<Ended> = (|| {
@@ -526,11 +526,44 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 }
             }
 
+            // The exchange with the engine ends before the tick, which draws
+            // the frame it brings if the line can take it.
+            let mut exchanged = None;
+            if let Some(request) = &mut asking
+                && (asking_fd.revents != 0 || Instant::now() >= request.deadline)
+                && let Some(answer) = request.advance(Instant::now())
+            {
+                asking = None;
+                exchanged = Some(match &answer {
+                    Ok(Some(_)) => "the engine answered",
+                    Ok(None) => "the engine answered: no popup",
+                    Err(_) => "the engine did not answer",
+                });
+                overlay.on_replayed(answer.ok().flatten(), Instant::now());
+            }
+
             let tick = overlay.on_tick(Instant::now());
             to_terminal.write_all(&tick.output.terminal)?;
             pending.extend(tick.output.shell);
+            // Logged after the tick, to say what came of the answer.
+            if let Some(event) = exchanged {
+                log.event(|| event.into(), &overlay);
+            }
             for event in tick.events {
                 log.event(|| event.into(), &overlay);
+            }
+            if let Some((request, place)) = tick.request {
+                asking = Asking::start(&request, place, Instant::now()).ok();
+                let failed = if asking.is_none() {
+                    overlay.on_replayed(None, Instant::now());
+                    ": no connection"
+                } else {
+                    ""
+                };
+                log.event(
+                    || format!("asked the engine again for {place:?}{failed}"),
+                    &overlay,
+                );
             }
 
             if !pending.is_empty() {
@@ -550,37 +583,6 @@ pub fn run(shell: Vec<OsString>, done_file: Option<&Path>) -> io::Result<i32> {
                 && let Some(news) = herdr.update(|| pty.master.process_group_leader())
             {
                 log.event(|| news, &overlay);
-            }
-
-            if let Some(request) = &mut asking
-                && (asking_fd.revents != 0 || Instant::now() >= request.deadline)
-                && let Some(answer) = request.advance(Instant::now())
-            {
-                asking = None;
-                let event = match answer {
-                    Ok(Some(frame)) => {
-                        to_terminal.write_all(&overlay.on_replayed(frame, Instant::now()))?;
-                        "the engine answered"
-                    }
-                    Ok(None) => "the engine answered: no popup",
-                    Err(_) => "the engine did not answer",
-                };
-                log.event(|| event.into(), &overlay);
-            }
-
-            // A request for where the line is now takes the place of one
-            // still on its way.
-            if let Some((request, place)) = overlay.replay_wanted(Instant::now()) {
-                asking = Asking::start(&request, place, Instant::now()).ok();
-                let failed = if asking.is_none() {
-                    ": no connection"
-                } else {
-                    ""
-                };
-                log.event(
-                    || format!("asked the engine again for {place:?}{failed}"),
-                    &overlay,
-                );
             }
         }
     })();
@@ -666,6 +668,8 @@ mod tests {
             "{:?}",
             now.elapsed()
         );
+        // A busy engine is still waited for a second in.
+        assert!(asking.advance(now + Duration::from_secs(1)).is_none());
         match asking.advance(now + REPLAY_TIMEOUT) {
             Some(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::TimedOut),
             other => panic!("not over at its deadline: {other:?}"),

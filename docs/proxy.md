@@ -59,17 +59,22 @@ Set `ZACRS_NO_PROXY` to anything to start no proxy.
   checks that the screen still shows the text the popup was for, and asks the
   daemon for the popup again at the new place. No widget runs in the shell. A
   daemon that does not take the connection at once is not waited for.
-- It asks once for a place while the line stays there, and waits up to
-  5 seconds for the answer, the time the daemon gives a connection to read
-  and write. Keys and the shell's output pass meanwhile. The daemon serves
-  one connection at a time, so a second request would wait behind the first,
-  and the answer for the same place and text would be the same.
+- It has one request out at a time, and waits up to 5 seconds for the
+  answer. Keys and the shell's output pass meanwhile. The daemon serves one
+  connection at a time, and renders a request the proxy has stopped waiting
+  for before the next, so a second request would only wait behind the
+  first. Once a request ends, however it ends, the place where the line is
+  then is asked for, if the request was for another.
+- It asks for a place once, until a request goes for another place or a
+  popup drawn from the answer goes: the answer for the same place and text
+  would be the same. A line that passes elsewhere and comes back, with no
+  request gone for where it passed, is not asked for again.
 - It keeps an answer that comes while the line cannot take it, such as with
   the cursor elsewhere for the moment or the shell's output stopped inside a
-  sequence. It draws the answer once the line is back where it asked for and
-  the shell has been quiet for 30 ms. It drops the answer when the adapter
-  reports, or when a request goes for another place. Once a popup drawn from
-  an answer goes, its place may be asked for again.
+  sequence. It draws the answer once the line is back where it asked for,
+  the shell's output is between sequences, and the shell has been quiet for
+  30 ms. It drops the answer when the adapter reports, or when a request
+  goes for another place.
 - What the shell writes after a frame's start mark is held until its end mark.
   An end mark that has not come after a second, or after more than a frame can
   be, never will: the adapter was cut off. What was held then goes to the
@@ -138,17 +143,20 @@ the new cursor and size with the options it was shown with, and only if
 - Without a daemon the adapter shows no automatic popup under the proxy, nor
   with one that does not name `proxy_frame=2` in its handshake, such as a
   daemon that was running before an update.
-- A daemon that has not answered in 5 seconds gives no popup until the line
-  moves again or the next key. Nor does one that has started again since the
-  popup was shown: it has forgotten the popup and answers that it has none.
+- A daemon that has not answered in 5 seconds or could not be reached gives
+  no popup at that place until a request goes for another place or the next
+  key. Nor does one that has started again since the popup was shown: it has
+  forgotten the popup and answers that it has none.
 - After a resize only the cursor's row in the model is put right. A terminal
   that rewraps its lines can leave the model wrong elsewhere until the shell
   redraws.
 - A full redraw after a resize draws the screen as the model has it. What was
   on the terminal before the proxy started is not in the model and goes, and
   a line the model cut when the terminal narrowed stays cut when it widens.
-- The check that the screen still shows the popup's text compares the word
-  the popup is for. For an empty word, as after `git `, nothing is compared.
+- The check that the screen still shows the popup's text compares the end of
+  the text before the cursor with the word the popup is for. A longer word
+  that ends with it, such as `ag` for `g`, passes too. For an empty word, as
+  after `git `, nothing is compared.
 - The proxy answers the adapter's `cursor?` from its model even while it waits
   for the terminal to say where its cursor is. If the terminal's answer moves
   the model before the adapter's frame comes, the frame is drawn for the row
