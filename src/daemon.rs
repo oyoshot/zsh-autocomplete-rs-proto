@@ -4127,16 +4127,14 @@ mod tests {
         assert_eq!(apply.strip_suffix('\n').unwrap_or(&apply), expected_apply);
     }
 
-    /// Everything a popup session writes, given what its client sends. The
-    /// bytes of a frame end without a line break, so the session's last line
-    /// follows them directly.
-    fn session_output<R: std::io::Read>(client: R) -> String {
+    /// A popup session over two candidates for the prefix "fo", reading what
+    /// its client sends and writing to `writer`.
+    fn run_session<R: std::io::Read, W: Write>(client: R, writer: &mut W) {
         let mut server = test_server();
         let mut reader = BufReader::new(client);
-        let mut writer = Vec::new();
         server.handle_complete(
             &mut reader,
-            &mut writer,
+            writer,
             CompleteParams {
                 filesystem: Arc::default(),
                 prefix: "fo".to_string(),
@@ -4154,6 +4152,14 @@ mod tests {
             },
             "foobar\tcommand\tcommand\nfoobaz\tcommand\tcommand\n",
         );
+    }
+
+    /// Everything a popup session writes, given what its client sends. The
+    /// bytes of a frame end without a line break, so the session's last line
+    /// follows them directly.
+    fn session_output<R: std::io::Read>(client: R) -> String {
+        let mut writer = Vec::new();
+        run_session(client, &mut writer);
         let output = String::from_utf8_lossy(&writer).into_owned();
         assert!(output.starts_with("FRAME "), "{output:?}");
         output
@@ -4220,15 +4226,36 @@ mod tests {
         }
     }
 
-    /// A writer that cannot take a frame and takes everything else.
-    struct RefusesFrames(Vec<u8>);
+    /// A writer that refuses the `refuse`-th frame (from 1; 0 refuses none)
+    /// and takes everything else.
+    struct RefusesFrame {
+        taken: Vec<u8>,
+        frames: u8,
+        refuse: u8,
+        refused: bool,
+    }
 
-    impl Write for RefusesFrames {
+    impl RefusesFrame {
+        fn new(refuse: u8) -> Self {
+            Self {
+                taken: Vec::new(),
+                frames: 0,
+                refuse,
+                refused: false,
+            }
+        }
+    }
+
+    impl Write for RefusesFrame {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             if buf.starts_with(b"FRAME") {
-                return Err(std::io::ErrorKind::Other.into());
+                self.frames = self.frames.saturating_add(1);
+                if self.frames == self.refuse {
+                    self.refused = true;
+                    return Err(std::io::ErrorKind::Other.into());
+                }
             }
-            self.0.extend_from_slice(buf);
+            self.taken.extend_from_slice(buf);
             Ok(buf.len())
         }
 
@@ -4239,30 +4266,62 @@ mod tests {
 
     #[test]
     fn a_session_that_cannot_send_a_frame_says_so() {
-        let mut server = test_server();
-        let mut reader = BufReader::new(Cursor::new(Vec::new()));
-        let mut writer = RefusesFrames(Vec::new());
-        server.handle_complete(
-            &mut reader,
-            &mut writer,
-            CompleteParams {
-                filesystem: Arc::default(),
-                prefix: "fo".to_string(),
-                cursor_row: 5,
-                cursor_col: 2,
-                term_cols: 80,
-                term_rows: 24,
-                prev_popup_row: None,
-                prev_popup_height: None,
-                command_position: false,
-                command_context: None,
-                accept_single: false,
-                reuse_popup: false,
-                shift_tab_sequence: None,
-            },
-            "foobar\tcommand\tcommand\nfoobaz\tcommand\tcommand\n",
+        let mut writer = RefusesFrame::new(1);
+        run_session(Cursor::new(Vec::new()), &mut writer);
+        assert_eq!(
+            String::from_utf8_lossy(&writer.taken),
+            "ERROR frame failed\n"
         );
-        assert_eq!(String::from_utf8_lossy(&writer.0), "ERROR frame failed\n");
+    }
+
+    /// Rule 5: whatever keys and resizes the client sends, a session that
+    /// ends while its client is still there, on a failed read or on a frame
+    /// refused as it starts, ends with a whole line.
+    #[test]
+    fn a_session_ends_with_a_line_whenever_its_client_is_still_there() {
+        // Keys that move, filter, erase and accept, so that every branch
+        // that draws again is reached; then any bytes, and resizes.
+        const KEYS: [&[u8]; 9] = [
+            b"\x1b[B", b"\x1b[A", b"\x1b[6~", b"o", b"b", b"a", b"z", b"\x7f", b"\r",
+        ];
+        type Message = (u8, Vec<u8>, u8, u8, u8, u8);
+        let mut refusals = 0usize;
+        bolero::check!()
+            .with_type::<(Vec<Message>, u8, bool)>()
+            .cloned()
+            .for_each(|(messages, refuse, timed_out)| {
+                let session: Vec<SessionMessage<'_>> = messages
+                    .iter()
+                    .map(|(kind, raw, row, col, cols, rows)| {
+                        match usize::from(*kind) % (KEYS.len() + 2) {
+                            index if index < KEYS.len() => SessionMessage::Key(KEYS[index]),
+                            index if index == KEYS.len() => SessionMessage::Key(raw),
+                            _ => SessionMessage::Resize {
+                                cursor_row: u16::from(*row),
+                                cursor_col: u16::from(*col),
+                                term_cols: u16::from(*cols),
+                                term_rows: u16::from(*rows),
+                            },
+                        }
+                    })
+                    .collect();
+                let client = FailingClient {
+                    sent: Cursor::new(session_input(&session)),
+                    kind: if timed_out {
+                        std::io::ErrorKind::TimedOut
+                    } else {
+                        std::io::ErrorKind::Other
+                    },
+                };
+                // Sessions draw a few frames; refuse one of the first five.
+                let mut writer = RefusesFrame::new(refuse % 6);
+                run_session(client, &mut writer);
+                refusals += usize::from(writer.refused);
+                let output = String::from_utf8_lossy(&writer.taken);
+                assert!(output.ends_with('\n'), "{output:?}");
+            });
+        // Without this the frame failures could stop being reached unnoticed.
+        assert!(refusals > 0, "no generated session had a frame refused");
     }
 
     #[test]
