@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796098042830,
+  "lastUpdate": 1796457832026,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -35531,6 +35531,282 @@ window.BENCHMARK_DATA = {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 555,
             "range": "± 15",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bb881f61a5fc1a9779c0e72ee7cbbbe58911715a",
+          "message": "chore: hold adapter and daemon rules in tests, and trim the agent guidelines (#260)\n\n* test(shell): list what loading the adapter adds to the shell\n\nFunctions, widgets, key bindings, styles, hooks, options, modules and\ntraps outside the adapter's own names. A new one fails the test until\nthe list says so, which puts it in front of review.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(shell): fail when loading or reloading changes another plugin's widgets\n\nThe check was a negated grep, which errexit ignores, so the ownership\nand upgrade-guard assertions before it could never fail. A reload that\nrebinds Tab now fails the test.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(shell): check that the adapter never evaluates text\n\nRule 7 of the adapter contract. The sources use no eval and no (e)\nexpansion flag.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(shell): send no abbreviation request while expansion is off\n\nWith Enter and Space expansion off, accepting a line and starting a new\none must not reach the daemon. Before, only a started helper process\nwas checked.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(daemon): end every session with a line, whatever keys and resizes come first\n\nRule 5 as a property: a session that ends while its client is still\nthere, on a failed read or on any one of its first frames failing to\nwrite, leaves a whole line. Removing any of the five \"frame failed\"\nreplies fails it, and it fails if no generated session had a frame\nrefused.\n\nThe session tests now share one setup and one writer that refuses a\nframe, and the property encodes its input with session_input.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(agents): drop what the repository shows, and judge a change by the whole project\n\nRemoved: the directory listing, the command list, CARGO_TARGET_DIR,\nrustfmt and naming, the CI spelling note and the list of checks CI\nalready runs. Added: a request, a failing check or a single rule is not\nthe whole goal; agents here have fixed only the path a report named,\nadded costs nobody weighed, broken behavior outside the change, and\napplied one rule to everything.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(development): correct the required checks and dependencies\n\nmain requires eight checks, Kani Proofs included; formatting and Clippy\nrun on Linux only; filedescriptor and signal-hook are runtime\ndependencies. The paragraphs that repeated the ownership record now\npoint to it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(adapters): give the reason for comparing word identity, not the moments\n\nThe page listed selection and acceptance as the only moments, and the\nadapter has since compared it on Space as well. Which requests carry it\nis in the code; why it is not tracked per key is not.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(agents): drop the note about a local tmp/ directory\n\ntmp/ is ignored by Git and exists only in one checkout.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-05T16:54:42+09:00",
+          "tree_id": "b29b16f4a00febee985214f3216c60a8cc0095a3",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/bb881f61a5fc1a9779c0e72ee7cbbbe58911715a"
+        },
+        "date": 1796457831398,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 8263,
+            "range": "± 176",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 79814,
+            "range": "± 689",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 1008372,
+            "range": "± 14467",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 256233,
+            "range": "± 2105",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 111699,
+            "range": "± 2126",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 81310,
+            "range": "± 2738",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 29757,
+            "range": "± 614",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 30094,
+            "range": "± 383",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 35288,
+            "range": "± 211",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 243169,
+            "range": "± 3150",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 245829,
+            "range": "± 2553",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 248703,
+            "range": "± 4576",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 261115,
+            "range": "± 3858",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 22907,
+            "range": "± 222",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 243117,
+            "range": "± 4223",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 2569129,
+            "range": "± 38068",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 192627,
+            "range": "± 2395",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 146405,
+            "range": "± 1869",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 796363,
+            "range": "± 8128",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 294533,
+            "range": "± 5167",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 309761,
+            "range": "± 996",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 77212,
+            "range": "± 394378",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 145533,
+            "range": "± 3717",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 711708,
+            "range": "± 7716",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 506694,
+            "range": "± 6551",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 622,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 121,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 107,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 34,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 103,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 40,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 55,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 60,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 366803,
+            "range": "± 1084",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 255238,
+            "range": "± 1336",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 133,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 862,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 7896,
+            "range": "± 26",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 721,
+            "range": "± 24",
             "unit": "ns/iter"
           }
         ]
