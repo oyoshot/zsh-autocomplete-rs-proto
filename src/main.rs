@@ -135,7 +135,7 @@ fn run_complete(command: CompleteCommand) -> io::Result<()> {
             Err(_) => return,
         };
         let mut session_reader = io::BufReader::new(server_reader);
-        let mut session_writer = io::BufWriter::new(server_stream);
+        let mut session_writer = server_stream;
         daemon::run_stdio_complete(
             &mut session_reader,
             &mut session_writer,
