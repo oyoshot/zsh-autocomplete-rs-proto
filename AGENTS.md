@@ -16,32 +16,23 @@ Rust is intentional: implementing everything in Zsh is difficult to maintain wit
 
 ## Repository Map
 
-`src/` contains the Rust engine, CLI, daemon, and protocol; `shell/` contains the Zsh adapter. Tests live in `tests/` and `shell/tests/`, benchmarks in `benches/`, and disposable sessions in `dev/`. Treat `tmp/` as scratch, not primary source. See `docs/adapter-contract.md` for what belongs in the adapter and what in the engine, `docs/shell-adapters.md` for the reasons behind existing adapter features, `docs/configuration.md` for behavior, and `docs/development.md` for native and container verification.
+See `docs/adapter-contract.md` for what belongs in the adapter and what in the engine, `docs/shell-adapters.md` for the reasons behind existing adapter features, `docs/configuration.md` for behavior, and `docs/development.md` for native and container verification.
 
 ## Agent Workflow
 
+- A request, a failing check, or a single rule is not the whole goal. Work out what it serves here, and judge each change by its effect on the whole project and the goals above.
 - Read the relevant implementation, tests, and design documents before changing behavior. Verify current responsibilities in code.
 - Prefer the smallest coherent change that satisfies the requirement without accumulating avoidable architectural debt.
 - Update Rust and shell together when changing IPC, popup metadata, or reuse-token handoff; keep protocols and cached state aligned.
 - Preserve regression coverage and fallback behavior. If a test expectation or fallback must change, explain the intended behavior and why the previous expectation was wrong or is superseded; do not relax checks merely to pass tests.
 - Report what was verified, relevant checks not completed and why, and remaining integration or performance uncertainty. Distinguish environmental restrictions from test failures.
 
-## Commands and Style
+## Style
 
-Prefer `CARGO_TARGET_DIR=target`. Native integration tests require Zsh on `PATH`, PTYs, and Unix sockets.
-
-- `cargo build`: build the debug binary.
-- `cargo test`: run Rust unit and integration tests.
-- `sh shell/tests/run.sh`: run shell regressions with temporary application directories.
-- `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings`: match CI formatting and lint checks.
-- `cargo bench --bench <name>`: run the relevant benchmark from `benches/`; CI tracks `fuzzy_bench` and `text_processing_bench`.
-- `dev/shell`: open a disposable manual session using Podman or Docker; restart after source edits.
-
-Follow rustfmt, Rust naming conventions, and existing shell indentation. Use `_zacrs_*` for shell internals. Keep modules responsibility-focused and name tests for observable behavior. CI also checks spelling and unused dependencies.
+Use `_zacrs_*` for shell internals. Keep modules responsibility-focused and name tests for observable behavior.
 
 ## Verification
 
-- For code changes, run focused regressions, then `cargo test`, shell regressions when shell behavior is affected, formatting, and Clippy. Documentation-only changes need content, command/link accuracy, and whitespace checks.
 - For shell editing or context changes, add regressions using real ZLE, covering relevant cursor positions and state restoration. For lifecycle changes, cover cancellation, reload, and failure paths. Automated PTY-driven ZLE tests qualify; CLI tests and mocked widgets alone do not establish ZLE correctness.
 - For hooks, widgets, or option changes, check coexistence with the affected plugin behavior or a representative competing hook/widget, including load order where relevant. Isolate configuration and runtime state with temporary directories.
 - Verify the daemon path for shell/protocol changes. For terminal/UI changes, check relevant resizing, cancellation, and Unicode behavior in a real terminal. If PTY, socket, or interactive verification is unavailable, report the exact unverified behavior and reason.

@@ -31,11 +31,12 @@ What crosses the boundary:
 | `accept`, `space` | Buffer, identity known, word identity, word start, word end, verified target available (`0`/`1`), normalized command context |
 
 Word identity is the shell's literal first token, not its value after
-expansion. It is checked only at selection and at acceptance, so a word the
-user selected, edited away from and returned to stays protected. This avoids
-tracking every keystroke and a request on every redraw. An unknown identity
-ends selection tracking for the editing session; protection is not restored
-silently by a later edit. A new line starts a new session.
+expansion. It is compared only on the requests in the table above, not on
+every keystroke, so a word the user selected, edited away from and returned to
+stays protected. This avoids tracking every keystroke
+and a request on every redraw. An unknown identity ends selection tracking for
+the editing session; protection is not restored silently by a later edit. A new
+line starts a new session.
 
 Why the Zsh adapter establishes the target as it does:
 

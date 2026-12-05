@@ -168,7 +168,11 @@ for mode in wrapped removed replaced prewrapped failure legacy; do
     zpty -w -n zacrs_registration r
     wait_for_marker done:r
     assert_event r
-    ! grep -Fqx ownership:changed "$ZACRS_REGISTRATION_MARKER"
+    # `! grep` would never stop the script: errexit ignores a negated command.
+    if grep -Fqx ownership:changed "$ZACRS_REGISTRATION_MARKER"; then
+        print -u2 -r -- "not ok: $mode changed ownership on load or reload"
+        exit 1
+    fi
     zpty -d zacrs_registration
     print -r -- "ok: $mode preserves hook ownership, order and cancellation after reload"
 done
