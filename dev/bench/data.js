@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796463245913,
+  "lastUpdate": 1796479756906,
   "repoUrl": "https://github.com/oyoshot/zsh-autocomplete-rs-proto",
   "entries": {
     "Benchmark": [
@@ -36359,6 +36359,282 @@ window.BENCHMARK_DATA = {
             "name": "compute_common_prefix/no_prefix/1000",
             "value": 849,
             "range": "± 5",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "105966658+oyoshot@users.noreply.github.com",
+            "name": "oyoshot",
+            "username": "oyoshot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e63567a59e3a4a96476fa5312a51560fc83d7cb4",
+          "message": "fix(daemon): omit ERROR line after a partial frame write (#265)\n\n* fix(daemon): omit ERROR line after a partial frame write\n\nBuild each popup frame (header and body) in memory before writing it to\nthe session socket, and distinguish failures before any byte is accepted\nfrom failures after a partial write or on flush.\n\nWhen a frame fails to build or is refused before the first byte is\nwritten, the session still ends with `ERROR frame failed`. Once any byte\nof the frame has been handed to the writer (or on a failed flush), the\nsession logs the failure and closes without a trailing `ERROR` line that\nthe client would otherwise read as frame body bytes.\n\nDrop the session `BufWriter` wrapper and buffer `APPLY`/`ERROR` replies\ndirectly so a failed write neither leaves unsent frame bytes buffered\nbehind an error line nor triggers a second timed-out flush on drop.\n\nFixes #261\n\n* refactor(daemon): reuse frame buffer and simplify partial-write handling\n\nAddress review feedback on #261:\n- Reuse a session-scoped `Vec<u8>` buffer across popup redraws in\n  `handle_complete` instead of allocating a new frame buffer per key.\n- Fold pre-write vs partial-write error handling into `send_frame`\n  (`-> Result<(), ()>`) using a small `write_frame_bytes` helper that\n  also retries `EINTR` on `flush()`, reusing `end_session_with_error`\n  and removing `FrameSendError` / `end_session_after_frame_error`.\n- Drop the matching `BufWriter` wrapper on the subprocess popup stream\n  in `src/main.rs` so both transport paths behave identically.\n- Add deterministic partial-write coverage for all five frame-sending\n  sites (initial, navigation, type char, backspace, resize), add direct\n  unit coverage for `Ok(0)` at byte 0 and `EINTR` retries, inspect\n  `BufWriter::into_parts()` directly, and share the Bolero session\n  message generator helper.",
+          "timestamp": "2026-12-05T23:00:12+09:00",
+          "tree_id": "fba1d363a1b5159910e89e82357f292c7d3c393c",
+          "url": "https://github.com/oyoshot/zsh-autocomplete-rs-proto/commit/e63567a59e3a4a96476fa5312a51560fc83d7cb4"
+        },
+        "date": 1796479756061,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "filter_scaling/100",
+            "value": 8368,
+            "range": "± 37",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/1000",
+            "value": 79931,
+            "range": "± 1053",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_scaling/10000",
+            "value": 1005899,
+            "range": "± 25216",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/empty",
+            "value": 266268,
+            "range": "± 3536",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/1char",
+            "value": 111138,
+            "range": "± 594",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/3char",
+            "value": 80563,
+            "range": "± 896",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/exact",
+            "value": 29902,
+            "range": "± 231",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/no_match",
+            "value": 30143,
+            "range": "± 138",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_query_variants/long",
+            "value": 36031,
+            "range": "± 810",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/3char",
+            "value": 252690,
+            "range": "± 1199",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/normalized_exact",
+            "value": 253955,
+            "range": "± 1033",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/long_normalized",
+            "value": 257841,
+            "range": "± 2149",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_query_variants/no_match",
+            "value": 267988,
+            "range": "± 1807",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/100",
+            "value": 23864,
+            "range": "± 219",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/1000",
+            "value": 253432,
+            "range": "± 6175",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_unicode_scaling/normalized_primary/10000",
+            "value": 2664375,
+            "range": "± 24484",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/full_rescan_git",
+            "value": 190296,
+            "range": "± 6600",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter_sequence/incremental_git",
+            "value": 145761,
+            "range": "± 773",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_prefix_cargo",
+            "value": 804842,
+            "range": "± 7435",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/normal_typo_calude",
+            "value": 282707,
+            "range": "± 7868",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "command_typo_rescue/rescue_typo_calude",
+            "value": 308806,
+            "range": "± 4554",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/0",
+            "value": 76143,
+            "range": "± 434250",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/100",
+            "value": 142808,
+            "range": "± 4380",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "abbreviation_injection_and_filter/1000",
+            "value": 717889,
+            "range": "± 6405",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/full_rescan_roundtrip_git",
+            "value": 506431,
+            "range": "± 6372",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "app_backspace_sequence/app_cache_roundtrip_git",
+            "value": 632,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_no_trunc",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/ascii_trunc",
+            "value": 127,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_no_trunc",
+            "value": 30,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/cjk_trunc",
+            "value": 107,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_no_trunc",
+            "value": 34,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "truncate_to_width/mixed_trunc",
+            "value": 105,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/1field",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/2fields",
+            "value": 47,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/3fields",
+            "value": 60,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_line/long_desc",
+            "value": 59,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/unique_1000",
+            "value": 371638,
+            "range": "± 3943",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse_lines_dedup/duplicates_50pct_1000",
+            "value": 258399,
+            "range": "± 1352",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/10",
+            "value": 134,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/100",
+            "value": 858,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/with_prefix/1000",
+            "value": 7917,
+            "range": "± 154",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compute_common_prefix/no_prefix/1000",
+            "value": 841,
+            "range": "± 10",
             "unit": "ns/iter"
           }
         ]
