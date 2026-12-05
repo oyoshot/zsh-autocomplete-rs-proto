@@ -91,7 +91,8 @@ CARGO_TARGET_DIR=target cargo clippy --all-targets --all-features -- -D warnings
 
 `cargo test` includes a Zsh initialization and daemon smoke test;
 `shell/tests/run.sh` runs shell regression tests with temporary application
-directories. CI runs these checks on Linux and macOS.
+directories. CI runs the tests on Linux and macOS, and formatting and Clippy
+on Linux.
 
 ### Proof harnesses
 
@@ -132,10 +133,10 @@ Dependabot enables auto-merge for patch and minor updates after checking every
 updated dependency. Cargo updates must stay within the same major version, or
 the same minor version for `0.x` crates; `0.0.x`, prerelease, and unrecognized
 Cargo versions require manual review. Major updates also require manual review.
-The `main` branch must require the seven CI checks (Spell Check, Format, Clippy,
-Unused Deps, MSRV Check, and Test on both Linux and macOS) so auto-merge waits for
-successful validation. Benchmark results remain advisory. The automation runs
-when a Dependabot PR is opened, reopened, or updated.
+The `main` branch must require the eight CI checks (Spell Check, Format, Clippy,
+Unused Deps, MSRV Check, Kani Proofs, and Test on both Linux and macOS) so
+auto-merge waits for successful validation. Benchmark results remain advisory.
+The automation runs when a Dependabot PR is opened, reopened, or updated.
 
 At each ZLE line-init, zacrs discards popup coordinates and snapshots, resets
 the previous input and suppression state, and restores a deferred self-insert
@@ -145,33 +146,8 @@ erase sequences. This callback runs even when Enter abbreviation expansion is
 disabled; the same callback conditionally resets the selection session. The reset
 adds shell function calls once per editing line, with no helper process or IPC.
 
-Zacrs registers fixed line-init and pre-redraw callbacks once. Reload updates
-owned function bodies and configuration without re-registering callbacks,
-changing dispatcher bodies, or rewriting aliases captured by another plugin.
-The public insertion widget, accept/cancel wrappers, and user Tab bindings are
-preserved across reloads. Removing a callback or independently replacing a
-public hook is respected; reload does not reclaim that entry.
-
-When a standard dispatcher is already behind a foreign wrapper on first load,
-zacrs appends only its callback to that dispatcher's `widgets` style, preserving
-existing entries and the public widget. Calling `add-zle-hook-widget` on that
-public wrapper would capture the dispatcher into itself. Later registrations by
-other code must also respect that standard-helper limitation; zacrs no longer
-patches the dispatcher to compensate for arbitrary subsequent re-registration.
-A failing callback retains the standard dispatcher's early-return behavior.
-
-Insertion captures an exact ZLE delegate under a dot-prefixed internal name.
-Builtin aliases are not assumed to be canonical `.self-insert`. Captured entries
-keep the same function identity and delegate across reloads and toggles. When
-zacrs still owns the public entry, it restores that entry only if no other
-registered widget references its entry function. Such an unshared attachment
-can then be reused for another batch. After observing a saved reference, it
-retains forwarding state until a fresh shell, avoiding repeated widget scans.
-Direct calls or function-body copies of private `_zacrs_*` functions are not a
-supported capture interface; ZLE aliases and registered user widgets are.
-Independent public replacements are preserved. Upgrading the previous adapter's
-mutable live captures requires a fresh shell; the new source returns before
-altering an old installation.
+How the adapter shares `self-insert` and the line hooks with other plugins is
+in [design/zsh-integration-ownership.md](design/zsh-integration-ownership.md).
 
 The lifecycle regression can also run against actual plugins:
 
@@ -198,10 +174,9 @@ not measure cold daemon startup; for the time until candidates are visible, see
 the popup workload below.
 The input fixture runs `compinit -i -D`, excluding insecure system completion
 directories without prompting and scanning completion definitions for each shell.
-The harness uses development-only `portable-pty`, `filedescriptor`, and
-`signal-hook` dependencies for PTY, readiness, and signal handling, plus Zsh
-and Git. Its default binary is
-`target/release/zsh-autocomplete-rs`; select
+The harness uses `portable-pty` (a development dependency), `filedescriptor`
+and `signal-hook` for PTY, readiness, and signal handling, plus Zsh and Git.
+Its default binary is `target/release/zsh-autocomplete-rs`; select
 another build with `--binary`. Building the harness is outside all timed intervals.
 Omitting the baseline uses the current adapter for both variants as a smoke
 check. Supply a baseline from another revision for a performance comparison.
