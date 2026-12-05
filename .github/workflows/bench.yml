@@ -20,9 +20,7 @@ on:
   pull_request:
     paths: *bench-inputs
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 # A newer push to a pull request supersedes its older run. Each push to main
 # gets a group of its own, so none of them is cancelled. Main runs that finish
@@ -33,27 +31,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  bench:
+  bench-main:
     name: Benchmark
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      # Pull requests restore main's cache; saving their own would only crowd it
-      # out of the 10 GB the repository gets.
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: bench-build
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       - name: Run benchmarks
         env:
           CRITERION_HOME: ${{ runner.temp }}/criterion
         run: cargo bench --bench fuzzy_bench --bench text_processing_bench -- --noplot --output-format bencher | tee output.txt
 
       - name: Store benchmark result (main)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: benchmark-action/github-action-benchmark@v1
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           tool: cargo
           output-file-path: output.txt
@@ -63,9 +61,30 @@ jobs:
           alert-threshold: "200%"
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+  bench-pr:
+    name: Benchmark
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # Pull requests restore main's cache; saving their own would only crowd it
+      # out of the 10 GB the repository gets.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bench-build
+          save-if: false
+      - name: Run benchmarks
+        env:
+          CRITERION_HOME: ${{ runner.temp }}/criterion
+        run: cargo bench --bench fuzzy_bench --bench text_processing_bench -- --noplot --output-format bencher | tee output.txt
+
       - name: Compare benchmark result (PR)
-        if: github.event_name == 'pull_request'
-        uses: benchmark-action/github-action-benchmark@v1
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           tool: cargo
           output-file-path: output.txt
