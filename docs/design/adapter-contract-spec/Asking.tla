@@ -22,9 +22,10 @@
 (*     again and nothing else is done.                                        *)
 (* A pass that was put off is resumed by the borrowed insertion widget        *)
 (* (_zacrs_deferred_self_insert), on the last key typed ahead, if that key    *)
-(* is an insertion and the widget is still borrowed. A resize that Zsh        *)
-(* reports while a popup is up (TRAPWINCH) forgets the popup and the text;    *)
-(* with no popup up it changes nothing.                                       *)
+(* is an insertion and the widget is still borrowed. A resize while the shell *)
+(* waits erases any popup on screen and runs no redraw hook; the adapter      *)
+(* installs no WINCH trap, and the next call into the hook sees the changed   *)
+(* size, forgets any old popup, and asks again.                               *)
 (*                                                                            *)
 (* Forgetting stores the empty text, as the code does, so an empty line       *)
 (* after forgetting counts as unchanged.                                      *)
@@ -46,7 +47,9 @@
 (* engine's answer, through a failed request or draw or a candidate list of   *)
 (* blank lines; the rest of the snapshot, that is the text after the cursor,  *)
 (* the editor and the lookup environment; the size an answer was for, beyond  *)
-(* whether a popup fits; and abbreviations, which keep the insertion widget   *)
+(* whether a popup fits, or resizing away and back to the same size before    *)
+(* the next hook call (every Resize is observable here); and abbreviations,   *)
+(* which keep the insertion widget                                            *)
 (* borrowed and expand on a space without resuming a pass. One count stands   *)
 (* for the keys Zsh has not read and the keys the adapter queued again,       *)
 (* which the hook cannot see as typed ahead.                                  *)
@@ -141,14 +144,15 @@ Finish ==
              \/ standing' = None /\ UNCHANGED borrowed
     /\ UNCHANGED <<text, pending, hookDue, small>>
 
-\* The terminal changes size while the shell waits. A popup on the screen is
-\* erased by Zsh and forgotten by the adapter; with none, nothing changes.
+\* The terminal changes size while the shell waits. Zsh erases any popup on the
+\* screen and runs no redraw hook; forgetting `done` models the next hook call
+\* seeing the changed size.
 Resize ==
     /\ Resizes # "no" /\ ~gathering /\ ~hookDue
     /\ Resizes = "grows" => small
     /\ small' = FALSE
-    /\ \/ standing # None /\ standing' = None /\ done' = Forgotten
-       \/ UNCHANGED <<standing, done>>
+    /\ standing' = None
+    /\ done' = Forgotten
     /\ UNCHANGED <<text, pending, gathering, hookDue, borrowed>>
 
 Next == Arrive \/ Handle \/ Hook \/ Finish \/ Resize

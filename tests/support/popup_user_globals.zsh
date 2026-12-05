@@ -79,8 +79,8 @@ pty_output=''
 send_keys 'echo a; l'
 wait_output 'the popup at command position' ' l '
 check 'at command position' 'echo a; l'
-# A resize is handled in a signal handler, which forgets the popup and
-# draws nothing, so there is no frame to wait for.
+# A resize runs no redraw hook; the probe key below runs the hook with the new
+# size, which forgets the old popup and draws again.
 stty rows 30 < "$(<"$HOME/tty")"
 check 'by the resize' 'echo a; l'
 send_keys $'\x15'
