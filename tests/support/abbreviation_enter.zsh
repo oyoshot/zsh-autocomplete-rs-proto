@@ -34,12 +34,18 @@ set_buffer() {
 ZACRS_ABBR_EXPAND_ON_ENTER=1 # Legacy variables must not override TOML.
 _test_unexpected_cli() { print -r -- called >> "$HOME/unexpected-cli"; return 1; }
 ZACRS_BIN=_test_unexpected_cli
+# Every way to the daemon goes through zsocket.
+typeset -a test_connections=()
+zsocket() { test_connections+=("$*"); builtin zsocket "$@"; }
 for trigger in gs v e c; do
     set_buffer "$trigger"
     _zacrs_accept_line
     [[ "$BUFFER" == "$trigger" && "$accepted" == "$trigger" ]] || fail 'disabled by default'
 done
 [[ ! -e "$HOME/unexpected-cli" ]] || fail 'disabled Enter must not start a helper'
+(( ${#test_connections} == 0 )) ||
+    fail "with expansion off, accepting or starting a line must not reach the daemon: ${(j:,:)test_connections}"
+unfunction zsocket
 ZACRS_BIN="$actual_binary"
 
 print -r -- $'\n[completion]\nexpand_abbreviation_on_enter = true' >> "$XDG_CONFIG_HOME/zacrs/config.toml"
