@@ -146,6 +146,7 @@ fn encode_hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn write_apply_result<W: Write>(writer: &mut W, result: &ApplyResult) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(128);
     TextCompleteResult {
         insert_trigger: false,
         literal_path: result.literal_path.clone(),
@@ -158,7 +159,9 @@ fn write_apply_result<W: Write>(writer: &mut W, result: &ApplyResult) -> io::Res
         restore_text: result.restore_text.clone(),
         cursor_offset: result.cursor_offset,
     }
-    .write_to(writer)
+    .write_to(&mut buf)?;
+    writer.write_all(&buf)?;
+    writer.flush()
 }
 
 struct RenderParams {
@@ -1229,7 +1232,7 @@ impl DaemonServer {
                         use std::io::Read;
                         let mut reader =
                             BufReader::new(io::Cursor::new(buffered).chain(&session_stream));
-                        let mut writer = io::BufWriter::new(&session_stream);
+                        let mut writer = &session_stream;
                         session.handle_complete(&mut reader, &mut writer, params, &tsv);
                     }) {
                     Ok(worker) => self.workers.push(worker),
@@ -1327,9 +1330,9 @@ impl DaemonServer {
         }
     }
 
-    fn send_frame<W: Write>(
+    fn build_frame(
         &self,
-        writer: &mut W,
+        frame: &mut Vec<u8>,
         app: &App,
         before: FramePrefix<'_>,
         popup_only: bool,
@@ -1359,6 +1362,9 @@ impl DaemonServer {
             }
         };
         let total_len = stale_clear_bytes.len() + extra_prefix.len() + tty_bytes.len();
+        let header_estimate = common_prefix.map_or(64, |value| 80 + value.len());
+        frame.clear();
+        frame.reserve(header_estimate + total_len);
         TextFrameHeader {
             popup_row: popup.row,
             popup_height: popup.height,
@@ -1368,15 +1374,43 @@ impl DaemonServer {
                 .map(str::to_string),
             tty_len: total_len,
         }
-        .write_to(writer)?;
-        if !extra_prefix.is_empty() {
-            writer.write_all(extra_prefix)?;
+        .write_to(frame)?;
+        frame.extend_from_slice(extra_prefix);
+        frame.extend_from_slice(&stale_clear_bytes);
+        frame.extend_from_slice(&tty_bytes);
+        Ok(())
+    }
+
+    /// Builds and sends a popup frame. On failure, writes `ERROR frame failed`
+    /// only if no byte of the frame was accepted by `writer`; once any part of
+    /// the frame is out (or buffered before a failed flush), a trailing line
+    /// would be read by the client as frame content.
+    fn send_frame<W: Write>(
+        &self,
+        writer: &mut W,
+        frame: &mut Vec<u8>,
+        app: &App,
+        before: FramePrefix<'_>,
+        popup_only: bool,
+        common_prefix: Option<&str>,
+    ) -> Result<(), ()> {
+        let failure = match self.build_frame(frame, app, before, popup_only, common_prefix) {
+            Ok(()) => match write_frame_bytes(writer, frame) {
+                Ok(()) => return Ok(()),
+                Err(failure) => failure,
+            },
+            Err(error) => (0, error),
+        };
+        match failure {
+            (0, error) => {
+                warn!(%error, "frame failed before write");
+                end_session_with_error(writer, "ERROR frame failed");
+            }
+            (_, error) => {
+                warn!(%error, "popup session ended after partial frame write");
+            }
         }
-        if !stale_clear_bytes.is_empty() {
-            writer.write_all(&stale_clear_bytes)?;
-        }
-        writer.write_all(&tty_bytes)?;
-        writer.flush()
+        Err(())
     }
 
     /// Sends the frame for an edited filter after `clear_bytes`, which clear
@@ -1386,12 +1420,20 @@ impl DaemonServer {
     fn send_filtered_frame<W: Write>(
         &self,
         writer: &mut W,
+        frame: &mut Vec<u8>,
         app: &mut App,
         mut clear_bytes: Vec<u8>,
-    ) -> io::Result<()> {
+    ) -> Result<(), ()> {
         let (scroll_bytes, _) = ui::render::scroll_for_popup(app);
         clear_bytes.extend_from_slice(&scroll_bytes);
-        self.send_frame(writer, app, FramePrefix::Clear(&clear_bytes), false, None)
+        self.send_frame(
+            writer,
+            frame,
+            app,
+            FramePrefix::Clear(&clear_bytes),
+            false,
+            None,
+        )
     }
 
     fn handle_render(&mut self, params: RenderParams, candidates_tsv: &[u8]) -> Response {
@@ -1627,11 +1669,13 @@ impl DaemonServer {
             return;
         }
 
+        let mut frame_buf = Vec::new();
         let (scroll_bytes, scrolled) = ui::render::scroll_for_popup(&mut app);
         let reuse_fast_path = reuse_popup && scrolled == 0;
         if self
             .send_frame(
                 writer,
+                &mut frame_buf,
                 &app,
                 FramePrefix::Scroll {
                     bytes: &scroll_bytes,
@@ -1643,7 +1687,6 @@ impl DaemonServer {
             )
             .is_err()
         {
-            end_session_with_error(writer, "ERROR frame failed");
             self.fuzzy = Some(app.take_fuzzy());
             return;
         }
@@ -1709,10 +1752,16 @@ impl DaemonServer {
                         Action::MoveDown | Action::MoveUp | Action::PageDown | Action::PageUp => {
                             apply_navigation(&mut app, action);
                             if self
-                                .send_frame(writer, &app, FramePrefix::Clear(&[]), false, None)
+                                .send_frame(
+                                    writer,
+                                    &mut frame_buf,
+                                    &app,
+                                    FramePrefix::Clear(&[]),
+                                    false,
+                                    None,
+                                )
                                 .is_err()
                             {
-                                end_session_with_error(writer, "ERROR frame failed");
                                 break;
                             }
                         }
@@ -1731,10 +1780,9 @@ impl DaemonServer {
                                 break;
                             }
                             if self
-                                .send_filtered_frame(writer, &mut app, clear_bytes)
+                                .send_filtered_frame(writer, &mut frame_buf, &mut app, clear_bytes)
                                 .is_err()
                             {
-                                end_session_with_error(writer, "ERROR frame failed");
                                 break;
                             }
                         }
@@ -1755,10 +1803,9 @@ impl DaemonServer {
                                 break;
                             }
                             if self
-                                .send_filtered_frame(writer, &mut app, clear_bytes)
+                                .send_filtered_frame(writer, &mut frame_buf, &mut app, clear_bytes)
                                 .is_err()
                             {
-                                end_session_with_error(writer, "ERROR frame failed");
                                 break;
                             }
                         }
@@ -1875,8 +1922,10 @@ impl DaemonServer {
                             term_rows,
                         )),
                     };
-                    if self.send_frame(writer, &app, before, false, None).is_err() {
-                        end_session_with_error(writer, "ERROR frame failed");
+                    if self
+                        .send_frame(writer, &mut frame_buf, &app, before, false, None)
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1910,10 +1959,36 @@ impl DaemonServer {
 
 const SESSION_TIMED_OUT: &str = "ERROR session timed out";
 
+/// Writes `frame` to `writer` and flushes it, returning `(written, error)` on
+/// failure so callers know whether any byte was already accepted.
+fn write_frame_bytes<W: Write>(writer: &mut W, frame: &[u8]) -> Result<(), (usize, io::Error)> {
+    let mut written = 0;
+    while written < frame.len() {
+        match writer.write(&frame[written..]) {
+            Ok(0) => {
+                return Err((
+                    written,
+                    io::Error::new(io::ErrorKind::WriteZero, "failed to write whole frame"),
+                ));
+            }
+            Ok(n) => written += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err((written, err)),
+        }
+    }
+    loop {
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err((written, err)),
+        }
+    }
+}
+
 /// The last line of a popup session that ends without a result: a request
-/// could not be read, or a frame could not be made. Every request gets a
-/// reply line, and so does the wait for one. A client that is gone does not
-/// read it; the write then fails and is ignored.
+/// could not be read, or a frame failed before any byte was written. Every
+/// request gets a reply line, and so does the wait for one. A client that is
+/// gone does not read it; the write then fails and is ignored.
 fn end_session_with_error<W: Write>(writer: &mut W, line: &str) {
     if line == SESSION_TIMED_OUT {
         // A picker left open is routine.
@@ -1921,7 +1996,7 @@ fn end_session_with_error<W: Write>(writer: &mut W, line: &str) {
     } else {
         warn!(line, "popup session ended");
     }
-    let _ = writeln!(writer, "{line}");
+    let _ = writer.write_all(format!("{line}\n").as_bytes());
     let _ = writer.flush();
 }
 
@@ -3288,9 +3363,11 @@ mod tests {
         for ctrl in ["\t", "\r", "\n", "\x1b", "\x7f"] {
             let prefix = format!("git{ctrl}log");
             let mut output = Vec::new();
+            let mut frame = Vec::new();
             server
                 .send_frame(
                     &mut output,
+                    &mut frame,
                     &app,
                     FramePrefix::Clear(&[]),
                     true,
@@ -4274,39 +4351,44 @@ mod tests {
         );
     }
 
-    /// Rule 5: whatever keys and resizes the client sends, a session that
-    /// ends while its client is still there, on a failed read or on a frame
-    /// refused as it starts, ends with a whole line.
-    #[test]
-    fn a_session_ends_with_a_line_whenever_its_client_is_still_there() {
+    type GeneratedSessionMessage = (u8, Vec<u8>, u8, u8, u8, u8);
+
+    fn generated_session_input(messages: &[GeneratedSessionMessage]) -> Vec<u8> {
         // Keys that move, filter, erase and accept, so that every branch
         // that draws again is reached; then any bytes, and resizes.
         const KEYS: [&[u8]; 9] = [
             b"\x1b[B", b"\x1b[A", b"\x1b[6~", b"o", b"b", b"a", b"z", b"\x7f", b"\r",
         ];
-        type Message = (u8, Vec<u8>, u8, u8, u8, u8);
+        let session: Vec<SessionMessage<'_>> = messages
+            .iter()
+            .map(
+                |(kind, raw, row, col, cols, rows)| match usize::from(*kind) % (KEYS.len() + 2) {
+                    index if index < KEYS.len() => SessionMessage::Key(KEYS[index]),
+                    index if index == KEYS.len() => SessionMessage::Key(raw),
+                    _ => SessionMessage::Resize {
+                        cursor_row: u16::from(*row),
+                        cursor_col: u16::from(*col),
+                        term_cols: u16::from(*cols),
+                        term_rows: u16::from(*rows),
+                    },
+                },
+            )
+            .collect();
+        session_input(&session)
+    }
+
+    /// Rule 5: whatever keys and resizes the client sends, a session that
+    /// ends while its client is still there, on a failed read or on a frame
+    /// refused as it starts, ends with a whole line.
+    #[test]
+    fn a_session_ends_with_a_line_whenever_its_client_is_still_there() {
         let mut refusals = 0usize;
         bolero::check!()
-            .with_type::<(Vec<Message>, u8, bool)>()
+            .with_type::<(Vec<GeneratedSessionMessage>, u8, bool)>()
             .cloned()
             .for_each(|(messages, refuse, timed_out)| {
-                let session: Vec<SessionMessage<'_>> = messages
-                    .iter()
-                    .map(|(kind, raw, row, col, cols, rows)| {
-                        match usize::from(*kind) % (KEYS.len() + 2) {
-                            index if index < KEYS.len() => SessionMessage::Key(KEYS[index]),
-                            index if index == KEYS.len() => SessionMessage::Key(raw),
-                            _ => SessionMessage::Resize {
-                                cursor_row: u16::from(*row),
-                                cursor_col: u16::from(*col),
-                                term_cols: u16::from(*cols),
-                                term_rows: u16::from(*rows),
-                            },
-                        }
-                    })
-                    .collect();
                 let client = FailingClient {
-                    sent: Cursor::new(session_input(&session)),
+                    sent: Cursor::new(generated_session_input(&messages)),
                     kind: if timed_out {
                         std::io::ErrorKind::TimedOut
                     } else {
@@ -4328,6 +4410,316 @@ mod tests {
     fn a_session_whose_client_left_has_no_one_to_tell() {
         let output = session_output(Cursor::new(Vec::new()));
         assert!(!output.contains("ERROR"), "{output:?}");
+    }
+
+    #[derive(Clone, Copy)]
+    enum MidFrameFailure {
+        /// Accept `keep` bytes of the target frame, then fail the next write.
+        AfterBytes { keep: usize, write_zero: bool },
+        /// Accept the whole frame, then fail `flush()`.
+        OnFlush,
+    }
+
+    /// A writer that fails the `target_frame`-th frame (from 1) after bytes
+    /// have already been accepted, and records any bytes written afterwards.
+    struct FailsMidFrame {
+        taken: Vec<u8>,
+        frames: u8,
+        target_frame: u8,
+        failure: MidFrameFailure,
+        fail_next_write: bool,
+        fail_next_flush: bool,
+        failed: bool,
+        writes_after_failure: usize,
+    }
+
+    impl FailsMidFrame {
+        fn new(target_frame: u8, failure: MidFrameFailure) -> Self {
+            Self {
+                taken: Vec::new(),
+                frames: 0,
+                target_frame,
+                failure,
+                fail_next_write: false,
+                fail_next_flush: false,
+                failed: false,
+                writes_after_failure: 0,
+            }
+        }
+    }
+
+    impl Write for FailsMidFrame {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.failed {
+                self.writes_after_failure += 1;
+                self.taken.extend_from_slice(buf);
+                return Ok(buf.len());
+            }
+            if self.fail_next_write {
+                self.fail_next_write = false;
+                self.failed = true;
+                return match self.failure {
+                    MidFrameFailure::AfterBytes {
+                        write_zero: true, ..
+                    } => Ok(0),
+                    _ => Err(std::io::ErrorKind::TimedOut.into()),
+                };
+            }
+            if buf.starts_with(b"FRAME ") {
+                self.frames = self.frames.saturating_add(1);
+                if self.frames == self.target_frame {
+                    match self.failure {
+                        MidFrameFailure::AfterBytes { keep, .. } => {
+                            let accepted = keep.clamp(1, buf.len() - 1);
+                            self.taken.extend_from_slice(&buf[..accepted]);
+                            self.fail_next_write = true;
+                            return Ok(accepted);
+                        }
+                        MidFrameFailure::OnFlush => {
+                            self.taken.extend_from_slice(buf);
+                            self.fail_next_flush = true;
+                            return Ok(buf.len());
+                        }
+                    }
+                }
+            }
+            self.taken.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_next_flush {
+                self.fail_next_flush = false;
+                self.failed = true;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_frame_bytes_tracks_zero_writes_and_retries_interrupts() {
+        use std::collections::VecDeque;
+
+        struct ScriptedWriter {
+            writes: VecDeque<std::io::Result<usize>>,
+            flushes: VecDeque<std::io::Result<()>>,
+            taken: Vec<u8>,
+        }
+
+        impl Write for ScriptedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match self.writes.pop_front().unwrap() {
+                    Ok(n) => {
+                        let accepted = n.min(buf.len());
+                        self.taken.extend_from_slice(&buf[..accepted]);
+                        Ok(accepted)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes.pop_front().unwrap_or(Ok(()))
+            }
+        }
+
+        // Ok(0) on the first write leaves 0 bytes written -> ERROR line allowed.
+        let mut zero_first = ScriptedWriter {
+            writes: VecDeque::from([Ok(0)]),
+            flushes: VecDeque::new(),
+            taken: Vec::new(),
+        };
+        let (written, err) = super::write_frame_bytes(&mut zero_first, b"FRAME body").unwrap_err();
+        assert_eq!(written, 0);
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+
+        // EINTR before the first write, mid-frame, and on flush are retried.
+        let mut interrupted = ScriptedWriter {
+            writes: VecDeque::from([
+                Err(std::io::ErrorKind::Interrupted.into()),
+                Ok(5),
+                Err(std::io::ErrorKind::Interrupted.into()),
+                Ok(5),
+            ]),
+            flushes: VecDeque::from([Err(std::io::ErrorKind::Interrupted.into()), Ok(())]),
+            taken: Vec::new(),
+        };
+        super::write_frame_bytes(&mut interrupted, b"FRAME body").unwrap();
+        assert_eq!(interrupted.taken, b"FRAME body");
+
+        // A session whose first frame write returns Ok(0) still sends ERROR frame failed.
+        struct ZeroFirstFrame {
+            taken: Vec<u8>,
+            refused: bool,
+        }
+        impl Write for ZeroFirstFrame {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.refused && buf.starts_with(b"FRAME ") {
+                    self.refused = true;
+                    return Ok(0);
+                }
+                self.taken.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = ZeroFirstFrame {
+            taken: Vec::new(),
+            refused: false,
+        };
+        run_session(Cursor::new(Vec::new()), &mut writer);
+        assert!(writer.refused);
+        assert_eq!(
+            String::from_utf8_lossy(&writer.taken),
+            "ERROR frame failed\n"
+        );
+    }
+
+    #[test]
+    fn a_session_does_not_write_error_after_partial_frame_write() {
+        let mut full_frame = Vec::new();
+        run_session(Cursor::new(Vec::new()), &mut full_frame);
+        let header_end = full_frame
+            .iter()
+            .position(|&b| b == b'\n')
+            .expect("frame must have a header line")
+            + 1;
+        assert!(full_frame.len() > header_end + 10);
+
+        for keep in [5, header_end, header_end + 10] {
+            for write_zero in [false, true] {
+                let mut writer =
+                    FailsMidFrame::new(1, MidFrameFailure::AfterBytes { keep, write_zero });
+                run_session(Cursor::new(Vec::new()), &mut writer);
+                assert!(writer.failed, "keep={keep}, write_zero={write_zero}");
+                assert_eq!(
+                    writer.writes_after_failure,
+                    0,
+                    "session wrote after partial frame failure (keep={keep}, write_zero={write_zero}): {:?}",
+                    String::from_utf8_lossy(&writer.taken)
+                );
+                assert_eq!(writer.taken, full_frame[..keep]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_does_not_write_error_after_partial_frame_on_any_redraw() {
+        let cases: [(&str, &[SessionMessage<'_>], u8); 5] = [
+            ("initial", &[], 1),
+            ("navigation", &[SessionMessage::Key(b"\x1b[B")], 2),
+            ("type_char", &[SessionMessage::Key(b"r")], 2),
+            (
+                "backspace",
+                &[SessionMessage::Key(b"r"), SessionMessage::Key(b"\x7f")],
+                3,
+            ),
+            (
+                "resize",
+                &[SessionMessage::Resize {
+                    cursor_row: 5,
+                    cursor_col: 2,
+                    term_cols: 90,
+                    term_rows: 30,
+                }],
+                2,
+            ),
+        ];
+
+        for (name, messages, target_frame) in cases {
+            let mut writer = FailsMidFrame::new(
+                target_frame,
+                MidFrameFailure::AfterBytes {
+                    keep: 32,
+                    write_zero: false,
+                },
+            );
+            run_session(Cursor::new(session_input(messages)), &mut writer);
+            assert!(writer.failed, "{name} did not reach frame {target_frame}");
+            assert_eq!(
+                writer.writes_after_failure,
+                0,
+                "{name} wrote after partial frame failure: {:?}",
+                String::from_utf8_lossy(&writer.taken)
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_does_not_write_error_when_frame_flush_fails() {
+        let mut full_frame = Vec::new();
+        run_session(Cursor::new(Vec::new()), &mut full_frame);
+
+        let mut raw = FailsMidFrame::new(1, MidFrameFailure::OnFlush);
+        run_session(Cursor::new(Vec::new()), &mut raw);
+        assert!(raw.failed);
+        assert_eq!(raw.writes_after_failure, 0);
+        assert_eq!(raw.taken, full_frame);
+
+        // Also cover a buffered writer when flush fails before or partway
+        // through draining the buffered frame.
+        for failure in [
+            MidFrameFailure::OnFlush,
+            MidFrameFailure::AfterBytes {
+                keep: 32,
+                write_zero: false,
+            },
+        ] {
+            let inner = FailsMidFrame::new(1, failure);
+            let mut buffered = std::io::BufWriter::with_capacity(8192, inner);
+            run_session(Cursor::new(Vec::new()), &mut buffered);
+            let (inner, leftover) = buffered.into_parts();
+            let leftover = leftover.unwrap();
+            assert!(inner.failed);
+            assert_eq!(inner.writes_after_failure, 0);
+            assert!(
+                !String::from_utf8_lossy(&leftover).contains("ERROR"),
+                "buffered writer held ERROR line after failed flush: {:?}",
+                String::from_utf8_lossy(&leftover)
+            );
+            assert!(full_frame.starts_with(&inner.taken));
+        }
+    }
+
+    /// Whatever keys and resizes precede it, a frame that fails after any byte
+    /// has been accepted (or on flush) must not be followed by an ERROR line.
+    #[test]
+    fn a_session_never_writes_error_into_a_partial_frame() {
+        let mut mid_frame_failures = 0usize;
+        bolero::check!()
+            .with_type::<(Vec<GeneratedSessionMessage>, u8, u16, u8)>()
+            .cloned()
+            .for_each(|(messages, target, offset, mode)| {
+                let failure = match mode % 3 {
+                    0 => MidFrameFailure::AfterBytes {
+                        keep: usize::from(offset).max(1),
+                        write_zero: false,
+                    },
+                    1 => MidFrameFailure::AfterBytes {
+                        keep: usize::from(offset).max(1),
+                        write_zero: true,
+                    },
+                    _ => MidFrameFailure::OnFlush,
+                };
+                let mut writer = FailsMidFrame::new((target % 5) + 1, failure);
+                run_session(Cursor::new(generated_session_input(&messages)), &mut writer);
+                if writer.failed {
+                    mid_frame_failures += 1;
+                    assert_eq!(
+                        writer.writes_after_failure,
+                        0,
+                        "session wrote after frame failure: {:?}",
+                        String::from_utf8_lossy(&writer.taken)
+                    );
+                }
+            });
+        assert!(
+            mid_frame_failures > 0,
+            "no generated session hit a mid-frame failure"
+        );
     }
 
     #[test]
