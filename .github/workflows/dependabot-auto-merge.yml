@@ -1,27 +1,32 @@
 name: Dependabot Auto-Merge
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize]
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
-  auto-merge:
-    name: Auto-Merge Compatible Updates
+  evaluate:
+    name: Evaluate Dependabot Update
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.compatibility.outputs.eligible }}
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
-        uses: dependabot/fetch-metadata@v3
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -31,7 +36,9 @@ jobs:
           DEPENDENCIES: ${{ steps.metadata.outputs.updated-dependencies-json }}
         run: |
           # Check every dependency, including all members of grouped updates.
-          # Cargo 0.x minor bumps and all 0.0.x bumps require manual review.
+          # Auto-merge only:
+          # - cargo patch/minor updates (excluding 0.x minor, 0.0.x, and prereleases)
+          # - official GitHub Actions (actions/*, dependabot/*) patch/minor updates
           if jq -e '
             def version:
               capture("^(?<major>0|[1-9][0-9]*)\\.(?<minor>0|[1-9][0-9]*)\\.(?<patch>0|[1-9][0-9]*)(\\+[0-9A-Za-z.-]+)?$") // null;
@@ -45,7 +52,12 @@ jobs:
                 $old.major == $new.major and
                 ($old.major != "0" or
                  ($old.minor != "0" and $old.minor == $new.minor))
-              else true end)
+              elif .packageEcosystem == "github_actions" then
+                (.dependencyName | type == "string") and
+                (.dependencyName | test("^(actions|dependabot)/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$"))
+              else
+                false
+              end)
             )
           ' <<< "$DEPENDENCIES"; then
             echo "eligible=true" >> "$GITHUB_OUTPUT"
@@ -53,8 +65,20 @@ jobs:
             echo "eligible=false" >> "$GITHUB_OUTPUT"
           fi
 
+  auto-merge:
+    name: Auto-Merge Compatible Updates
+    needs: evaluate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      needs.evaluate.outputs.eligible == 'true' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
       - name: Enable auto-merge for compatible updates
-        if: steps.compatibility.outputs.eligible == 'true'
         run: gh pr merge --auto --squash --match-head-commit "$PR_HEAD" "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
