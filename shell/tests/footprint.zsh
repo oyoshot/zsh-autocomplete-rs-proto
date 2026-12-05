@@ -62,7 +62,6 @@ typeset -a expected_added expected_removed
 expected_added=( ${(f)"$(cat <<'EOF'
 bind bindkey "^I" _zacrs_complete_popup
 bind bindkey -M emacs "^I" _zacrs_complete_popup
-function TRAPWINCH
 function add-zle-hook-widget
 function add-zsh-hook
 hook preexec_functions=_zacrs_invalidate_candidate_cache

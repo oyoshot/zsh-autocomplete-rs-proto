@@ -3,6 +3,12 @@ unsetopt MONITOR
 stty rows 24 cols 100
 zmodload zsh/zle
 autoload -Uz add-zle-hook-widget
+if [[ "${ZACRS_TEST_DAEMON:-1}" == 0 ]]; then
+    zmodload() {
+        [[ "$1" == (zsh/net/socket|zsh/net/unix) ]] && return 1
+        builtin zmodload "$@"
+    }
+fi
 source "$ZACRS_PLUGIN"
 # Keep candidate generation deterministic; rendering and ZLE are real.
 _zacrs_compsys() {
@@ -10,6 +16,17 @@ _zacrs_compsys() {
     _zacrs_captured=($'ls\tcommand' $'lsblk\tcommand' $'lscpu\tcommand')
 }
 zle -N _zacrs_compsys
+_test_tab() {
+    zle _zacrs_complete_popup
+    print -r -- done > "$HOME/tab-done"
+}
+zle -N _test_tab
+bindkey '^I' _test_tab
+_test_probe() {
+    print -r -- "$BUFFER:$CURSOR:$_zacrs_popup_visible" > "$HOME/probe"
+}
+zle -N _test_probe
+bindkey '^Y' _test_probe
 _test_ready() {
     print -r -- "$TTY" > "$HOME/tty"
     print -r -- ready > "$HOME/ready"
@@ -63,5 +80,19 @@ for attempt in {1..300}; do
     sleep 0.01
 done
 [[ "${selected%% *}" == "$expected" ]] || fail "selected ${(qqq)selected}, not $expected"
+
+if [[ "$ZACRS_TEST_CASE" == cancel ]]; then
+    # Cancelling a resized session must keep the buffer and not immediately
+    # reopen the automatic popup on the following redraw.
+    pty_output=''
+    send_keys $'\e'
+    wait_file tab-done done
+    settle
+    assert_no_popup 'after cancelling a resized session'
+    send_keys $'\x19'
+    wait_file probe 'ls:2:0'
+    settle
+    assert_no_popup 'after probing a cancelled resized session'
+fi
 
 print -r -- "ok: a resize redraws the popup where the terminal moved it ($ZACRS_TEST_CASE)"

@@ -48,6 +48,7 @@ typeset -gi _zacrs_prev_cursor=0
 typeset -g _zacrs_prev_home="${HOME:-}" _zacrs_prev_cwd="$PWD"
 typeset -g _zacrs_prev_file_options=""
 typeset -gi _zacrs_prev_primary_editor=0
+typeset -gi _zacrs_prev_lines=0 _zacrs_prev_columns=0
 typeset -g _zacrs_suppressed=0
 typeset -g _zacrs_popup_visible=0
 typeset -g _zacrs_popup_row=0
@@ -76,7 +77,6 @@ typeset -gi _zacrs_popup_snapshot_cursor=0
 typeset -gi _zacrs_popup_snapshot_prefix_len=0
 typeset -gi _zacrs_popup_snapshot_columns=0
 typeset -gi _zacrs_popup_snapshot_lines=0
-typeset -gi _zacrs_popup_session_active=0
 typeset -gi _zacrs_redraw_deferred=0
 typeset -gi _zacrs_self_insert_wrapped=${_zacrs_self_insert_wrapped:-0}
 typeset -gi _zacrs_insert_shared=${_zacrs_insert_shared:-0}
@@ -105,6 +105,7 @@ _zacrs_invalidate_candidate_cache() {
 # globals keep describing the popup on screen if drawing fails.
 typeset -gi _zacrs_parsed_tty_len=0
 typeset -gi _zacrs_parsed_popup_row=0 _zacrs_parsed_popup_height=0 _zacrs_parsed_cursor_row=0
+typeset -gi _zacrs_parsed_lines=0 _zacrs_parsed_columns=0
 # Daemon send helper (set by _zacrs_daemon_send_render on OK)
 typeset -gi _zacrs_send_render_fd=0
 
@@ -193,10 +194,6 @@ _zacrs_put_off_pass() {
     _zacrs_clear_popup
     _zacrs_prev_lbuffer=""
     _zacrs_defer_redraw
-}
-
-_zacrs_end_popup_session() {
-    _zacrs_popup_session_active=0
 }
 
 _zacrs_record_popup_snapshot() {
@@ -394,8 +391,8 @@ _zacrs_commit_render_header() {
     _zacrs_popup_row=$_zacrs_parsed_popup_row
     _zacrs_popup_height=$_zacrs_parsed_popup_height
     _zacrs_popup_cursor_row=$_zacrs_parsed_cursor_row
-    _zacrs_popup_lines=$LINES
-    _zacrs_popup_columns=$COLUMNS
+    _zacrs_popup_lines=${1:-$LINES}
+    _zacrs_popup_columns=${2:-$COLUMNS}
 }
 
 # Write a render header to fd $1. With a snapshot ($3 not empty) the verb says
@@ -428,7 +425,8 @@ _zacrs_daemon_send_render() {
         return 2
     fi
     fd=$REPLY
-    local render_cmd="render $_cr $_cc $COLUMNS $LINES"
+    local -i render_lines=$LINES render_columns=$COLUMNS
+    local render_cmd="render $_cr $_cc $render_columns $render_lines"
     (( _cmd_pos )) && render_cmd+=" command_position=1"
     if [[ -n "$_command_context" ]]; then
         _zacrs_encode_hex_to_REPLY "$_command_context"
@@ -463,6 +461,8 @@ _zacrs_daemon_send_render() {
     IFS= read -r -u $fd header
     if [[ "$header" == OK* ]]; then
         _zacrs_parse_render_header "$header"
+        _zacrs_parsed_lines=$render_lines
+        _zacrs_parsed_columns=$render_columns
         _zacrs_send_render_fd=$fd
         return 0
     elif [[ "$header" == EMPTY ]]; then
@@ -487,10 +487,28 @@ _zacrs_daemon_send_render() {
 # bytes, restore the cursor and show it, then record the parsed geometry as
 # the popup on screen.
 # Args: $1=fd $2=tty_len $3=cursor row the frame was rendered for
-# Returns 0 on success, 1 on sysread failure. On failure nothing is drawn and
-# the _zacrs_popup_* geometry still describes the popup on screen.
+# Returns 0 on success, 1 on sysread failure, or 2 if the terminal resized
+# before the frame was written. On non-zero nothing is drawn.
 _zacrs_daemon_draw_atomic() {
     local _da_fd=$1 _da_tty_len=$2 _da_cursor_row=$3
+    # One sysread performs a single read(2) of at most its buffer size
+    # (8 KiB by default), so a large frame arrives in several reads. Read
+    # exactly tty_len bytes, and never draw a partial frame: it would leave
+    # the cursor inside the popup instead of on the edit line. A daemon that
+    # stalls mid-frame fails the read after 1 s rather than blocking ZLE;
+    # callers then clear the popup and mark the daemon unavailable.
+    local _da_frame="" _da_chunk _da_count _da_left=$_da_tty_len
+    while (( _da_left > 0 )); do
+        sysread -i $_da_fd -s $_da_left -t 1 -c _da_count _da_chunk || return 1
+        _da_frame+=$_da_chunk
+        (( _da_left -= _da_count ))
+    done
+    # Discard frames rendered for an earlier terminal size before emitting any
+    # clears or frame bytes.
+    if (( LINES != _zacrs_parsed_lines || COLUMNS != _zacrs_parsed_columns )); then
+        _zacrs_forget_resized_popup || true
+        return 2
+    fi
     # Build the entire clear+draw sequence into a single buffer so that
     # it reaches the terminal as one write() — no intermediate frames.
     # Synchronized Output markers (\e[?2026h/l) are embedded inside the
@@ -501,25 +519,12 @@ _zacrs_daemon_draw_atomic() {
     # move absolutely, and the frame must not save the cursor itself.
     local REPLY
     _zacrs_popup_clear_rows
-    local _da_buf=$'\e[?2026h\e[?25l\e7'"$REPLY"
-    # One sysread performs a single read(2) of at most its buffer size
-    # (8 KiB by default), so a large frame arrives in several reads. Read
-    # exactly tty_len bytes, and never draw a partial frame: it would leave
-    # the cursor inside the popup instead of on the edit line. A daemon that
-    # stalls mid-frame fails the read after 1 s rather than blocking ZLE;
-    # callers then clear the popup and mark the daemon unavailable.
-    local _da_chunk _da_count _da_left=$_da_tty_len
-    while (( _da_left > 0 )); do
-        sysread -i $_da_fd -s $_da_left -t 1 -c _da_count _da_chunk || return 1
-        _da_buf+=$_da_chunk
-        (( _da_left -= _da_count ))
-    done
+    local _da_buf=$'\e[?2026h\e[?25l\e7'"$REPLY$_da_frame"$'\e8'
     # The cursor moves up with the rows the frame scrolls.
-    _da_buf+=$'\e8'
     local _da_scrolled=$(( _da_cursor_row - _zacrs_parsed_cursor_row ))
     (( _da_scrolled > 0 )) && _da_buf+=$'\e['"$_da_scrolled"'A'
     printf '%s' "$_da_buf"$'\e[?25h\e[?2026l' > /dev/tty
-    _zacrs_commit_render_header
+    _zacrs_commit_render_header "$_zacrs_parsed_lines" "$_zacrs_parsed_columns"
     return 0
 }
 
@@ -560,12 +565,14 @@ _zacrs_render() {
         if (( _send_rc == 0 )); then
             local fd=$_zacrs_send_render_fd
             local tty_len=$_zacrs_parsed_tty_len
-            local tty_ok=1
-            _zacrs_daemon_draw_atomic $fd $tty_len $cursor_row || tty_ok=0
-            if (( tty_ok )); then
+            local _draw_rc=0
+            _zacrs_daemon_draw_atomic $fd $tty_len $cursor_row || _draw_rc=$?
+            if (( _draw_rc == 0 )); then
                 _zacrs_popup_visible=1
                 _zacrs_last_render_cursor_col=$cursor_col
                 _zacrs_record_popup_snapshot "$prefix_len"
+            elif (( _draw_rc == 2 )); then
+                _zacrs_prev_lbuffer=""
             else
                 _zacrs_clear_popup
                 _zacrs_mark_daemon_unavailable
@@ -591,18 +598,22 @@ _zacrs_render() {
     local -a reply
     _zacrs_filesystem_args
     render_args+=("${reply[@]}")
+    local -i render_lines=$LINES render_columns=$COLUMNS
     local output
     # An older binary rejects arguments it does not know; keep its usage
     # error off the edit line.
     output=$(printf '%s' "$candidates_str" | "$ZACRS_BIN" "${render_args[@]}" 2>/dev/null)
     local exit_code=$?
 
-    if [[ $exit_code -eq 0 && -n "$output" ]]; then
+    if [[ $exit_code -eq 0 && -n "$output" ]] && (( LINES == render_lines && COLUMNS == render_columns )); then
         _zacrs_popup_visible=1
         _zacrs_last_render_cursor_col=$cursor_col
         _zacrs_parse_render_header "$output"
-        _zacrs_commit_render_header
+        _zacrs_commit_render_header "$render_lines" "$render_columns"
         _zacrs_record_popup_snapshot "$prefix_len" 0
+    elif [[ $exit_code -eq 0 && -n "$output" ]]; then
+        _zacrs_finish_popup_session
+        _zacrs_prev_lbuffer=""
     else
         _zacrs_reset_popup_snapshot
     fi
@@ -610,13 +621,27 @@ _zacrs_render() {
 
 # === Clear popup (zsh-native, no process spawn) ===
 
+# True when the recorded popup still matches the current terminal size.
+# On a resize Zsh redraws the line and erases from its prompt to the bottom of
+# the screen, the popup with it; the old rows may now show other lines because
+# a terminal can move its content on resize. A SIGWINCH without a new size (a
+# multiplexer attaching, for one) makes Zsh redraw nothing, so the popup stays.
+_zacrs_popup_on_screen() {
+    (( _zacrs_popup_visible && LINES == _zacrs_popup_lines && COLUMNS == _zacrs_popup_columns ))
+}
+
+# Forget a popup whose size no longer matches, without erasing its old rows.
+# Succeeds when a resized popup was forgotten.
+_zacrs_forget_resized_popup() {
+    (( _zacrs_popup_visible )) && ! _zacrs_popup_on_screen || return 1
+    _zacrs_finish_popup_session
+}
+
 # Sets REPLY to the sequences that erase the rows of the popup on screen, if
-# any. Rows past a shrunk terminal are gone, and a terminal would apply their
-# clears to its last row instead; a terminal resized during a popup session
-# leaves such rows.
+# any. Rows past LINES are skipped defensively so clears never hit the last row.
 _zacrs_popup_clear_rows() {
     REPLY=''
-    (( _zacrs_popup_visible )) || return 0
+    _zacrs_popup_on_screen || return 0
     local i
     for (( i = 0; i < _zacrs_popup_height && _zacrs_popup_row + i < LINES; i++ )); do
         REPLY+=$'\e['"$(( _zacrs_popup_row + i + 1 ))"$';1H\e[2K'
@@ -624,16 +649,12 @@ _zacrs_popup_clear_rows() {
 }
 
 _zacrs_clear_popup() {
-    if (( ! _zacrs_popup_visible )); then
-        _zacrs_reset_popup_snapshot
-        return 0
+    if _zacrs_popup_on_screen; then
+        local REPLY
+        _zacrs_popup_clear_rows
+        printf '%s' $'\e[?2026h\e[?25l\e7'"$REPLY"$'\e8\e[?25h\e[?2026l' > /dev/tty
     fi
-    local REPLY
-    _zacrs_popup_clear_rows
-    printf '%s' $'\e[?2026h\e[?25l\e7'"$REPLY"$'\e8\e[?25h\e[?2026l' > /dev/tty
-    _zacrs_popup_visible=0
-    _zacrs_last_render_cursor_col=0
-    _zacrs_reset_popup_snapshot
+    _zacrs_finish_popup_session
 }
 
 # === Apply completion result to LBUFFER ===
@@ -653,6 +674,8 @@ _zacrs_finish_popup_session() {
     _zacrs_popup_row=0
     _zacrs_popup_height=0
     _zacrs_popup_cursor_row=0
+    _zacrs_popup_lines=0
+    _zacrs_popup_columns=0
     _zacrs_last_render_cursor_col=0
     _zacrs_reset_popup_snapshot
 }
@@ -666,13 +689,14 @@ _zacrs_record_prev_editor_state() {
     _zacrs_prev_home="${HOME:-}"
     _zacrs_prev_cwd="$PWD"
     _zacrs_prev_file_options="$_zacrs_file_option_key"
+    _zacrs_prev_lines=$LINES
+    _zacrs_prev_columns=$COLUMNS
 }
 
 _zacrs_line_init() {
     # Terminal interrupts bypass send-break (and line-finish). Zsh has already
     # displayed the next prompt, so forget old coordinates without erasing them.
     _zacrs_finish_popup_session
-    _zacrs_end_popup_session
     _zacrs_prev_lbuffer=""
     _zacrs_record_prev_editor_state "" 0
     _zacrs_suppressed=0
@@ -813,7 +837,8 @@ _zacrs_invoke_daemon() {
     (( candidates_present )) && complete_args+=(--candidates-present)
     [[ -n "$shift_tab_hex" ]] && complete_args+=(--shift-tab-hex "$shift_tab_hex")
     [[ -n "$stale_hex" ]] && complete_args+=(--stale-hex "$stale_hex")
-    (( _zacrs_popup_visible )) && complete_args+=(--prev-popup-row "$_zacrs_popup_row" --prev-popup-height "$_zacrs_popup_height")
+    _zacrs_popup_on_screen &&
+        complete_args+=(--prev-popup-row "$_zacrs_popup_row" --prev-popup-height "$_zacrs_popup_height")
     (( reuse_visible )) && complete_args+=(--reuse-token 1)
     # As in _zacrs_send_render_header: only to a daemon that still reads one.
     [[ -n "$context_key" ]] && (( _zacrs_daemon_snapshot )) &&
@@ -832,13 +857,10 @@ _zacrs_invoke_daemon() {
         _zacrs_pin_picker_cwd "$PWD"
     fi
     local output
-    _zacrs_popup_session_active=1
     output=$(printf '%s\nEND\n' "$candidates_str" | "$ZACRS_BIN" "${complete_args[@]}" 2>/dev/null) || {
-        _zacrs_end_popup_session
         (( ${+functions[_zacrs_mark_daemon_unavailable]} )) && _zacrs_mark_daemon_unavailable
         return 1
     }
-    _zacrs_end_popup_session
 
     local -a lines
     lines=("${(@f)output}")
@@ -894,7 +916,7 @@ _zacrs_invoke() {
     (( accept_single )) && complete_args+=(--accept-single)
     [[ -n "$shift_tab_hex" ]] && complete_args+=(--shift-tab-hex "$shift_tab_hex")
     [[ -n "$stale_hex" ]] && complete_args+=(--stale-hex "$stale_hex")
-    if (( _zacrs_popup_visible )); then
+    if _zacrs_popup_on_screen; then
         complete_args+=(--prev-popup-row "$_zacrs_popup_row" --prev-popup-height "$_zacrs_popup_height")
     fi
 
@@ -904,12 +926,7 @@ _zacrs_invoke() {
     local _zacrs_picker_cwd=""
     (( _zacrs_filesystem_requested )) && _zacrs_pin_picker_cwd "$_zacrs_filesystem_cwd"
     local output
-    _zacrs_popup_session_active=1
-    output=$(printf '%s\nEND\n' "$candidates_str" | "$ZACRS_BIN" "${complete_args[@]}" 2>/dev/null) || {
-        _zacrs_end_popup_session
-        return 1
-    }
-    _zacrs_end_popup_session
+    output=$(printf '%s\nEND\n' "$candidates_str" | "$ZACRS_BIN" "${complete_args[@]}" 2>/dev/null) || return 1
 
     local -a lines
     lines=("${(@f)output}")
@@ -1038,6 +1055,7 @@ _zacrs_complete_with_popup() {
     local reuse_visible=0 context_key=""
     local naive_prefix="${LBUFFER##* }"
 
+    _zacrs_forget_resized_popup || true
     _zacrs_filesystem_requested=0
     prefix="$naive_prefix"
     prefix_len=${#naive_prefix}
@@ -1067,7 +1085,7 @@ _zacrs_complete_with_popup() {
     # redraws the word from the cursor. Without a reply, keep the visible
     # popup where it is.
     local cursor_row=0 cursor_col=0
-    if ! _zacrs_query_cursor_keeping_stale && (( popup_in_place )); then
+    if ! _zacrs_query_cursor_keeping_stale && (( popup_in_place )) && _zacrs_popup_on_screen; then
         cursor_row=$_zacrs_popup_cursor_row
         cursor_col=$_zacrs_last_render_cursor_col
     fi
@@ -1133,6 +1151,8 @@ _zacrs_remember_redraw_state() {
     _zacrs_prev_home="${HOME:-}"
     _zacrs_prev_cwd="$PWD"
     _zacrs_prev_file_options="$_zacrs_file_option_key"
+    _zacrs_prev_lines=$LINES
+    _zacrs_prev_columns=$COLUMNS
 }
 
 _zacrs_auto_popup() {
@@ -1141,12 +1161,17 @@ _zacrs_auto_popup() {
     # self-insert before any unchanged-buffer early return.
     (( _zacrs_self_insert_wrapped && ! _zacrs_space_enabled && PENDING == 0 )) && _zacrs_restore_self_insert
 
+    local -i resized_popup=0
+    _zacrs_forget_resized_popup && resized_popup=1
+
     # Context depends on both sides of the cursor and the current editor.
     local -i primary_editor=0
     local _zacrs_file_option_key
     _zacrs_file_options
     _zacrs_filesystem_editor && primary_editor=1
-    if [[ "$LBUFFER" != "$_zacrs_prev_lbuffer" || "$BUFFER" != "$_zacrs_prev_buffer" ||
+    if (( resized_popup )) ||
+        (( (_zacrs_prev_lines < 4 || _zacrs_prev_columns < 8) && LINES >= 4 && COLUMNS >= 8 )) ||
+        [[ "$LBUFFER" != "$_zacrs_prev_lbuffer" || "$BUFFER" != "$_zacrs_prev_buffer" ||
         $CURSOR != $_zacrs_prev_cursor || "${HOME:-}" != "$_zacrs_prev_home" ||
         "$PWD" != "$_zacrs_prev_cwd" || "$_zacrs_file_option_key" != "$_zacrs_prev_file_options" ||
         $primary_editor != $_zacrs_prev_primary_editor ]]; then
@@ -1168,7 +1193,6 @@ _zacrs_auto_popup() {
     # forgotten, for a widget of that name that clears nothing.
     if [[ "$LASTWIDGET" == (.|)clear-screen ]]; then
         _zacrs_clear_popup
-        _zacrs_finish_popup_session
         zle -R
     fi
     # No popup fits in a terminal this small, so skip the cursor query,
@@ -1235,8 +1259,8 @@ _zacrs_auto_popup() {
     # gather: nothing in between moves the cursor, and keys typed meanwhile
     # show up in PENDING. A resize Zsh has noticed by then asks again. It
     # notices only when the gather forks or blocks; otherwise it handles the
-    # resize after this widget, erasing below the prompt, and TRAPWINCH
-    # forgets the popup.
+    # resize after this widget, erasing below the prompt, and the next call
+    # into the adapter sees the new size and forgets the popup.
     local known_row="" known_col="" known_lines=$LINES known_columns=$COLUMNS
     if (( _zacrs_daemon_available )) && [[ -n "$context_key" ]]; then
         local cursor_row=0 cursor_col=0
@@ -1255,12 +1279,14 @@ _zacrs_auto_popup() {
             # Served from the cache.
             local fd=$_zacrs_send_render_fd
             local tty_len=$_zacrs_parsed_tty_len
-            local tty_ok=1
-            _zacrs_daemon_draw_atomic $fd $tty_len $cursor_row || tty_ok=0
-            if (( tty_ok )); then
+            local _draw_rc=0
+            _zacrs_daemon_draw_atomic $fd $tty_len $cursor_row || _draw_rc=$?
+            if (( _draw_rc == 0 )); then
                 _zacrs_popup_visible=1
                 _zacrs_last_render_cursor_col=$cursor_col
                 _zacrs_record_popup_snapshot "$prefix_len"
+            elif (( _draw_rc == 2 )); then
+                _zacrs_prev_lbuffer=""
             else
                 _zacrs_clear_popup
                 _zacrs_mark_daemon_unavailable
@@ -1316,7 +1342,15 @@ _zacrs_auto_popup() {
         fi
     fi
     # Render, and let the daemon store the candidates.
-    (( LINES == known_lines && COLUMNS == known_columns )) || known_row="" known_col=""
+    if (( LINES != known_lines || COLUMNS != known_columns )); then
+        known_row="" known_col=""
+        _zacrs_prev_lines=$LINES
+        _zacrs_prev_columns=$COLUMNS
+        if (( LINES < 4 || COLUMNS < 8 )); then
+            _zacrs_clear_popup
+            return
+        fi
+    fi
     _zacrs_render "$prefix" "$prefix_len" "$candidates_str" "" "$context_key" "$known_row" "$known_col"
 }
 
@@ -1365,23 +1399,6 @@ _zacrs_send_break() {
     zle .send-break
 }
 (( ${_zacrs_widgets_initialized:-0} )) || zle -N send-break _zacrs_send_break
-
-# === Terminal resize ===
-
-TRAPWINCH() {
-    # A popup session resizes its own popup.
-    (( _zacrs_popup_session_active || ! _zacrs_popup_visible )) && return 0
-    # A SIGWINCH without a new size (a multiplexer attaching, for one) makes
-    # Zsh redraw nothing, and the popup is still where it was recorded.
-    (( LINES == _zacrs_popup_lines && COLUMNS == _zacrs_popup_columns )) && return 0
-    # Before this trap runs, Zsh redraws the line and erases everything from
-    # its prompt to the bottom of the screen, the popup with it. The popup's
-    # old rows may now show other lines: a terminal can move its content on
-    # resize. So erase nothing and draw nothing here; forget the popup, and
-    # let the next key draw it again where the terminal reports the cursor.
-    _zacrs_finish_popup_session
-    _zacrs_prev_lbuffer=""
-}
 
 # === Register widgets and keybindings ===
 

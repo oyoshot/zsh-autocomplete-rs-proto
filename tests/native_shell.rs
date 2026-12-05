@@ -326,6 +326,12 @@ fn zsh_popup_sessions_follow_content_the_terminal_moves_on_resize() {
             &[("ZACRS_TEST_CASE", case)],
         );
     }
+    for daemon in ["1", "0"] {
+        run_popup_script(
+            include_str!("support/popup_session_resize_moved.zsh"),
+            &[("ZACRS_TEST_CASE", "cancel"), ("ZACRS_TEST_DAEMON", daemon)],
+        );
+    }
 }
 
 #[test]
@@ -412,10 +418,42 @@ fn zsh_popup_sessions_redraw_the_word_where_it_is_on_screen() {
 
 #[test]
 fn zsh_resize_leaves_the_popup_to_the_next_key() {
-    for case in ["unchanged", "narrow", "moved", "shrink"] {
+    for case in [
+        "unchanged",
+        "narrow",
+        "moved",
+        "shrink",
+        "enter",
+        "break",
+        "grows",
+        "dismissed",
+    ] {
         run_popup_script(
             include_str!("support/popup_resize_forget.zsh"),
             &[("ZACRS_TEST_CASE", case)],
+        );
+    }
+    for daemon in ["1", "0"] {
+        run_popup_script(
+            include_str!("support/popup_resize_forget.zsh"),
+            &[("ZACRS_TEST_CASE", "tab"), ("ZACRS_TEST_DAEMON", daemon)],
+        );
+    }
+    run_popup_script(
+        include_str!("support/popup_resize_forget.zsh"),
+        &[
+            ("ZACRS_TEST_CASE", "tab-gather-silent"),
+            ("ZACRS_TEST_DAEMON", "0"),
+        ],
+    );
+}
+
+#[test]
+fn zsh_adapter_coexists_with_user_winch_handlers() {
+    for order in ["before-fn", "before-trap", "after-fn", "after-trap"] {
+        run_popup_script(
+            include_str!("support/popup_winch_coexistence.zsh"),
+            &[("ZACRS_TEST_ORDER", order)],
         );
     }
 }
