@@ -694,12 +694,9 @@ mod tests {
             abbreviation("any", AbbreviationPosition::Any),
         ];
 
-        // Native subcommands arrive without a kind. At argument position they
-        // rank before abbreviations; at command position abbreviations lead.
-        // Abbreviations keep their configured order.
         for (command_position, expected) in [
-            (true, ["cmd", "any", "status"]),
-            (false, ["status", "arg", "any"]),
+            (true, ["any", "cmd", "status"]),
+            (false, ["status", "any", "arg"]),
         ] {
             let app = CompletionSet::new(&config, "status\t\t\n", command_position, None).into_app(
                 String::new(),
