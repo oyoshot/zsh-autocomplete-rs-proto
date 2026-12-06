@@ -727,13 +727,15 @@ fn flush_shutdown_response(mut stream: UnixStream, buf: &[u8]) {
     }
 }
 
+struct ReadingConn {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    framer: RequestFramer,
+    deadline: Instant,
+}
+
 enum PendingConn {
-    Reading {
-        stream: UnixStream,
-        buf: Vec<u8>,
-        framer: RequestFramer,
-        deadline: Instant,
-    },
+    Reading(ReadingConn),
     Draining {
         stream: UnixStream,
         drainer: OversizedDrainer,
@@ -830,24 +832,22 @@ fn step_oversized_drain(
 impl PendingConn {
     fn fd(&self) -> libc::c_int {
         match self {
-            Self::Reading { stream, .. }
-            | Self::Draining { stream, .. }
-            | Self::Writing { stream, .. } => stream.as_raw_fd(),
+            Self::Reading(conn) => conn.stream.as_raw_fd(),
+            Self::Draining { stream, .. } | Self::Writing { stream, .. } => stream.as_raw_fd(),
         }
     }
 
     fn events(&self) -> libc::c_short {
         match self {
-            Self::Reading { .. } | Self::Draining { .. } => libc::POLLIN,
+            Self::Reading(_) | Self::Draining { .. } => libc::POLLIN,
             Self::Writing { .. } => libc::POLLOUT,
         }
     }
 
     fn deadline(&self) -> Instant {
         match self {
-            Self::Reading { deadline, .. }
-            | Self::Draining { deadline, .. }
-            | Self::Writing { deadline, .. } => *deadline,
+            Self::Reading(conn) => conn.deadline,
+            Self::Draining { deadline, .. } | Self::Writing { deadline, .. } => *deadline,
         }
     }
 }
@@ -1241,8 +1241,8 @@ impl DaemonServer {
     }
 
     fn drop_pending_conn(&mut self, conn: PendingConn) {
-        if let PendingConn::Reading { framer, .. } = conn {
-            self.abandon_framer(&framer);
+        if let PendingConn::Reading(conn) = conn {
+            self.abandon_framer(&conn.framer);
         }
     }
 
@@ -1405,14 +1405,12 @@ impl DaemonServer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_frame(
         &mut self,
         stream: UnixStream,
         status: FrameStatus,
         bytes: &[u8],
         framer: &mut RequestFramer,
-        deadline: Instant,
         now: Instant,
         response_buf: &mut Vec<u8>,
     ) -> (Option<PendingConn>, bool) {
@@ -1465,7 +1463,7 @@ impl DaemonServer {
                     DrainStatus::NeedMore => Some(PendingConn::Draining {
                         stream,
                         drainer,
-                        deadline,
+                        deadline: now + IO_TIMEOUT,
                     }),
                 };
                 (next, false)
@@ -1474,79 +1472,58 @@ impl DaemonServer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn pump_reading(
         &mut self,
-        mut stream: UnixStream,
-        mut buf: Vec<u8>,
-        mut framer: RequestFramer,
-        mut deadline: Instant,
+        mut conn: ReadingConn,
         now: Instant,
         read_scratch: &mut [u8],
         response_buf: &mut Vec<u8>,
     ) -> (Option<PendingConn>, bool) {
         loop {
-            match stream.read(read_scratch) {
+            match conn.stream.read(read_scratch) {
                 Ok(0) => {
-                    if buf.is_empty() {
-                        self.abandon_framer(&framer);
+                    if conn.buf.is_empty() {
+                        self.abandon_framer(&conn.framer);
                         return (None, false);
                     }
                     let outcome = self.handle_buffered_request(
-                        &buf,
+                        &conn.buf,
                         &[],
-                        framer.take_parsed_header(),
-                        &stream,
+                        conn.framer.take_parsed_header(),
+                        &conn.stream,
                         response_buf,
                     );
-                    return finish_outcome(stream, outcome, response_buf, now);
+                    return finish_outcome(conn.stream, outcome, response_buf, now);
                 }
                 Ok(n) => {
-                    deadline = now + IO_TIMEOUT;
-                    buf.extend_from_slice(&read_scratch[..n]);
-                    let status = framer.advance(&buf);
+                    conn.deadline = now + IO_TIMEOUT;
+                    conn.buf.extend_from_slice(&read_scratch[..n]);
+                    let status = conn.framer.advance(&conn.buf);
                     if status != FrameStatus::NeedMore {
                         return self.dispatch_frame(
-                            stream,
+                            conn.stream,
                             status,
-                            &buf,
-                            &mut framer,
-                            deadline,
+                            &conn.buf,
+                            &mut conn.framer,
                             now,
                             response_buf,
                         );
                     }
                     if n < read_scratch.len() {
-                        return (
-                            Some(PendingConn::Reading {
-                                stream,
-                                buf,
-                                framer,
-                                deadline,
-                            }),
-                            false,
-                        );
+                        return (Some(PendingConn::Reading(conn)), false);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return if now >= deadline {
-                        self.abandon_framer(&framer);
+                    return if now >= conn.deadline {
+                        self.abandon_framer(&conn.framer);
                         (None, false)
                     } else {
-                        (
-                            Some(PendingConn::Reading {
-                                stream,
-                                buf,
-                                framer,
-                                deadline,
-                            }),
-                            false,
-                        )
+                        (Some(PendingConn::Reading(conn)), false)
                     };
                 }
                 Err(_) => {
-                    self.abandon_framer(&framer);
+                    self.abandon_framer(&conn.framer);
                     return (None, false);
                 }
             }
@@ -1574,42 +1551,30 @@ impl DaemonServer {
                             status,
                             &read_scratch[..n],
                             &mut framer,
-                            deadline,
                             now,
                             response_buf,
                         );
                     }
-                    let buf = read_scratch[..n].to_vec();
-                    if n < read_scratch.len() {
-                        return (
-                            Some(PendingConn::Reading {
-                                stream,
-                                buf,
-                                framer,
-                                deadline,
-                            }),
-                            false,
-                        );
-                    }
-                    return self.pump_reading(
+                    let conn = ReadingConn {
                         stream,
-                        buf,
+                        buf: read_scratch[..n].to_vec(),
                         framer,
                         deadline,
-                        now,
-                        read_scratch,
-                        response_buf,
-                    );
+                    };
+                    if n < read_scratch.len() {
+                        return (Some(PendingConn::Reading(conn)), false);
+                    }
+                    return self.pump_reading(conn, now, read_scratch, response_buf);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     return (
-                        Some(PendingConn::Reading {
+                        Some(PendingConn::Reading(ReadingConn {
                             stream,
                             buf: Vec::new(),
                             framer,
                             deadline,
-                        }),
+                        })),
                         false,
                     );
                 }
@@ -1631,20 +1596,7 @@ impl DaemonServer {
             return (None, false);
         }
         match conn {
-            PendingConn::Reading {
-                stream,
-                buf,
-                framer,
-                deadline,
-            } => self.pump_reading(
-                stream,
-                buf,
-                framer,
-                deadline,
-                now,
-                read_scratch,
-                response_buf,
-            ),
+            PendingConn::Reading(conn) => self.pump_reading(conn, now, read_scratch, response_buf),
             PendingConn::Draining {
                 stream,
                 drainer,
@@ -7803,12 +7755,12 @@ mod tests {
             assert_eq!(framer.advance(&partial), super::FrameStatus::NeedMore);
 
             let now = Instant::now();
-            let conn = super::PendingConn::Reading {
+            let conn = super::PendingConn::Reading(super::ReadingConn {
                 stream: server_end,
                 buf: partial,
                 framer,
                 deadline: now - Duration::from_secs(1),
-            };
+            });
             let mut scratch = vec![0u8; 256];
             let mut response_buf = Vec::new();
             let revents = if trigger_pollnval {
