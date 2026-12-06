@@ -309,3 +309,73 @@ fn replacement_listener_does_not_interrupt_an_open_popup() {
     reader.read_to_string(&mut result).unwrap();
     assert!(result.contains("DONE 1"), "{result:?}");
 }
+
+#[test]
+fn stalled_clients_do_not_block_other_requests() {
+    let fixture = Fixture::new();
+    fixture.ensure();
+
+    let mut stalled_partial = fixture.connect();
+    stalled_partial
+        .write_all(b"render 0 0 80 24\nprefix\ncand\t\tcommand\n")
+        .unwrap();
+
+    let stalled_silent = fixture.connect();
+
+    thread::sleep(Duration::from_millis(50));
+
+    let mut ping = fixture.connect();
+    ping.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    ping.set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    ping.write_all(b"ping\n").unwrap();
+    let mut ping_reply = String::new();
+    BufReader::new(ping).read_line(&mut ping_reply).unwrap();
+    assert_eq!(ping_reply, "OK\n");
+
+    let mut render = fixture.connect();
+    render
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    render
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    render
+        .write_all(b"render 2 2 80 24\ngi\ngit\tVCS\tcommand\nEND\n")
+        .unwrap();
+    let mut render_reader = BufReader::new(render);
+    let mut header = String::new();
+    render_reader.read_line(&mut header).unwrap();
+    assert!(header.starts_with("OK "), "header was: {header:?}");
+    let tty_len: usize = header
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("tty_len="))
+        .and_then(|value| value.parse().ok())
+        .expect("tty_len in render OK header");
+    let mut tty_bytes = vec![0u8; tty_len];
+    render_reader.read_exact(&mut tty_bytes).unwrap();
+    assert!(!tty_bytes.is_empty());
+
+    drop(stalled_partial);
+    drop(stalled_silent);
+}
+
+#[test]
+fn stalled_client_does_not_block_shutdown() {
+    let fixture = Fixture::new();
+    fixture.ensure();
+
+    let mut stalled_partial = fixture.connect();
+    stalled_partial
+        .write_all(b"render 0 0 80 24\nprefix\ncand\t\tcommand\n")
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(50));
+
+    let output = fixture.command().args(["daemon", "stop"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!fixture.runtime.path().join("zacrs.sock").exists());
+
+    drop(stalled_partial);
+}
