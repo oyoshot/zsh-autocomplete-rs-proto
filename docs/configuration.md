@@ -120,8 +120,7 @@ numeric or reverse order are sorted that way. Text is compared by character
 code, not by locale. Zsh puts all matches in one
 group unless the `group-name` style is set, so with
 `zstyle ':completion:*' group-name ''`, `git <Tab>` lists the main commands
-before the others. Abbreviations keep the order of the configuration file,
-and candidates without group information are sorted by text.
+before the others. Candidates without group information are sorted by text.
 
 Customize kind priority in `[completion]`. The default order depends on the
 cursor position. At command position, it is:

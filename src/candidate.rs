@@ -252,11 +252,7 @@ impl Candidate {
             insert_text: Some(insert_text),
             cursor_offset,
             literal_path: None,
-            // Abbreviations keep the order of the configuration file.
-            source_group: SourceGroup {
-                keep_order: true,
-                ..SourceGroup::default()
-            },
+            source_group: SourceGroup::default(),
         }
     }
 }
