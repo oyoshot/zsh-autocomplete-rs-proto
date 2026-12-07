@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::app::{App, CompletionSet};
 use crate::candidate::Candidate;
@@ -201,6 +203,655 @@ pub const MAX_CANDIDATE_BYTES: usize = 1_048_576;
 const CANDIDATE_CACHE_MAX_ENTRIES: usize = 8;
 const ACTIVE_POPUP_MAX_ENTRIES: usize = 16;
 
+const MAX_HEADER_BYTES: usize = 128 * 1024;
+const MAX_LENGTH_LINE_BYTES: usize = 64;
+const MAX_BINARY_PAYLOAD: usize = 2 * 1024 * 1024;
+const MAX_ABBR_TOTAL_BYTES: usize = 1_048_576;
+const MAX_SNAPSHOT_FIELD_BYTES: usize = 1_048_576;
+const MAX_FS_FIELD_BYTES: usize = 65_536;
+const MAX_OVERSIZED_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING_CONNS: usize = 128;
+const MAX_ACCEPTS_PER_POLL: usize = 32;
+const REUSABLE_BUF_CAP: usize = 8_192;
+const REUSABLE_BUF_MAX_RETAIN: usize = 131_072;
+const READ_SCRATCH_BYTES: usize = 65_536;
+const MAX_END_LINE_BYTES: usize = b"END\r\n".len();
+const PAYLOAD_TOO_LARGE_ERROR: &[u8] = b"ERROR payload too large\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MalformedKind {
+    Header,
+    Prefix,
+    Body,
+    LengthLine(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameStatus {
+    NeedMore,
+    Complete { request_end: usize },
+    Malformed(MalformedKind),
+    OversizedCandidates { tail_offset: usize, mid_line: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Snapshot { filesystem_next: bool },
+    Filesystem { field_index: u8, relative_cwd: bool },
+    Abbreviation { total_bytes: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FramerState {
+    Start,
+    Binary {
+        total_len: usize,
+    },
+    TextHeader {
+        scan_pos: usize,
+    },
+    Fields {
+        kind: FieldKind,
+        pos: usize,
+        remaining: usize,
+        awaiting_end: Option<usize>,
+    },
+    PrefixLine {
+        pos: usize,
+        line_start: usize,
+    },
+    Candidates {
+        scan_pos: usize,
+        line_start: usize,
+        candidate_bytes: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RequestFramer {
+    state: FramerState,
+    parsed_header: Option<(TextRequest, usize)>,
+}
+
+impl RequestFramer {
+    fn new() -> Self {
+        Self {
+            state: FramerState::Start,
+            parsed_header: None,
+        }
+    }
+
+    fn take_parsed_header(&mut self) -> Option<(TextRequest, usize)> {
+        self.parsed_header.take()
+    }
+
+    fn abbreviation_key(&self) -> Option<&str> {
+        match self.parsed_header.as_ref() {
+            Some((TextRequest::Abbreviation { key, .. }, _)) => Some(key.as_str()),
+            _ => None,
+        }
+    }
+
+    fn advance(&mut self, buf: &[u8]) -> FrameStatus {
+        loop {
+            match self.state {
+                FramerState::Start => {
+                    if buf.is_empty() {
+                        return FrameStatus::NeedMore;
+                    }
+                    if !buf[0].is_ascii_alphabetic() {
+                        if buf.len() < 4 {
+                            return FrameStatus::NeedMore;
+                        }
+                        let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                        if len > MAX_BINARY_PAYLOAD {
+                            return FrameStatus::Malformed(MalformedKind::Body);
+                        }
+                        self.state = FramerState::Binary { total_len: 4 + len };
+                    } else {
+                        self.state = FramerState::TextHeader { scan_pos: 0 };
+                    }
+                }
+                FramerState::Binary { total_len } => {
+                    if buf.len() >= total_len {
+                        return FrameStatus::Complete {
+                            request_end: total_len,
+                        };
+                    }
+                    return FrameStatus::NeedMore;
+                }
+                FramerState::TextHeader { ref mut scan_pos } => {
+                    let Some(rel) = buf[*scan_pos..].iter().position(|&b| b == b'\n') else {
+                        *scan_pos = buf.len();
+                        if buf.len() > MAX_HEADER_BYTES {
+                            return FrameStatus::Malformed(MalformedKind::Header);
+                        }
+                        return FrameStatus::NeedMore;
+                    };
+                    let header_end = *scan_pos + rel + 1;
+                    if header_end > MAX_HEADER_BYTES {
+                        return FrameStatus::Malformed(MalformedKind::Header);
+                    }
+                    let Ok(line) = std::str::from_utf8(&buf[..header_end]) else {
+                        return FrameStatus::Malformed(MalformedKind::Header);
+                    };
+                    match TextRequest::parse_header(line.trim_end()) {
+                        None => return FrameStatus::Malformed(MalformedKind::Header),
+                        Some(
+                            req @ (TextRequest::Ping
+                            | TextRequest::ShellPing
+                            | TextRequest::Clear(_)
+                            | TextRequest::Shutdown),
+                        ) => {
+                            self.parsed_header = Some((req, header_end));
+                            return FrameStatus::Complete {
+                                request_end: header_end,
+                            };
+                        }
+                        Some(req @ TextRequest::Abbreviation { fields, .. }) => {
+                            self.parsed_header = Some((req, header_end));
+                            if fields == 0 {
+                                return FrameStatus::Complete {
+                                    request_end: header_end,
+                                };
+                            }
+                            self.state = FramerState::Fields {
+                                kind: FieldKind::Abbreviation { total_bytes: 0 },
+                                pos: header_end,
+                                remaining: fields,
+                                awaiting_end: None,
+                            };
+                        }
+                        Some(req @ (TextRequest::Render(_) | TextRequest::Complete(_))) => {
+                            let (snapshot, filesystem) = match &req {
+                                TextRequest::Render(r) => (r.snapshot, r.filesystem),
+                                TextRequest::Complete(c) => (c.snapshot, c.filesystem),
+                                _ => unreachable!(),
+                            };
+                            self.parsed_header = Some((req, header_end));
+                            if snapshot {
+                                self.state = FramerState::Fields {
+                                    kind: FieldKind::Snapshot {
+                                        filesystem_next: filesystem,
+                                    },
+                                    pos: header_end,
+                                    remaining: protocol::Snapshot::FIELDS,
+                                    awaiting_end: None,
+                                };
+                            } else if filesystem {
+                                self.state = FramerState::Fields {
+                                    kind: FieldKind::Filesystem {
+                                        field_index: 0,
+                                        relative_cwd: false,
+                                    },
+                                    pos: header_end,
+                                    remaining: 3,
+                                    awaiting_end: None,
+                                };
+                            } else {
+                                self.state = FramerState::PrefixLine {
+                                    pos: header_end,
+                                    line_start: header_end,
+                                };
+                            }
+                        }
+                    }
+                }
+                FramerState::Fields {
+                    ref mut kind,
+                    ref mut pos,
+                    ref mut remaining,
+                    ref mut awaiting_end,
+                } => {
+                    while *remaining > 0 {
+                        let field_end = match *awaiting_end {
+                            Some(end) => end,
+                            None => {
+                                let Some(rel) = buf[*pos..].iter().position(|&b| b == b'\n') else {
+                                    if buf.len() - *pos > MAX_LENGTH_LINE_BYTES {
+                                        return FrameStatus::Malformed(MalformedKind::LengthLine(
+                                            *pos,
+                                        ));
+                                    }
+                                    return FrameStatus::NeedMore;
+                                };
+                                let line_len = rel + 1;
+                                if line_len > MAX_LENGTH_LINE_BYTES {
+                                    return FrameStatus::Malformed(MalformedKind::LengthLine(*pos));
+                                }
+                                let line_bytes = &buf[*pos..*pos + rel];
+                                let len_line_end = *pos + line_len;
+                                let size = match *kind {
+                                    FieldKind::Snapshot { .. } => {
+                                        let valid = !line_bytes.is_empty()
+                                            && line_bytes.iter().all(u8::is_ascii_digit)
+                                            && (line_bytes.len() == 1 || line_bytes[0] != b'0');
+                                        valid
+                                            .then(|| std::str::from_utf8(line_bytes).ok())
+                                            .flatten()
+                                            .and_then(|s| s.parse::<usize>().ok())
+                                            .filter(|&n| n <= MAX_SNAPSHOT_FIELD_BYTES)
+                                    }
+                                    FieldKind::Filesystem { .. } => std::str::from_utf8(line_bytes)
+                                        .ok()
+                                        .and_then(|s| s.trim_end().parse::<usize>().ok())
+                                        .filter(|&n| n <= MAX_FS_FIELD_BYTES),
+                                    FieldKind::Abbreviation {
+                                        ref mut total_bytes,
+                                    } => {
+                                        let Some(size) = std::str::from_utf8(line_bytes)
+                                            .ok()
+                                            .and_then(|s| s.trim().parse::<usize>().ok())
+                                        else {
+                                            return FrameStatus::Malformed(MalformedKind::Body);
+                                        };
+                                        let Some(new_total) = total_bytes
+                                            .checked_add(size)
+                                            .filter(|&n| n <= MAX_ABBR_TOTAL_BYTES)
+                                        else {
+                                            return FrameStatus::Malformed(MalformedKind::Body);
+                                        };
+                                        *total_bytes = new_total;
+                                        Some(size)
+                                    }
+                                };
+                                let Some(size) = size else {
+                                    return FrameStatus::Malformed(MalformedKind::Body);
+                                };
+                                let Some(end) = len_line_end
+                                    .checked_add(size)
+                                    .and_then(|n| n.checked_add(1))
+                                else {
+                                    return FrameStatus::Malformed(MalformedKind::Body);
+                                };
+                                *pos = len_line_end;
+                                *awaiting_end = Some(end);
+                                end
+                            }
+                        };
+                        if field_end > buf.len() {
+                            return FrameStatus::NeedMore;
+                        }
+                        if buf[field_end - 1] != b'\n' {
+                            return FrameStatus::Malformed(MalformedKind::Body);
+                        }
+                        let payload = &buf[*pos..field_end - 1];
+                        match *kind {
+                            FieldKind::Snapshot { .. } => {}
+                            FieldKind::Filesystem {
+                                ref mut field_index,
+                                ref mut relative_cwd,
+                            } => {
+                                if payload.contains(&0) || std::str::from_utf8(payload).is_err() {
+                                    return FrameStatus::Malformed(MalformedKind::Body);
+                                }
+                                if *field_index == 0 && !payload.starts_with(b"/") {
+                                    *relative_cwd = true;
+                                }
+                                *field_index += 1;
+                            }
+                            FieldKind::Abbreviation { .. } => {
+                                if std::str::from_utf8(payload).is_err() {
+                                    return FrameStatus::Malformed(MalformedKind::Body);
+                                }
+                            }
+                        }
+                        *pos = field_end;
+                        *awaiting_end = None;
+                        *remaining -= 1;
+                    }
+                    let next_pos = *pos;
+                    match *kind {
+                        FieldKind::Abbreviation { .. } => {
+                            return FrameStatus::Complete {
+                                request_end: next_pos,
+                            };
+                        }
+                        FieldKind::Snapshot {
+                            filesystem_next: true,
+                        } => {
+                            self.state = FramerState::Fields {
+                                kind: FieldKind::Filesystem {
+                                    field_index: 0,
+                                    relative_cwd: false,
+                                },
+                                pos: next_pos,
+                                remaining: 3,
+                                awaiting_end: None,
+                            };
+                        }
+                        FieldKind::Snapshot {
+                            filesystem_next: false,
+                        } => {
+                            self.state = FramerState::PrefixLine {
+                                pos: next_pos,
+                                line_start: next_pos,
+                            };
+                        }
+                        FieldKind::Filesystem { relative_cwd, .. } => {
+                            if relative_cwd {
+                                return FrameStatus::Malformed(MalformedKind::Body);
+                            }
+                            self.state = FramerState::PrefixLine {
+                                pos: next_pos,
+                                line_start: next_pos,
+                            };
+                        }
+                    }
+                }
+                FramerState::PrefixLine {
+                    ref mut pos,
+                    line_start,
+                } => {
+                    let Some(rel) = buf[*pos..].iter().position(|&b| b == b'\n') else {
+                        *pos = buf.len();
+                        if buf.len() - line_start > MAX_HEADER_BYTES {
+                            return FrameStatus::Malformed(MalformedKind::Prefix);
+                        }
+                        return FrameStatus::NeedMore;
+                    };
+                    let next_pos = *pos + rel + 1;
+                    if next_pos - line_start > MAX_HEADER_BYTES
+                        || std::str::from_utf8(&buf[line_start..next_pos]).is_err()
+                    {
+                        return FrameStatus::Malformed(MalformedKind::Prefix);
+                    }
+                    self.state = FramerState::Candidates {
+                        scan_pos: next_pos,
+                        line_start: next_pos,
+                        candidate_bytes: 0,
+                    };
+                }
+                FramerState::Candidates {
+                    ref mut scan_pos,
+                    ref mut line_start,
+                    ref mut candidate_bytes,
+                } => {
+                    while let Some(rel) = buf[*scan_pos..].iter().position(|&b| b == b'\n') {
+                        let line_end = *scan_pos + rel + 1;
+                        let line = &buf[*line_start..line_end];
+                        if is_end_line_bytes(line) {
+                            return FrameStatus::Complete {
+                                request_end: line_end,
+                            };
+                        }
+                        if std::str::from_utf8(line).is_err() {
+                            return FrameStatus::Malformed(MalformedKind::Body);
+                        }
+                        *candidate_bytes += line.len();
+                        if *candidate_bytes > MAX_CANDIDATE_BYTES {
+                            return FrameStatus::OversizedCandidates {
+                                tail_offset: line_end,
+                                mid_line: false,
+                            };
+                        }
+                        *line_start = line_end;
+                        *scan_pos = line_end;
+                    }
+                    *scan_pos = buf.len();
+                    let partial_len = buf.len() - *line_start;
+                    if partial_len > MAX_END_LINE_BYTES
+                        && *candidate_bytes + partial_len > MAX_CANDIDATE_BYTES
+                    {
+                        return FrameStatus::OversizedCandidates {
+                            tail_offset: buf.len(),
+                            mid_line: true,
+                        };
+                    }
+                    return FrameStatus::NeedMore;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainStatus {
+    NeedMore,
+    Done,
+}
+
+#[derive(Debug, Default)]
+struct OversizedDrainer {
+    line_prefix: [u8; 4],
+    line_len: usize,
+    drained_bytes: usize,
+}
+
+impl OversizedDrainer {
+    fn from_tail(tail: &[u8], mid_line: bool) -> (Self, DrainStatus) {
+        let mut drainer = if mid_line {
+            Self {
+                line_prefix: [0; 4],
+                line_len: 5,
+                drained_bytes: 0,
+            }
+        } else {
+            Self::default()
+        };
+        let status = drainer.feed(tail);
+        (drainer, status)
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> DrainStatus {
+        for &byte in chunk {
+            self.drained_bytes += 1;
+            if byte == b'\n' {
+                let is_end = (self.line_len == 3 && &self.line_prefix[..3] == b"END")
+                    || (self.line_len == 4 && &self.line_prefix == b"END\r");
+                self.line_len = 0;
+                if is_end {
+                    return DrainStatus::Done;
+                }
+            } else {
+                if self.line_len < self.line_prefix.len() {
+                    self.line_prefix[self.line_len] = byte;
+                }
+                self.line_len = self.line_len.saturating_add(1);
+            }
+            if self.drained_bytes >= MAX_OVERSIZED_DRAIN_BYTES {
+                return DrainStatus::Done;
+            }
+        }
+        DrainStatus::NeedMore
+    }
+}
+
+fn is_end_line_bytes(line: &[u8]) -> bool {
+    line == b"END\n" || line == b"END\r\n"
+}
+
+fn accept_nonblocking(listener: &UnixListener) -> io::Result<UnixStream> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::FromRawFd;
+        let fd = unsafe {
+            libc::accept4(
+                listener.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { UnixStream::from_raw_fd(fd) })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (stream, _) = listener.accept()?;
+        stream.set_nonblocking(true)?;
+        Ok(stream)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestOutcome {
+    Respond,
+    Shutdown,
+    HandedOff,
+}
+
+enum WriteProgress {
+    Complete,
+    Pending(usize),
+    Failed,
+}
+
+fn try_write_nonblocking(stream: &mut UnixStream, buf: &[u8], mut offset: usize) -> WriteProgress {
+    while offset < buf.len() {
+        match stream.write(&buf[offset..]) {
+            Ok(0) => return WriteProgress::Failed,
+            Ok(n) => offset += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                return WriteProgress::Pending(offset);
+            }
+            Err(_) => return WriteProgress::Failed,
+        }
+    }
+    WriteProgress::Complete
+}
+
+fn flush_shutdown_response(mut stream: UnixStream, buf: &[u8]) {
+    if buf.is_empty() {
+        return;
+    }
+    if let WriteProgress::Pending(offset) = try_write_nonblocking(&mut stream, buf, 0) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.write_all(&buf[offset..]);
+    }
+}
+
+struct ReadingConn {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    framer: RequestFramer,
+    deadline: Instant,
+}
+
+enum PendingConn {
+    Reading(ReadingConn),
+    Draining {
+        stream: UnixStream,
+        drainer: OversizedDrainer,
+        deadline: Instant,
+    },
+    Writing {
+        stream: UnixStream,
+        buf: Vec<u8>,
+        offset: usize,
+        deadline: Instant,
+    },
+}
+
+fn shrink_reusable_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > REUSABLE_BUF_MAX_RETAIN {
+        *buf = Vec::with_capacity(REUSABLE_BUF_CAP);
+    }
+}
+
+fn start_write(mut stream: UnixStream, bytes: &[u8], now: Instant) -> Option<PendingConn> {
+    if bytes.is_empty() {
+        return None;
+    }
+    match try_write_nonblocking(&mut stream, bytes, 0) {
+        WriteProgress::Complete | WriteProgress::Failed => None,
+        WriteProgress::Pending(offset) => Some(PendingConn::Writing {
+            stream,
+            buf: bytes[offset..].to_vec(),
+            offset: 0,
+            deadline: now + IO_TIMEOUT,
+        }),
+    }
+}
+
+fn finish_outcome(
+    stream: UnixStream,
+    outcome: RequestOutcome,
+    response_buf: &[u8],
+    now: Instant,
+) -> (Option<PendingConn>, bool) {
+    match outcome {
+        RequestOutcome::HandedOff => (None, false),
+        RequestOutcome::Shutdown => {
+            flush_shutdown_response(stream, response_buf);
+            (None, true)
+        }
+        RequestOutcome::Respond => (start_write(stream, response_buf, now), false),
+    }
+}
+
+fn step_oversized_drain(
+    mut stream: UnixStream,
+    mut drainer: OversizedDrainer,
+    read_scratch: &mut [u8],
+    mut deadline: Instant,
+    now: Instant,
+) -> Option<PendingConn> {
+    loop {
+        match stream.read(read_scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                deadline = now + IO_TIMEOUT;
+                if drainer.feed(&read_scratch[..n]) == DrainStatus::Done {
+                    break;
+                }
+                if n < read_scratch.len() {
+                    return Some(PendingConn::Draining {
+                        stream,
+                        drainer,
+                        deadline,
+                    });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return if now >= deadline {
+                    None
+                } else {
+                    Some(PendingConn::Draining {
+                        stream,
+                        drainer,
+                        deadline,
+                    })
+                };
+            }
+            Err(_) => return None,
+        }
+    }
+
+    start_write(stream, PAYLOAD_TOO_LARGE_ERROR, now)
+}
+
+impl PendingConn {
+    fn fd(&self) -> libc::c_int {
+        match self {
+            Self::Reading(conn) => conn.stream.as_raw_fd(),
+            Self::Draining { stream, .. } | Self::Writing { stream, .. } => stream.as_raw_fd(),
+        }
+    }
+
+    fn events(&self) -> libc::c_short {
+        match self {
+            Self::Reading(_) | Self::Draining { .. } => libc::POLLIN,
+            Self::Writing { .. } => libc::POLLOUT,
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        match self {
+            Self::Reading(conn) => conn.deadline,
+            Self::Draining { deadline, .. } | Self::Writing { deadline, .. } => *deadline,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CandidateCacheEntry {
     filesystem: Arc<[Candidate]>,
@@ -343,33 +994,7 @@ pub fn start() -> io::Result<()> {
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
 
     let mut server = DaemonServer::new(socket_path);
-
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                server.maybe_reload_config();
-                if server.handle_connection(stream) {
-                    info!("shutdown requested");
-                    break; // shutdown requested
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, "accept error");
-                eprintln!("daemon: accept error: {}", e);
-            }
-        }
-    }
-
-    // Keep the listener open until its path is removed. A concurrent direct
-    // start must not mistake our socket for a stale one, bind a replacement,
-    // and then have that replacement unlinked by this shutdown.
-    let _ = fs::remove_file(&server.socket_path);
-    drop(listener);
-    // Release the listener for the replacement while existing popup sockets
-    // finish on this process. Returning from main would terminate their threads.
-    for worker in server.workers {
-        let _ = worker.join();
-    }
+    server.serve(listener)?;
     info!(socket_path = %server.socket_path.display(), "daemon stopped");
     Ok(())
 }
@@ -609,10 +1234,451 @@ impl DaemonServer {
         None
     }
 
+    fn abandon_framer(&mut self, framer: &RequestFramer) {
+        if let Some(key) = framer.abbreviation_key() {
+            self.abbreviation_sessions.remove(key);
+        }
+    }
+
+    fn drop_pending_conn(&mut self, conn: PendingConn) {
+        if let PendingConn::Reading(conn) = conn {
+            self.abandon_framer(&conn.framer);
+        }
+    }
+
+    fn serve(&mut self, listener: UnixListener) -> io::Result<()> {
+        listener.set_nonblocking(true)?;
+        let listener_fd = listener.as_raw_fd();
+
+        let mut read_scratch = vec![0u8; READ_SCRATCH_BYTES];
+        let mut response_buf = Vec::with_capacity(REUSABLE_BUF_CAP);
+        let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(1 + MAX_PENDING_CONNS);
+        let mut pending: Vec<PendingConn> = Vec::new();
+        let mut shutting_down = false;
+        let mut exit_err: Option<io::Error> = None;
+
+        while !shutting_down {
+            poll_fds.clear();
+            let accept_enabled = pending.len() < MAX_PENDING_CONNS;
+            if accept_enabled {
+                poll_fds.push(libc::pollfd {
+                    fd: listener_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            for conn in &pending {
+                poll_fds.push(libc::pollfd {
+                    fd: conn.fd(),
+                    events: conn.events(),
+                    revents: 0,
+                });
+            }
+
+            let timeout_ms = if pending.is_empty() {
+                -1
+            } else {
+                let now = Instant::now();
+                let min_remaining = pending
+                    .iter()
+                    .map(|c| c.deadline().saturating_duration_since(now))
+                    .min()
+                    .unwrap_or(Duration::ZERO);
+                if min_remaining.is_zero() {
+                    0
+                } else {
+                    min_remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+                }
+            };
+
+            let ready = unsafe {
+                libc::poll(
+                    poll_fds.as_mut_ptr(),
+                    poll_fds.len() as libc::nfds_t,
+                    timeout_ms,
+                )
+            };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                exit_err = Some(err);
+                break;
+            }
+
+            let now = Instant::now();
+            let pending_fd_offset = usize::from(accept_enabled);
+            for i in (0..pending.len()).rev() {
+                let revents = poll_fds[pending_fd_offset + i].revents;
+                if revents == 0 {
+                    if now >= pending[i].deadline() {
+                        let expired = pending.swap_remove(i);
+                        self.drop_pending_conn(expired);
+                    }
+                    continue;
+                }
+
+                let conn = pending.swap_remove(i);
+                let (next_conn, shutdown) = self.step_pending_conn(
+                    conn,
+                    revents,
+                    now,
+                    &mut read_scratch,
+                    &mut response_buf,
+                );
+                if let Some(conn) = next_conn {
+                    pending.push(conn);
+                }
+                shrink_reusable_buf(&mut response_buf);
+                if shutdown {
+                    info!("shutdown requested");
+                    shutting_down = true;
+                    break;
+                }
+            }
+
+            if shutting_down {
+                break;
+            }
+
+            if accept_enabled {
+                let listener_revents = poll_fds[0].revents;
+                if (listener_revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    warn!(
+                        revents = listener_revents,
+                        "listener poll error; stopping daemon"
+                    );
+                    break;
+                }
+                if (listener_revents & libc::POLLIN) != 0 {
+                    let accept_now = Instant::now();
+                    let mut accepted = 0;
+                    while accepted < MAX_ACCEPTS_PER_POLL && pending.len() < MAX_PENDING_CONNS {
+                        match accept_nonblocking(&listener) {
+                            Ok(stream) => {
+                                accepted += 1;
+                                let (next_conn, shutdown) = self.handle_accepted_stream(
+                                    stream,
+                                    accept_now,
+                                    &mut read_scratch,
+                                    &mut response_buf,
+                                );
+                                if let Some(conn) = next_conn {
+                                    pending.push(conn);
+                                }
+                                shrink_reusable_buf(&mut response_buf);
+                                if shutdown {
+                                    info!("shutdown requested");
+                                    shutting_down = true;
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                warn!(error = %e, "accept error");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Keep the listener open until its path is removed. A concurrent direct
+        // start must not mistake our socket for a stale one, bind a replacement,
+        // and then have that replacement unlinked by this shutdown.
+        if !self.socket_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+        drop(listener);
+        drop(pending);
+        // Release the listener for the replacement while existing popup sockets
+        // finish on this process. Returning from main would terminate their threads.
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+        match exit_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn dispatch_frame(
+        &mut self,
+        stream: UnixStream,
+        status: FrameStatus,
+        bytes: &[u8],
+        framer: &mut RequestFramer,
+        now: Instant,
+        response_buf: &mut Vec<u8>,
+    ) -> (Option<PendingConn>, bool) {
+        match status {
+            FrameStatus::Complete { request_end } => {
+                let (req_bytes, trailing) = bytes.split_at(request_end);
+                let outcome = self.handle_buffered_request(
+                    req_bytes,
+                    trailing,
+                    framer.take_parsed_header(),
+                    &stream,
+                    response_buf,
+                );
+                finish_outcome(stream, outcome, response_buf, now)
+            }
+            FrameStatus::Malformed(MalformedKind::Header) => {
+                (start_write(stream, b"ERROR unknown request\n", now), false)
+            }
+            FrameStatus::Malformed(MalformedKind::Prefix) => {
+                (start_write(stream, b"ERROR invalid prefix\n", now), false)
+            }
+            FrameStatus::Malformed(MalformedKind::Body) => {
+                let outcome = self.handle_buffered_request(
+                    bytes,
+                    &[],
+                    framer.take_parsed_header(),
+                    &stream,
+                    response_buf,
+                );
+                finish_outcome(stream, outcome, response_buf, now)
+            }
+            FrameStatus::Malformed(MalformedKind::LengthLine(pos)) => {
+                let outcome = self.handle_buffered_request(
+                    &bytes[..pos],
+                    &[],
+                    framer.take_parsed_header(),
+                    &stream,
+                    response_buf,
+                );
+                finish_outcome(stream, outcome, response_buf, now)
+            }
+            FrameStatus::OversizedCandidates {
+                tail_offset,
+                mid_line,
+            } => {
+                let (drainer, drain_status) =
+                    OversizedDrainer::from_tail(&bytes[tail_offset..], mid_line);
+                let next = match drain_status {
+                    DrainStatus::Done => start_write(stream, PAYLOAD_TOO_LARGE_ERROR, now),
+                    DrainStatus::NeedMore => Some(PendingConn::Draining {
+                        stream,
+                        drainer,
+                        deadline: now + IO_TIMEOUT,
+                    }),
+                };
+                (next, false)
+            }
+            FrameStatus::NeedMore => unreachable!("dispatch_frame called with NeedMore"),
+        }
+    }
+
+    fn pump_reading(
+        &mut self,
+        mut conn: ReadingConn,
+        now: Instant,
+        read_scratch: &mut [u8],
+        response_buf: &mut Vec<u8>,
+    ) -> (Option<PendingConn>, bool) {
+        loop {
+            match conn.stream.read(read_scratch) {
+                Ok(0) => {
+                    if conn.buf.is_empty() {
+                        self.abandon_framer(&conn.framer);
+                        return (None, false);
+                    }
+                    let outcome = self.handle_buffered_request(
+                        &conn.buf,
+                        &[],
+                        conn.framer.take_parsed_header(),
+                        &conn.stream,
+                        response_buf,
+                    );
+                    return finish_outcome(conn.stream, outcome, response_buf, now);
+                }
+                Ok(n) => {
+                    conn.deadline = now + IO_TIMEOUT;
+                    conn.buf.extend_from_slice(&read_scratch[..n]);
+                    let status = conn.framer.advance(&conn.buf);
+                    if status != FrameStatus::NeedMore {
+                        return self.dispatch_frame(
+                            conn.stream,
+                            status,
+                            &conn.buf,
+                            &mut conn.framer,
+                            now,
+                            response_buf,
+                        );
+                    }
+                    if n < read_scratch.len() {
+                        return (Some(PendingConn::Reading(conn)), false);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return if now >= conn.deadline {
+                        self.abandon_framer(&conn.framer);
+                        (None, false)
+                    } else {
+                        (Some(PendingConn::Reading(conn)), false)
+                    };
+                }
+                Err(_) => {
+                    self.abandon_framer(&conn.framer);
+                    return (None, false);
+                }
+            }
+        }
+    }
+
+    fn handle_accepted_stream(
+        &mut self,
+        mut stream: UnixStream,
+        now: Instant,
+        read_scratch: &mut [u8],
+        response_buf: &mut Vec<u8>,
+    ) -> (Option<PendingConn>, bool) {
+        let mut framer = RequestFramer::new();
+        let deadline = now + IO_TIMEOUT;
+
+        loop {
+            match stream.read(read_scratch) {
+                Ok(0) => return (None, false),
+                Ok(n) => {
+                    let status = framer.advance(&read_scratch[..n]);
+                    if status != FrameStatus::NeedMore {
+                        return self.dispatch_frame(
+                            stream,
+                            status,
+                            &read_scratch[..n],
+                            &mut framer,
+                            now,
+                            response_buf,
+                        );
+                    }
+                    let conn = ReadingConn {
+                        stream,
+                        buf: read_scratch[..n].to_vec(),
+                        framer,
+                        deadline,
+                    };
+                    if n < read_scratch.len() {
+                        return (Some(PendingConn::Reading(conn)), false);
+                    }
+                    return self.pump_reading(conn, now, read_scratch, response_buf);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return (
+                        Some(PendingConn::Reading(ReadingConn {
+                            stream,
+                            buf: Vec::new(),
+                            framer,
+                            deadline,
+                        })),
+                        false,
+                    );
+                }
+                Err(_) => return (None, false),
+            }
+        }
+    }
+
+    fn step_pending_conn(
+        &mut self,
+        conn: PendingConn,
+        revents: libc::c_short,
+        now: Instant,
+        read_scratch: &mut [u8],
+        response_buf: &mut Vec<u8>,
+    ) -> (Option<PendingConn>, bool) {
+        if revents & libc::POLLNVAL != 0 {
+            self.drop_pending_conn(conn);
+            return (None, false);
+        }
+        match conn {
+            PendingConn::Reading(conn) => self.pump_reading(conn, now, read_scratch, response_buf),
+            PendingConn::Draining {
+                stream,
+                drainer,
+                deadline,
+            } => {
+                let next = step_oversized_drain(stream, drainer, read_scratch, deadline, now);
+                (next, false)
+            }
+            PendingConn::Writing {
+                mut stream,
+                buf,
+                offset,
+                deadline,
+            } => {
+                if revents & (libc::POLLERR | libc::POLLHUP) != 0 && revents & libc::POLLOUT == 0 {
+                    return (None, false);
+                }
+                match try_write_nonblocking(&mut stream, &buf, offset) {
+                    WriteProgress::Complete | WriteProgress::Failed => (None, false),
+                    WriteProgress::Pending(new_offset) => {
+                        let deadline = if new_offset > offset {
+                            now + IO_TIMEOUT
+                        } else {
+                            deadline
+                        };
+                        if now >= deadline {
+                            (None, false)
+                        } else {
+                            (
+                                Some(PendingConn::Writing {
+                                    stream,
+                                    buf,
+                                    offset: new_offset,
+                                    deadline,
+                                }),
+                                false,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_buffered_request(
+        &mut self,
+        request_bytes: &[u8],
+        trailing: &[u8],
+        parsed_header: Option<(TextRequest, usize)>,
+        stream: &UnixStream,
+        response_out: &mut Vec<u8>,
+    ) -> RequestOutcome {
+        response_out.clear();
+        if request_bytes.is_empty() {
+            return RequestOutcome::Respond;
+        }
+        if request_bytes[0].is_ascii_alphabetic() {
+            let _span = info_span!("request", protocol = "text").entered();
+            let mut reader = io::Cursor::new(request_bytes);
+            let parsed_request = match parsed_header {
+                Some((request, header_end)) => {
+                    reader.set_position(header_end as u64);
+                    Some(request)
+                }
+                None => None,
+            };
+            return self.dispatch_text_request(
+                &mut reader,
+                response_out,
+                parsed_request,
+                stream,
+                |_| trailing.to_vec(),
+            );
+        }
+        let mut cursor = request_bytes;
+        self.dispatch_binary_request(&mut cursor, response_out)
+    }
+
+    #[cfg(test)]
     fn handle_connection(&mut self, stream: UnixStream) -> bool {
-        use std::time::Duration;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_read_timeout(Some(IO_TIMEOUT)).ok();
+        stream.set_write_timeout(Some(IO_TIMEOUT)).ok();
 
         let mut reader = BufReader::new(&stream);
 
@@ -632,14 +1698,24 @@ impl DaemonServer {
             return self.handle_text_connection(&mut reader, &stream);
         }
 
-        // Binary protocol
-        let request = match Request::deserialize(&mut reader) {
+        let mut writer = &stream;
+        matches!(
+            self.dispatch_binary_request(&mut reader, &mut writer),
+            RequestOutcome::Shutdown
+        )
+    }
+
+    fn dispatch_binary_request<R: Read, W: Write>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> RequestOutcome {
+        let request = match Request::deserialize(reader) {
             Ok(req) => req,
             Err(e) => {
                 warn!(error = %e, "failed to deserialize binary request");
-                let mut writer = &stream;
-                let _ = Response::Error(format!("invalid request: {e}")).write_to(&mut writer);
-                return false;
+                let _ = Response::Error(format!("invalid request: {e}")).write_to(writer);
+                return RequestOutcome::Respond;
             }
         };
 
@@ -655,6 +1731,7 @@ impl DaemonServer {
                 command_position,
                 command_context,
             } => {
+                self.maybe_reload_config();
                 let _span = info_span!(
                     "render",
                     protocol = "binary",
@@ -681,11 +1758,10 @@ impl DaemonServer {
                     },
                     &candidates_tsv,
                 );
-                let mut writer = &stream;
-                if let Err(e) = response.write_to(&mut writer) {
+                if let Err(e) = response.write_to(writer) {
                     warn!(error = %e, "failed to write render response");
                 }
-                false
+                RequestOutcome::Respond
             }
             Request::Clear {
                 popup_row,
@@ -701,37 +1777,34 @@ impl DaemonServer {
                 )
                 .entered();
                 let response = self.handle_clear(popup_row, popup_height, cursor_row);
-                let mut writer = &stream;
-                if let Err(e) = response.write_to(&mut writer) {
+                if let Err(e) = response.write_to(writer) {
                     warn!(error = %e, "failed to write clear response");
                 }
-                false
+                RequestOutcome::Respond
             }
             Request::Ping => {
                 let _span = info_span!("ping", protocol = "binary").entered();
-                let mut writer = &stream;
                 if let Err(e) = (Response::Success {
                     tty_bytes: Vec::new(),
                     metadata: None,
                 })
-                .write_to(&mut writer)
+                .write_to(writer)
                 {
                     warn!(error = %e, "failed to write ping response");
                 }
-                false
+                RequestOutcome::Respond
             }
             Request::Shutdown => {
                 let _span = info_span!("shutdown", protocol = "binary").entered();
-                let mut writer = &stream;
                 if let Err(e) = (Response::Success {
                     tty_bytes: Vec::new(),
                     metadata: None,
                 })
-                .write_to(&mut writer)
+                .write_to(writer)
                 {
                     warn!(error = %e, "failed to write shutdown response");
                 }
-                true
+                RequestOutcome::Shutdown
             }
         }
     }
@@ -771,25 +1844,48 @@ impl DaemonServer {
     ///   APPLY chain=<0|1> execute=<0|1> restore_hex=<hex>\n
     ///     exit_code: 0=Confirm, 1=Cancel, 2=DismissWithSpace, 3=Passthrough
     ///   NONE\n
+    #[cfg(test)]
     fn handle_text_connection(
         &mut self,
         reader: &mut BufReader<&UnixStream>,
         stream: &UnixStream,
     ) -> bool {
         let mut writer = io::BufWriter::new(stream);
-        let mut header = String::new();
-        let request = match reader.read_line(&mut header) {
-            Ok(_) => TextRequest::parse_header(header.trim_end()),
-            Err(error) => {
-                warn!(%error, "failed to read text request header");
-                None
+        let outcome =
+            self.dispatch_text_request(reader, &mut writer, None, stream, |r| r.buffer().to_vec());
+        let _ = writer.flush();
+        matches!(outcome, RequestOutcome::Shutdown)
+    }
+
+    fn dispatch_text_request<R: BufRead, W: Write>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+        parsed_request: Option<TextRequest>,
+        stream: &UnixStream,
+        prefetched: impl FnOnce(&R) -> Vec<u8>,
+    ) -> RequestOutcome {
+        let request = match parsed_request {
+            Some(request) => Some(request),
+            None => {
+                let mut header = String::new();
+                let parsed = match reader.read_line(&mut header) {
+                    Ok(_) => TextRequest::parse_header(header.trim_end()),
+                    Err(error) => {
+                        warn!(%error, "failed to read text request header");
+                        None
+                    }
+                };
+                if parsed.is_none() {
+                    warn!(header = header.trim_end(), "unreadable text request");
+                }
+                parsed
             }
         };
         let Some(request) = request else {
-            warn!(header = header.trim_end(), "unreadable text request");
             let _ = writeln!(writer, "ERROR unknown request");
             let _ = writer.flush();
-            return false;
+            return RequestOutcome::Respond;
         };
 
         match request {
@@ -808,25 +1904,26 @@ impl DaemonServer {
                 command_context,
                 candidates_present,
             }) => {
-                let snapshot = match read_snapshot(reader, &mut writer, snapshot) {
+                self.maybe_reload_config();
+                let snapshot = match read_snapshot(reader, writer, snapshot) {
                     Ok(snapshot) => snapshot,
-                    Err(()) => return false,
+                    Err(()) => return RequestOutcome::Respond,
                 };
                 let filesystem_query = if filesystem {
                     match protocol::read_filesystem_query(reader, filesystem_options) {
                         Ok(query) => Some(query),
                         Err(error) => {
                             let _ = writeln!(writer, "ERROR {error}");
-                            return false;
+                            return RequestOutcome::Respond;
                         }
                     }
                 } else {
                     None
                 };
                 let (prefix, mut tsv_opt) =
-                    match read_prefix_and_candidates(reader, &mut writer, "render") {
+                    match read_prefix_and_candidates(reader, writer, "render") {
                         Ok(v) => v,
-                        Err(()) => return false,
+                        Err(()) => return RequestOutcome::Respond,
                     };
                 let context_key =
                     snapshot_cache_key(snapshot.as_ref(), context_key, &prefix, candidates_present);
@@ -837,7 +1934,7 @@ impl DaemonServer {
                         Err(_) => {
                             self.invalidate_snapshots(context_key.as_deref(), popup_key.as_deref());
                             let _ = writeln!(writer, "EMPTY");
-                            return false;
+                            return RequestOutcome::Respond;
                         }
                     };
                 // Collected files are a candidate set of their own. With none
@@ -882,7 +1979,7 @@ impl DaemonServer {
                                 );
                             }
                             let meta = metadata.unwrap_or_default();
-                            let _ = protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
+                            let _ = protocol::write_text_ok(writer, &meta, tty_bytes.len());
                             let _ = writer.write_all(&tty_bytes);
                             let _ = writer.flush();
                         }
@@ -893,7 +1990,7 @@ impl DaemonServer {
                             let _ = writeln!(writer, "ERROR {}", msg);
                         }
                     }
-                    return false;
+                    return RequestOutcome::Respond;
                 }
 
                 // Cache-only request: TSV absent, context_key present.
@@ -942,11 +2039,7 @@ impl DaemonServer {
                                         );
                                     }
                                     let meta = metadata.unwrap_or_default();
-                                    let _ = protocol::write_text_ok(
-                                        &mut writer,
-                                        &meta,
-                                        tty_bytes.len(),
-                                    );
+                                    let _ = protocol::write_text_ok(writer, &meta, tty_bytes.len());
                                     let _ = writer.write_all(&tty_bytes);
                                     let _ = writer.flush();
                                 }
@@ -967,7 +2060,7 @@ impl DaemonServer {
                         let _ = writeln!(writer, "EMPTY");
                         let _ = writer.flush();
                     }
-                    return false;
+                    return RequestOutcome::Respond;
                 }
 
                 let tsv = tsv_opt.unwrap();
@@ -1018,7 +2111,7 @@ impl DaemonServer {
                             self.store_active_popup(key, prefix, tsv, file_candidates.clone());
                         }
                         let meta = metadata.unwrap_or_default();
-                        let _ = protocol::write_text_ok(&mut writer, &meta, tty_bytes.len());
+                        let _ = protocol::write_text_ok(writer, &meta, tty_bytes.len());
                         let _ = writer.write_all(&tty_bytes);
                         let _ = writer.flush();
                     }
@@ -1029,7 +2122,7 @@ impl DaemonServer {
                         let _ = writeln!(writer, "ERROR {}", msg);
                     }
                 }
-                false
+                RequestOutcome::Respond
             }
             TextRequest::Complete(TextCompleteRequest {
                 literal_paths,
@@ -1050,25 +2143,26 @@ impl DaemonServer {
                 snapshot,
                 popup_key,
             }) => {
-                let snapshot = match read_snapshot(reader, &mut writer, snapshot) {
+                self.maybe_reload_config();
+                let snapshot = match read_snapshot(reader, writer, snapshot) {
                     Ok(snapshot) => snapshot,
-                    Err(()) => return false,
+                    Err(()) => return RequestOutcome::Respond,
                 };
                 let filesystem_query = if filesystem {
                     match protocol::read_filesystem_query(reader, filesystem_options) {
                         Ok(query) => Some(query),
                         Err(error) => {
                             let _ = writeln!(writer, "ERROR {error}");
-                            return false;
+                            return RequestOutcome::Respond;
                         }
                     }
                 } else {
                     None
                 };
                 let (mut prefix, mut tsv_opt) =
-                    match read_prefix_and_candidates(reader, &mut writer, "complete") {
+                    match read_prefix_and_candidates(reader, writer, "complete") {
                         Ok(v) => v,
-                        Err(()) => return false,
+                        Err(()) => return RequestOutcome::Respond,
                     };
                 let context_key =
                     snapshot_cache_key(snapshot.as_ref(), context_key, &prefix, candidates_present);
@@ -1078,8 +2172,8 @@ impl DaemonServer {
                         Ok(files) => Arc::from(files),
                         Err(_) => {
                             self.invalidate_snapshots(context_key.as_deref(), popup_key.as_deref());
-                            let _ = TextCompleteResult::rejected_edit().write_to(&mut writer);
-                            return false;
+                            let _ = TextCompleteResult::rejected_edit().write_to(&mut *writer);
+                            return RequestOutcome::Respond;
                         }
                     };
                 // Collected files are a candidate set of their own. With none
@@ -1116,15 +2210,15 @@ impl DaemonServer {
                                             );
                                             let _ = writeln!(writer, "CACHE_MISS");
                                             let _ = writer.flush();
-                                            return false;
+                                            return RequestOutcome::Respond;
                                         }
                                     }
                                 } else {
                                     let _ = write_apply_result(
-                                        &mut writer,
+                                        writer,
                                         &ApplyResult::cancel(String::new()),
                                     );
-                                    return false;
+                                    return RequestOutcome::Respond;
                                 }
                             } else {
                                 // context_key is Some here (we checked is_none() above)
@@ -1140,7 +2234,7 @@ impl DaemonServer {
                                         debug!(context_key = key, "complete cache miss");
                                         let _ = writeln!(writer, "CACHE_MISS");
                                         let _ = writer.flush();
-                                        return false;
+                                        return RequestOutcome::Respond;
                                     }
                                 }
                             }
@@ -1162,8 +2256,8 @@ impl DaemonServer {
                 // Cached paths can only be handed to clients that preserve
                 // literal insertion metadata when they forward the selection.
                 if !filesystem && !literal_paths && !file_candidates.is_empty() {
-                    let _ = TextCompleteResult::rejected_edit().write_to(&mut writer);
-                    return false;
+                    let _ = TextCompleteResult::rejected_edit().write_to(&mut *writer);
+                    return RequestOutcome::Respond;
                 }
 
                 let _span = info_span!(
@@ -1179,22 +2273,27 @@ impl DaemonServer {
                 )
                 .entered();
 
-                // Extend timeout for interactive session
-                use std::time::Duration;
-                stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
-
-                // The accept loop must not wait for keys from this pane. Preserve
-                // bytes already prefetched by BufReader when handing off the socket.
                 let session_stream = match stream.try_clone() {
                     Ok(stream) => stream,
                     Err(error) => {
                         warn!(%error, "failed to clone complete connection");
                         let _ = writeln!(writer, "ERROR session unavailable");
                         let _ = writer.flush();
-                        return false;
+                        return RequestOutcome::Respond;
                     }
                 };
-                let buffered = reader.buffer().to_vec();
+                if let Err(error) = session_stream.set_nonblocking(false) {
+                    warn!(%error, "failed to configure complete connection");
+                    let _ = writeln!(writer, "ERROR session unavailable");
+                    let _ = writer.flush();
+                    return RequestOutcome::Respond;
+                }
+                session_stream
+                    .set_read_timeout(Some(Duration::from_secs(60)))
+                    .ok();
+                session_stream.set_write_timeout(Some(IO_TIMEOUT)).ok();
+
+                let buffered = prefetched(reader);
                 let mut session = DaemonServer {
                     config: self.config.clone(),
                     theme: self.theme.clone(),
@@ -1229,20 +2328,23 @@ impl DaemonServer {
                 match std::thread::Builder::new()
                     .name("zacrs-complete".into())
                     .spawn(move || {
-                        use std::io::Read;
                         let mut reader =
                             BufReader::new(io::Cursor::new(buffered).chain(&session_stream));
                         let mut writer = &session_stream;
                         session.handle_complete(&mut reader, &mut writer, params, &tsv);
                     }) {
-                    Ok(worker) => self.workers.push(worker),
+                    Ok(worker) => {
+                        self.workers.push(worker);
+                        RequestOutcome::HandedOff
+                    }
                     Err(error) => {
                         warn!(%error, "failed to start complete session");
+                        let _ = stream.set_nonblocking(true);
                         let _ = writeln!(writer, "ERROR session unavailable");
                         let _ = writer.flush();
+                        RequestOutcome::Respond
                     }
                 }
-                false
             }
             TextRequest::Clear(TextClearRequest {
                 popup_row,
@@ -1268,7 +2370,7 @@ impl DaemonServer {
                         let _ = writeln!(writer, "ERROR clear failed");
                     }
                 }
-                false
+                RequestOutcome::Respond
             }
             TextRequest::ShellPing => {
                 self.maybe_reload_config();
@@ -1279,7 +2381,7 @@ impl DaemonServer {
                     u8::from(self.config.expand_abbreviation_on_space)
                 );
                 let _ = writer.flush();
-                false
+                RequestOutcome::Respond
             }
             TextRequest::Abbreviation {
                 key,
@@ -1294,7 +2396,7 @@ impl DaemonServer {
                         self.abbreviation_sessions.remove(&key);
                         let _ = writeln!(writer, "ERROR abbreviation-frame");
                         let _ = writer.flush();
-                        return false;
+                        return RequestOutcome::Respond;
                     }
                 };
                 let event = match protocol::AbbreviationObservation::decode(&operation, &fields) {
@@ -1303,29 +2405,29 @@ impl DaemonServer {
                         self.abbreviation_sessions.remove(&key);
                         let _ = writeln!(writer, "ERROR abbreviation-context");
                         let _ = writer.flush();
-                        return false;
+                        return RequestOutcome::Respond;
                     }
                 };
                 let result = self.abbreviation_event(&key, event);
                 if let Some(result) = result {
-                    let _ = result.write_to(&mut writer);
+                    let _ = result.write_to(&mut *writer);
                 } else {
                     let _ = writeln!(writer, "DONE 1\nAPPLY chain=0 execute=1 restore_hex=");
                 }
                 let _ = writer.flush();
-                false
+                RequestOutcome::Respond
             }
             TextRequest::Ping => {
                 let _span = info_span!("ping", protocol = "text").entered();
                 let _ = writeln!(writer, "OK");
                 let _ = writer.flush();
-                false
+                RequestOutcome::Respond
             }
             TextRequest::Shutdown => {
                 let _span = info_span!("shutdown", protocol = "text").entered();
                 let _ = writeln!(writer, "OK");
                 let _ = writer.flush();
-                true
+                RequestOutcome::Shutdown
             }
         }
     }
@@ -2066,8 +3168,9 @@ fn read_prefix_and_candidates(
     }
 
     if first_line.len() > MAX_CANDIDATE_BYTES {
+        let mut drain = String::new();
         loop {
-            let mut drain = String::new();
+            drain.clear();
             if reader.read_line(&mut drain).is_err() || drain.is_empty() || is_end_line(&drain) {
                 break;
             }
@@ -2077,21 +3180,22 @@ fn read_prefix_and_candidates(
         return Err(());
     }
 
-    // Full request: first_line is the start of the TSV; read the rest.
     let mut tsv = first_line;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.is_empty() {
+        let prev_len = tsv.len();
+        if reader.read_line(&mut tsv).is_err() || tsv.len() == prev_len {
             let _ = writeln!(writer, "ERROR missing END");
             let _ = writer.flush();
             return Err(());
         }
-        if is_end_line(&line) {
+        if is_end_line(&tsv[prev_len..]) {
+            tsv.truncate(prev_len);
             return Ok((prefix, Some(tsv)));
         }
-        if tsv.len() + line.len() > MAX_CANDIDATE_BYTES {
+        if tsv.len() > MAX_CANDIDATE_BYTES {
+            let mut drain = String::new();
             loop {
-                let mut drain = String::new();
+                drain.clear();
                 if reader.read_line(&mut drain).is_err() || drain.is_empty() || is_end_line(&drain)
                 {
                     break;
@@ -2101,7 +3205,6 @@ fn read_prefix_and_candidates(
             let _ = writer.flush();
             return Err(());
         }
-        tsv.push_str(&line);
     }
 }
 
@@ -5969,5 +7072,826 @@ mod tests {
             !server.candidate_cache.contains_key("pid1:git%20"),
             "oldest untouched key should be evicted after pid0 is read"
         );
+    }
+
+    fn feed_byte_by_byte(payload: &[u8]) -> super::FrameStatus {
+        let mut framer = super::RequestFramer::new();
+        for idx in 0..payload.len() {
+            let status = framer.advance(&payload[..=idx]);
+            if idx + 1 < payload.len() {
+                assert_eq!(
+                    status,
+                    super::FrameStatus::NeedMore,
+                    "unexpected early completion at byte {idx} of {}",
+                    payload.len()
+                );
+            } else {
+                return status;
+            }
+        }
+        framer.advance(payload)
+    }
+
+    struct ServeFixture {
+        _dir: tempfile::TempDir,
+        sock_path: PathBuf,
+        serve_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ServeFixture {
+        fn start(configure: impl FnOnce(&mut DaemonServer)) -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix("zacrs-serve.")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let sock_path = dir.path().join("zacrs.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+            let mut server = test_server();
+            server.socket_path = sock_path.clone();
+            configure(&mut server);
+            let serve_thread = std::thread::spawn(move || server.serve(listener).unwrap());
+            Self {
+                _dir: dir,
+                sock_path,
+                serve_thread: Some(serve_thread),
+            }
+        }
+
+        fn new() -> Self {
+            Self::start(|_| {})
+        }
+
+        fn connect(&self, timeout: std::time::Duration) -> UnixStream {
+            let stream = UnixStream::connect(&self.sock_path).unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            stream.set_write_timeout(Some(timeout)).unwrap();
+            stream
+        }
+
+        fn assert_ping(&self) {
+            let mut ping = self.connect(std::time::Duration::from_secs(1));
+            ping.write_all(b"ping\n").unwrap();
+            let mut reply = String::new();
+            BufReader::new(ping).read_line(&mut reply).unwrap();
+            assert_eq!(reply, "OK\n");
+        }
+
+        fn shutdown(&mut self) {
+            let Some(handle) = self.serve_thread.take() else {
+                return;
+            };
+            let mut shutdown = self.connect(std::time::Duration::from_secs(1));
+            shutdown.write_all(b"shutdown\n").unwrap();
+            let mut reply = String::new();
+            BufReader::new(shutdown).read_line(&mut reply).unwrap();
+            assert_eq!(reply, "OK\n");
+            handle.join().unwrap();
+        }
+    }
+
+    impl Drop for ServeFixture {
+        fn drop(&mut self) {
+            if let Some(handle) = self.serve_thread.take() {
+                if let Ok(mut shutdown) = UnixStream::connect(&self.sock_path) {
+                    let _ = shutdown.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                    let _ = shutdown.write_all(b"shutdown\n");
+                    let mut reply = String::new();
+                    let _ = BufReader::new(shutdown).read_line(&mut reply);
+                }
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn request_framer_frames_binary_requests_byte_by_byte() {
+        use crate::protocol::Request;
+
+        for request in [
+            Request::Ping,
+            Request::Shutdown,
+            Request::Clear {
+                popup_row: 3,
+                popup_height: 5,
+                cursor_row: 2,
+            },
+            Request::Render {
+                prefix: "gi".into(),
+                cursor_row: 2,
+                cursor_col: 4,
+                term_cols: 80,
+                term_rows: 24,
+                candidates_tsv: b"git\tVCS\tcommand\n".to_vec(),
+                selected: Some(0),
+                command_position: true,
+                command_context: Some("git".into()),
+            },
+        ] {
+            let bytes = request.serialize();
+            assert_eq!(
+                feed_byte_by_byte(&bytes),
+                super::FrameStatus::Complete {
+                    request_end: bytes.len()
+                }
+            );
+            let mut with_extra = bytes.clone();
+            with_extra.extend_from_slice(b"extra");
+            let mut framer = super::RequestFramer::new();
+            assert_eq!(
+                framer.advance(&with_extra),
+                super::FrameStatus::Complete {
+                    request_end: bytes.len()
+                }
+            );
+        }
+
+        let mut framer = super::RequestFramer::new();
+        let oversized_len = ((super::MAX_BINARY_PAYLOAD + 1) as u32).to_be_bytes();
+        assert_eq!(
+            framer.advance(&oversized_len[..3]),
+            super::FrameStatus::NeedMore
+        );
+        assert_eq!(
+            framer.advance(&oversized_len),
+            super::FrameStatus::Malformed(super::MalformedKind::Body)
+        );
+    }
+
+    #[test]
+    fn request_framer_frames_single_line_text_requests_and_rejects_long_headers() {
+        for line in [
+            b"ping\n".as_slice(),
+            b"ping shell\n",
+            b"clear 3 5 2\n",
+            b"shutdown\n",
+            b"abbreviation shell reset 0\n",
+        ] {
+            assert_eq!(
+                feed_byte_by_byte(line),
+                super::FrameStatus::Complete {
+                    request_end: line.len()
+                },
+                "line={:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        assert_eq!(
+            feed_byte_by_byte(b"unknown-verb 1 2 3\n"),
+            super::FrameStatus::Malformed(super::MalformedKind::Header)
+        );
+
+        let mut framer = super::RequestFramer::new();
+        let mut long_header = vec![b'a'; super::MAX_HEADER_BYTES];
+        assert_eq!(framer.advance(&long_header), super::FrameStatus::NeedMore);
+        long_header.push(b'a');
+        assert_eq!(
+            framer.advance(&long_header),
+            super::FrameStatus::Malformed(super::MalformedKind::Header)
+        );
+    }
+
+    #[test]
+    fn request_framer_frames_render_with_snapshot_filesystem_and_candidates_across_chunks() {
+        let mut payload = b"render-files+snapshot 2 2 80 24 popup_key=7\n".to_vec();
+        let mut snap = crate::protocol::Snapshot::from_fields(
+            ["7", "3", "/work", "/home/u", "on", "git add fi", ""].map(|f| f.as_bytes().to_vec()),
+        );
+        snap.after_cursor = b"12\nEND\n\xff\0tail".to_vec();
+        snap.write_to(&mut payload).unwrap();
+
+        let query = crate::filesystem::FilesystemQuery {
+            cwd: "/tmp/with\nnewline".into(),
+            path_prefix: "END\nfile".into(),
+            insertion_prefix: "f".into(),
+            options: Default::default(),
+        };
+        crate::protocol::write_filesystem_query(&mut payload, &query).unwrap();
+
+        payload.extend_from_slice(b"fi\n");
+        payload.extend_from_slice(b"END\t\tcommand\n");
+        payload.extend_from_slice(b"file.txt\t\tfile\n");
+        payload.extend_from_slice(b"END\n");
+
+        assert_eq!(
+            feed_byte_by_byte(&payload),
+            super::FrameStatus::Complete {
+                request_end: payload.len()
+            }
+        );
+
+        let mut framer = super::RequestFramer::new();
+        let mut buf = Vec::new();
+        for chunk in payload.chunks(7) {
+            buf.extend_from_slice(chunk);
+            let status = framer.advance(&buf);
+            if buf.len() < payload.len() {
+                assert_eq!(status, super::FrameStatus::NeedMore);
+            } else {
+                assert_eq!(
+                    status,
+                    super::FrameStatus::Complete {
+                        request_end: payload.len()
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn request_framer_preserves_pipelined_complete_key_bytes_after_end() {
+        for end_marker in [b"END\n".as_slice(), b"END\r\n"] {
+            let mut req = b"complete 5 2 80 24\nal\nalpha\t\nbeta\t\n".to_vec();
+            req.extend_from_slice(end_marker);
+            let expected_end = req.len();
+            let trailing = b"KEY 1\n\rKEY 3\n\x1b[B";
+            req.extend_from_slice(trailing);
+
+            let mut framer = super::RequestFramer::new();
+            assert_eq!(
+                framer.advance(&req),
+                super::FrameStatus::Complete {
+                    request_end: expected_end
+                }
+            );
+            assert_eq!(&req[expected_end..], trailing);
+
+            let split_at = expected_end - 2;
+            let mut framer = super::RequestFramer::new();
+            let mut buf = req[..split_at].to_vec();
+            assert_eq!(framer.advance(&buf), super::FrameStatus::NeedMore);
+            buf.extend_from_slice(&req[split_at..]);
+            assert_eq!(
+                framer.advance(&buf),
+                super::FrameStatus::Complete {
+                    request_end: expected_end
+                }
+            );
+            assert_eq!(&buf[expected_end..], trailing);
+        }
+    }
+
+    #[test]
+    fn request_framer_frames_abbreviation_fields_across_chunks_and_rejects_invalid_lengths() {
+        let fields = ["gs -sb\nline2", "1", "gs", "0", "2", "1", "gs -sb"];
+        let mut payload = format!("abbreviation shell accept {}\n", fields.len()).into_bytes();
+        for field in fields {
+            writeln!(&mut payload, "{}", field.len()).unwrap();
+            payload.extend_from_slice(field.as_bytes());
+            payload.push(b'\n');
+        }
+        assert_eq!(
+            feed_byte_by_byte(&payload),
+            super::FrameStatus::Complete {
+                request_end: payload.len()
+            }
+        );
+
+        for invalid in [
+            b"abbreviation shell accept 1\nbad\n".as_slice(),
+            b"abbreviation shell accept 1\n1\na!",
+            b"abbreviation shell accept 1\n1048577\n",
+            b"abbreviation shell accept 2\n1\n\xff\n",
+        ] {
+            let mut framer = super::RequestFramer::new();
+            assert_eq!(
+                framer.advance(invalid),
+                super::FrameStatus::Malformed(super::MalformedKind::Body),
+                "invalid={:?}",
+                String::from_utf8_lossy(invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn request_framer_handles_oversized_candidates_and_exact_limit() {
+        let mut exact = b"render 0 0 80 24\nprefix\n".to_vec();
+        let line = "a".repeat(1023) + "\n";
+        for _ in 0..(super::MAX_CANDIDATE_BYTES / line.len()) {
+            exact.extend_from_slice(line.as_bytes());
+        }
+        let mut framer = super::RequestFramer::new();
+        assert_eq!(framer.advance(&exact), super::FrameStatus::NeedMore);
+        exact.extend_from_slice(b"EN");
+        assert_eq!(framer.advance(&exact), super::FrameStatus::NeedMore);
+        exact.extend_from_slice(b"D\n");
+        assert_eq!(
+            framer.advance(&exact),
+            super::FrameStatus::Complete {
+                request_end: exact.len()
+            }
+        );
+
+        let mut over_with_end = b"render 0 0 80 24\nprefix\n".to_vec();
+        for _ in 0..=(super::MAX_CANDIDATE_BYTES / line.len()) {
+            over_with_end.extend_from_slice(line.as_bytes());
+        }
+        over_with_end.extend_from_slice(b"END\t\tcommand\nmore\nEND\n");
+        let mut framer = super::RequestFramer::new();
+        let super::FrameStatus::OversizedCandidates {
+            tail_offset,
+            mid_line,
+        } = framer.advance(&over_with_end)
+        else {
+            panic!("expected OversizedCandidates");
+        };
+        assert!(!mid_line);
+        let (_, drain_status) =
+            super::OversizedDrainer::from_tail(&over_with_end[tail_offset..], mid_line);
+        assert_eq!(drain_status, super::DrainStatus::Done);
+
+        let mut single_huge = b"render 0 0 80 24\nprefix\n".to_vec();
+        single_huge.extend(std::iter::repeat_n(b'x', super::MAX_CANDIDATE_BYTES + 16));
+        let mut framer = super::RequestFramer::new();
+        let super::FrameStatus::OversizedCandidates {
+            tail_offset,
+            mid_line,
+        } = framer.advance(&single_huge)
+        else {
+            panic!("expected OversizedCandidates");
+        };
+        assert!(mid_line);
+        let (mut drainer, status) =
+            super::OversizedDrainer::from_tail(&single_huge[tail_offset..], mid_line);
+        assert_eq!(status, super::DrainStatus::NeedMore);
+        assert_eq!(
+            drainer.feed(b"tail\nEND\t\tcmd\n"),
+            super::DrainStatus::NeedMore
+        );
+        assert_eq!(drainer.feed(b"EN"), super::DrainStatus::NeedMore);
+        assert_eq!(drainer.feed(b"D\r\n"), super::DrainStatus::Done);
+    }
+
+    #[test]
+    fn request_framer_flags_invalid_snapshot_filesystem_candidates_and_length_lines_immediately() {
+        for defect in [
+            b"render+snapshot 0 0 80 24\n+1\na\n".as_slice(),
+            b"render+snapshot 0 0 80 24\n01\na\n",
+            b"render+snapshot 0 0 80 24\n1048577\n",
+            b"render+snapshot 0 0 80 24\n1\na!",
+            b"render-files 0 0 80 24\n65537\n",
+            b"render-files 0 0 80 24\nbad\n",
+            b"render-files 0 0 80 24\n1\n\0\n",
+            b"render-files 0 0 80 24\n1\n\xff\n",
+            b"render-files 0 0 80 24\n1\na!",
+            b"render-files 0 0 80 24\n3\nrel\n0\n\n0\n\n",
+            b"render 0 0 80 24\nprefix\n\xff\n",
+        ] {
+            let mut framer = super::RequestFramer::new();
+            assert_eq!(
+                framer.advance(defect),
+                super::FrameStatus::Malformed(super::MalformedKind::Body),
+                "defect={defect:?}"
+            );
+        }
+
+        for header in [
+            b"abbreviation shell accept 1\n".as_slice(),
+            b"render+snapshot 0 0 80 24\n",
+            b"render-files 0 0 80 24\n",
+        ] {
+            let mut unterminated = header.to_vec();
+            unterminated.extend(std::iter::repeat_n(b' ', super::MAX_LENGTH_LINE_BYTES + 1));
+            let mut framer = super::RequestFramer::new();
+            assert_eq!(
+                framer.advance(&unterminated),
+                super::FrameStatus::Malformed(super::MalformedKind::LengthLine(header.len())),
+                "unterminated header={:?}",
+                String::from_utf8_lossy(header)
+            );
+
+            let mut terminated = header.to_vec();
+            terminated.extend(std::iter::repeat_n(b' ', super::MAX_LENGTH_LINE_BYTES));
+            terminated.extend_from_slice(b"1\na\n");
+            let mut framer = super::RequestFramer::new();
+            assert_eq!(
+                framer.advance(&terminated),
+                super::FrameStatus::Malformed(super::MalformedKind::LengthLine(header.len())),
+                "terminated header={:?}",
+                String::from_utf8_lossy(header)
+            );
+        }
+    }
+
+    #[test]
+    fn serve_handles_stalled_clients_concurrent_requests_and_prompt_shutdown() {
+        use crate::protocol::{Request, Response};
+        use std::time::{Duration, Instant};
+
+        let mut fixture = ServeFixture::new();
+
+        let stalled_silent = UnixStream::connect(&fixture.sock_path).unwrap();
+        let mut stalled_partial = UnixStream::connect(&fixture.sock_path).unwrap();
+        stalled_partial
+            .write_all(b"render 0 0 80 24\nprefix\ncand\t\tcommand\n")
+            .unwrap();
+
+        let workers: Vec<_> = (0..6)
+            .map(|idx| {
+                let path = fixture.sock_path.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..4 {
+                        let mut s = UnixStream::connect(&path).unwrap();
+                        s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                        if (idx + iter) % 3 == 0 {
+                            s.write_all(b"ping\n").unwrap();
+                            let mut reply = String::new();
+                            BufReader::new(s).read_line(&mut reply).unwrap();
+                            assert_eq!(reply, "OK\n");
+                        } else if (idx + iter) % 3 == 1 {
+                            s.write_all(&Request::Ping.serialize()).unwrap();
+                            let resp = Response::deserialize(&mut BufReader::new(s)).unwrap();
+                            assert!(matches!(resp, Response::Success { .. }));
+                        } else {
+                            s.write_all(b"render 2 2 80 24\ngi\ngit\tVCS\tcommand\nEND\n")
+                                .unwrap();
+                            let mut out = Vec::new();
+                            s.read_to_end(&mut out).unwrap();
+                            let (header, tty) = read_text_ok(&out);
+                            assert!(header.starts_with("OK "));
+                            assert!(!tty.is_empty());
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+
+        {
+            let mut s = fixture.connect(Duration::from_secs(1));
+            s.write_all(b"complete 5 2 80 24\nal\nalpha\t\nbeta\t\nEND\nKEY 1\n\r")
+                .unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).unwrap();
+            let mut reader = BufReader::new(Cursor::new(out));
+            let _ = read_frame(&mut reader);
+            let (done, _) = read_done(&mut reader);
+            assert!(done.starts_with("DONE 0 alpha"), "{done}");
+        }
+
+        {
+            let mut s = fixture.connect(Duration::from_secs(1));
+            let line = "z".repeat(1023) + "\n";
+            let mut req = b"render 0 0 80 24\nprefix\n".to_vec();
+            for _ in 0..=(super::MAX_CANDIDATE_BYTES / line.len()) {
+                req.extend_from_slice(line.as_bytes());
+            }
+            req.extend_from_slice(b"END\n");
+            s.write_all(&req).unwrap();
+            let mut reply = String::new();
+            BufReader::new(s).read_line(&mut reply).unwrap();
+            assert_eq!(reply, "ERROR payload too large\n");
+        }
+
+        let started = Instant::now();
+        fixture.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown waited on stalled clients: {:?}",
+            started.elapsed()
+        );
+        assert!(!fixture.sock_path.exists());
+
+        drop(stalled_silent);
+        drop(stalled_partial);
+    }
+
+    #[test]
+    fn serve_handles_slow_reader_partial_writes_without_blocking_other_clients() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let mut fixture = ServeFixture::start(|server| {
+            server.config.max_rows = 2400;
+        });
+
+        let mut slow_client = fixture.connect(Duration::from_secs(2));
+        let small_buf: libc::c_int = 4096;
+        let rc = unsafe {
+            libc::setsockopt(
+                slow_client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&small_buf as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let mut req = b"render 0 0 320 2405\nc\n".to_vec();
+        for i in 0..2400 {
+            writeln!(
+                &mut req,
+                "candidate-{i:04}-{}\t{}\tcommand",
+                "x".repeat(40),
+                "desc ".repeat(12)
+            )
+            .unwrap();
+        }
+        req.extend_from_slice(b"END\n");
+        slow_client.write_all(&req).unwrap();
+
+        std::thread::sleep(Duration::from_millis(30));
+        fixture.assert_ping();
+
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match slow_client.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => response.extend_from_slice(&chunk[..n]),
+                Err(e) => panic!("slow reader failed: {e}"),
+            }
+        }
+        let (header, tty) = read_text_ok(&response);
+        assert!(header.starts_with("OK "), "{header}");
+        assert!(
+            tty.len() > 260_000,
+            "expected response larger than default AF_UNIX send buffer, got {}",
+            tty.len()
+        );
+
+        fixture.shutdown();
+    }
+
+    fn write_all_allow_early_close(stream: &mut UnixStream, bytes: &[u8]) {
+        if let Err(err) = stream.write_all(bytes) {
+            assert!(
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "unexpected write error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn serve_rejects_oversized_unterminated_header_without_executing_command() {
+        use std::time::Duration;
+
+        let mut fixture = ServeFixture::new();
+
+        let mut bad = fixture.connect(Duration::from_secs(1));
+        let mut payload = b"shutdown".to_vec();
+        payload.resize(super::MAX_HEADER_BYTES + 1, b' ');
+        write_all_allow_early_close(&mut bad, &payload);
+        let mut bad_reply = String::new();
+        BufReader::new(bad).read_line(&mut bad_reply).unwrap();
+        assert_eq!(bad_reply, "ERROR unknown request\n");
+
+        fixture.assert_ping();
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn serve_rejects_oversized_or_non_utf8_prefix_immediately_without_running_request() {
+        use std::time::Duration;
+
+        let mut fixture = ServeFixture::new();
+
+        let mut oversized = b"complete 5 2 80 24\n".to_vec();
+        oversized.extend(std::iter::repeat_n(b'a', super::MAX_HEADER_BYTES + 1));
+        oversized.extend_from_slice(b"\nalpha\t\tcommand\nEND\nKEY 1\n\r");
+        let mut s = fixture.connect(Duration::from_secs(1));
+        write_all_allow_early_close(&mut s, &oversized);
+        let mut reply = String::new();
+        BufReader::new(s).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "ERROR invalid prefix\n");
+
+        let mut bad_utf8 = fixture.connect(Duration::from_secs(1));
+        bad_utf8
+            .write_all(b"complete 5 2 80 24\n\xff\nalpha\t\tcommand\nEND\nKEY 1\n\r")
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(bad_utf8).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "ERROR invalid prefix\n");
+
+        let mut unterminated = fixture.connect(Duration::from_millis(500));
+        let mut payload = b"render 0 0 80 24\n".to_vec();
+        payload.extend(std::iter::repeat_n(b'p', super::MAX_HEADER_BYTES + 1));
+        write_all_allow_early_close(&mut unterminated, &payload);
+        let mut reply = String::new();
+        BufReader::new(unterminated).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "ERROR invalid prefix\n");
+
+        fixture.assert_ping();
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn serve_rejects_oversized_length_lines_invalid_utf8_and_relative_cwd_immediately() {
+        use std::time::Duration;
+
+        let mut fixture = ServeFixture::start(|server| {
+            server.config.expand_abbreviation_on_enter = true;
+        });
+
+        let mut bad_abbr = fixture.connect(Duration::from_millis(500));
+        bad_abbr
+            .write_all(b"abbreviation shell accept 2\n1\n\xff\n")
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(bad_abbr).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "ERROR abbreviation-frame\n");
+
+        let mut padded_abbr = fixture.connect(Duration::from_millis(500));
+        let mut req = b"abbreviation shell accept 1\n".to_vec();
+        req.extend(std::iter::repeat_n(b' ', super::MAX_LENGTH_LINE_BYTES));
+        req.extend_from_slice(b"1\na\n");
+        padded_abbr.write_all(&req).unwrap();
+        let mut reply = String::new();
+        BufReader::new(padded_abbr).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "ERROR abbreviation-frame\n");
+
+        let mut padded_fs = fixture.connect(Duration::from_millis(500));
+        let mut req = b"render-files 0 0 80 24\n1".to_vec();
+        req.extend(std::iter::repeat_n(b' ', super::MAX_LENGTH_LINE_BYTES));
+        req.extend_from_slice(b"\n/\n0\n\n0\n\n\nEND\n");
+        padded_fs.write_all(&req).unwrap();
+        let mut reply = String::new();
+        BufReader::new(padded_fs).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "ERROR invalid filesystem field length\n");
+
+        let mut bad_cand = fixture.connect(Duration::from_millis(500));
+        bad_cand
+            .write_all(b"render 0 0 80 24\nprefix\n\xff\n")
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(bad_cand).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "ERROR missing payload\n");
+
+        let mut rel_cwd = fixture.connect(Duration::from_secs(1));
+        let mut req = b"render-files 0 0 80 24\n3\nrel\n0\n\n0\n\nprefix\n".to_vec();
+        let line = "z".repeat(1023) + "\n";
+        for _ in 0..=(super::MAX_CANDIDATE_BYTES / line.len()) {
+            req.extend_from_slice(line.as_bytes());
+        }
+        req.extend_from_slice(b"END\n");
+        write_all_allow_early_close(&mut rel_cwd, &req);
+        let mut reply = String::new();
+        BufReader::new(rel_cwd).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "ERROR relative filesystem cwd\n");
+
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn abandoned_partial_abbreviation_request_invalidates_session() {
+        use crate::protocol::AbbreviationObservation as Event;
+        use std::time::{Duration, Instant};
+
+        for trigger_pollnval in [false, true] {
+            let mut server = test_server();
+            server.config.expand_abbreviation_on_enter = true;
+            server.abbreviation_event("shell", Event::Reset);
+            assert!(server.abbreviation_sessions.contains_key("shell"));
+
+            let (_client, server_end) = UnixStream::pair().unwrap();
+            server_end.set_nonblocking(true).unwrap();
+            let partial = b"abbreviation shell accept 7\n2\ngs\n".to_vec();
+            let mut framer = super::RequestFramer::new();
+            assert_eq!(framer.advance(&partial), super::FrameStatus::NeedMore);
+
+            let now = Instant::now();
+            let conn = super::PendingConn::Reading(super::ReadingConn {
+                stream: server_end,
+                buf: partial,
+                framer,
+                deadline: now - Duration::from_secs(1),
+            });
+            let mut scratch = vec![0u8; 256];
+            let mut response_buf = Vec::new();
+            let revents = if trigger_pollnval {
+                libc::POLLNVAL
+            } else {
+                libc::POLLIN
+            };
+            let (next, shutdown) =
+                server.step_pending_conn(conn, revents, now, &mut scratch, &mut response_buf);
+            assert!(next.is_none());
+            assert!(!shutdown);
+            assert!(
+                !server.abbreviation_sessions.contains_key("shell"),
+                "session should be cleared when trigger_pollnval={trigger_pollnval}"
+            );
+        }
+
+        let mut fixture = ServeFixture::start(|server| {
+            server.config.expand_abbreviation_on_enter = true;
+            server
+                .config
+                .abbreviations
+                .push(crate::config::Abbreviation {
+                    trigger: "gs".into(),
+                    expansion: "git status".into(),
+                    description: String::new(),
+                    when: Default::default(),
+                });
+        });
+
+        let send_abbr = |req: &[u8]| -> String {
+            let mut s = fixture.connect(Duration::from_secs(1));
+            s.write_all(req).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        let valid_accept =
+            b"abbreviation shell accept 7\n2\ngs\n1\n1\n2\ngs\n1\n0\n1\n2\n1\n1\n2\ngs\n";
+        send_abbr(b"abbreviation shell reset 0\n");
+        assert!(send_abbr(valid_accept).contains("git status"));
+
+        send_abbr(b"abbreviation shell reset 0\n");
+        {
+            let mut aborted = fixture.connect(Duration::from_secs(1));
+            aborted
+                .write_all(b"abbreviation shell accept 7\n2\ngs\n")
+                .unwrap();
+        }
+        fixture.assert_ping();
+        std::thread::sleep(Duration::from_millis(20));
+        fixture.assert_ping();
+
+        let after_abort = send_abbr(valid_accept);
+        assert!(
+            !after_abort.contains("git status"),
+            "aborted abbreviation request left stale session: {after_abort:?}"
+        );
+        assert!(after_abort.starts_with("DONE 1\n"), "{after_abort:?}");
+
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn pending_writing_resumes_and_completes_after_partial_nonblocking_write() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        let (mut reader_end, mut writer_end) = UnixStream::pair().unwrap();
+        writer_end.set_nonblocking(true).unwrap();
+        reader_end
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let small_buf: libc::c_int = 4096;
+        let rc = unsafe {
+            libc::setsockopt(
+                writer_end.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&small_buf as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let payload: Vec<u8> = (0..131_072).map(|i| (i % 251) as u8).collect();
+        let initial_offset = match super::try_write_nonblocking(&mut writer_end, &payload, 0) {
+            super::WriteProgress::Pending(offset) => offset,
+            super::WriteProgress::Complete => {
+                panic!("expected partial write against 4096-byte send buffer")
+            }
+            super::WriteProgress::Failed => panic!("unexpected write failure"),
+        };
+        assert!(initial_offset > 0 && initial_offset < payload.len());
+
+        let reader_thread = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            reader_end.read_to_end(&mut received).unwrap();
+            received
+        });
+
+        let mut server = test_server();
+        let mut scratch = vec![0u8; 1024];
+        let mut response_buf = Vec::new();
+        let mut conn = Some(super::PendingConn::Writing {
+            stream: writer_end,
+            buf: payload[initial_offset..].to_vec(),
+            offset: 0,
+            deadline: Instant::now() + Duration::from_secs(2),
+        });
+        while let Some(pending) = conn.take() {
+            let mut pfd = libc::pollfd {
+                fd: pending.fd(),
+                events: pending.events(),
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 2000) };
+            assert!(rc > 0, "poll failed or timed out: {rc}");
+            let (next, shutdown) = server.step_pending_conn(
+                pending,
+                pfd.revents,
+                Instant::now(),
+                &mut scratch,
+                &mut response_buf,
+            );
+            assert!(!shutdown);
+            conn = next;
+        }
+
+        let received = reader_thread.join().unwrap();
+        assert_eq!(received, payload);
     }
 }

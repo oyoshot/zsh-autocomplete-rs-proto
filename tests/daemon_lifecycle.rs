@@ -34,14 +34,38 @@ impl Fixture {
     }
 
     fn connect(&self) -> UnixStream {
+        self.connect_with_timeout(Duration::from_secs(2))
+    }
+
+    fn connect_with_timeout(&self, timeout: Duration) -> UnixStream {
         let stream = UnixStream::connect(self.runtime.path().join("zacrs.sock")).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        stream
+    }
+
+    fn ping(&self, timeout: Duration) -> String {
+        let mut stream = self.connect_with_timeout(timeout);
+        stream.write_all(b"ping\n").unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).unwrap();
+        reply
+    }
+
+    fn render(&self, request: &[u8], timeout: Duration) -> (String, Vec<u8>) {
+        let mut stream = self.connect_with_timeout(timeout);
+        stream.write_all(request).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        let tty_len: usize = header
+            .split_whitespace()
+            .find_map(|token| token.strip_prefix("tty_len="))
+            .and_then(|value| value.parse().ok())
+            .expect("tty_len in render OK header");
+        let mut tty_bytes = vec![0u8; tty_len];
+        reader.read_exact(&mut tty_bytes).unwrap();
+        (header, tty_bytes)
     }
 
     fn ensure(&self) -> String {
@@ -308,4 +332,50 @@ fn replacement_listener_does_not_interrupt_an_open_popup() {
     let mut result = String::new();
     reader.read_to_string(&mut result).unwrap();
     assert!(result.contains("DONE 1"), "{result:?}");
+}
+
+#[test]
+fn stalled_clients_do_not_block_other_requests() {
+    let fixture = Fixture::new();
+    fixture.ensure();
+
+    let mut stalled_partial = fixture.connect();
+    stalled_partial
+        .write_all(b"render 0 0 80 24\nprefix\ncand\t\tcommand\n")
+        .unwrap();
+
+    let stalled_silent = fixture.connect();
+
+    thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(fixture.ping(Duration::from_millis(500)), "OK\n");
+
+    let (header, tty_bytes) = fixture.render(
+        b"render 2 2 80 24\ngi\ngit\tVCS\tcommand\nEND\n",
+        Duration::from_millis(500),
+    );
+    assert!(header.starts_with("OK "), "header was: {header:?}");
+    assert!(!tty_bytes.is_empty());
+
+    drop(stalled_partial);
+    drop(stalled_silent);
+}
+
+#[test]
+fn stalled_client_does_not_block_shutdown() {
+    let fixture = Fixture::new();
+    fixture.ensure();
+
+    let mut stalled_partial = fixture.connect();
+    stalled_partial
+        .write_all(b"render 0 0 80 24\nprefix\ncand\t\tcommand\n")
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(50));
+
+    let output = fixture.command().args(["daemon", "stop"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!fixture.runtime.path().join("zacrs.sock").exists());
+
+    drop(stalled_partial);
 }
