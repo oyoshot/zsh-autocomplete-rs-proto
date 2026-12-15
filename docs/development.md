@@ -133,9 +133,53 @@ Dependabot enables auto-merge for patch and minor updates after checking every
 updated dependency. Cargo updates must stay within the same major version, or
 the same minor version for `0.x` crates; `0.0.x`, prerelease, and unrecognized
 Cargo versions require manual review. Major updates also require manual review.
-The `main` branch must require the eight CI checks (Spell Check, Format, Clippy,
-Unused Deps, MSRV Check, Kani Proofs, and Test on both Linux and macOS) so
-auto-merge waits for successful validation. Benchmark results remain advisory.
+The `main` branch must require the ten CI checks (Spell Check, Format, Clippy,
+Unused Deps, MSRV Check, Kani Proofs, Code Coverage, Mutation Test (Diff), and
+Test on both Linux and macOS) so auto-merge waits for successful validation.
+Benchmark results remain advisory.
+
+### Coverage and mutation gates
+
+Use `dev/quality-gate` to run the same coverage and mutation checks locally that
+CI runs on pull requests. Install `cargo-llvm-cov` and `cargo-mutants` once
+before running them:
+
+```sh
+rustup component add llvm-tools-preview
+cargo install --locked cargo-llvm-cov cargo-mutants
+```
+
+Check total and diff line coverage (default threshold: 85%):
+
+```sh
+dev/quality-gate coverage --base main --working-tree
+```
+
+Pass `--all-tests` to include integration tests (`tests/`). Each integration
+test subprocess forwards `LLVM_PROFILE_FILE` when set so `.profraw` files do
+not land in temporary working directories.
+
+Check diff mutation score on changed Rust engine files (default threshold: 85%):
+
+```sh
+dev/quality-gate mutants --base main --working-tree --jobs 2
+```
+
+`.cargo/mutants.toml` runs library unit tests (`--lib`) and excludes the
+OS/TTY/process boundary modules (`src/main.rs`, `src/tty.rs`,
+`src/lifecycle.rs`, and `src/client.rs`), which are covered by PTY and ZLE
+integration tests. `dev/quality-gate mutants` unsets `CARGO_TARGET_DIR` before
+invoking `cargo mutants` so parallel workers do not share a target directory.
+
+Check whether a branch modifies gate configuration or adds skip attributes:
+
+```sh
+dev/quality-gate guard --base main --working-tree
+```
+
+The nightly workflow (`.github/workflows/mutants-nightly.yml`) runs the full
+engine mutation suite across four round-robin shards against the same 85%
+threshold.
 The automation runs when a Dependabot PR is opened, reopened, or updated.
 
 At each ZLE line-init, zacrs discards popup coordinates and snapshots, resets

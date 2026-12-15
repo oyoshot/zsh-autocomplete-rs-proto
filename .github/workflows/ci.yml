@@ -123,3 +123,60 @@ jobs:
           cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --samples 3 --warmups 0 --output "$RUNNER_TEMP/zacrs-keys-smoke.toml"
           cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --workload popup --samples 3 --warmups 0 --output "$RUNNER_TEMP/zacrs-popup-smoke.toml"
       - run: sh shell/tests/run.sh
+
+  coverage:
+    name: Code Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test quality gate script
+        run: python3 -m unittest discover -s dev -p 'test_*.py'
+      - name: Install cargo-llvm-cov
+        run: cargo install --locked cargo-llvm-cov
+      - name: Check coverage gate (PR)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          dev/quality-gate coverage --base "$BASE_SHA" --min-total 85 --min-diff 85
+          dev/quality-gate guard --base "$BASE_SHA" --github-annotations
+      - name: Check coverage gate (push)
+        if: github.event_name != 'pull_request'
+        run: dev/quality-gate coverage --min-total 85
+
+  mutants:
+    name: Mutation Test (Diff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-mutants
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants
+      - name: Check diff mutation gate (PR)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: dev/quality-gate mutants --base "$BASE_SHA" --min-score 85 --jobs 2
+      - name: Check diff mutation gate (push)
+        if: github.event_name != 'pull_request'
+        run: |
+          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            dev/quality-gate mutants --base HEAD~1 --min-score 85 --jobs 2
+          fi
