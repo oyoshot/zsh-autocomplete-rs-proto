@@ -2,3 +2,7 @@
 
 tmp/
 benches/results/
+.worktrees/
+.claude/worktrees/
+mutants.out/
+__pycache__/

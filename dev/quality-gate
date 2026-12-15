@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""Coverage, mutation testing, and gate-integrity checks for local and CI use."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+GATE_FILES = frozenset(
+    {
+        ".cargo/mutants.toml",
+        "dev/quality-gate",
+        ".github/workflows/ci.yml",
+        ".github/workflows/mutants-nightly.yml",
+    }
+)
+
+SKIP_PATTERNS = (
+    ("mutants::skip", re.compile(r"mutants::skip")),
+    ("coverage(off)", re.compile(r"coverage\s*\(\s*off\s*\)")),
+    ("no_coverage", re.compile(r"\bno_coverage\b")),
+)
+
+HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+@dataclass(frozen=True)
+class CoverageReport:
+    total_covered: int
+    total_lines: int
+    diff_covered: int | None
+    diff_lines: int | None
+    uncovered_diff_lines: list[tuple[str, int]] = field(default_factory=list)
+
+    @property
+    def total_percent(self) -> float | None:
+        if self.total_lines == 0:
+            return None
+        return 100.0 * self.total_covered / self.total_lines
+
+    @property
+    def diff_percent(self) -> float | None:
+        if self.diff_lines is None or self.diff_lines == 0:
+            return None
+        assert self.diff_covered is not None
+        return 100.0 * self.diff_covered / self.diff_lines
+
+
+@dataclass(frozen=True)
+class MutantItem:
+    summary: str
+    file: str
+    line: int
+    name: str
+
+
+@dataclass(frozen=True)
+class MutationReport:
+    baseline_ok: bool
+    caught: int
+    missed: int
+    timeout: int
+    unviable: int
+    failures: list[MutantItem] = field(default_factory=list)
+
+    @property
+    def tested(self) -> int:
+        return self.caught + self.missed + self.timeout
+
+    @property
+    def score(self) -> float | None:
+        if self.tested == 0:
+            return None
+        return 100.0 * self.caught / self.tested
+
+
+@dataclass(frozen=True)
+class GuardFinding:
+    kind: str
+    path: str
+    line: int | None
+    detail: str
+
+
+def repo_root() -> Path:
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return Path(result.stdout.strip()).resolve()
+
+
+def normalize_relpath(raw_path: str, root: Path) -> str:
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        try:
+            return candidate.resolve().relative_to(root).as_posix()
+        except ValueError:
+            return candidate.as_posix()
+    return candidate.as_posix().lstrip("./")
+
+
+@dataclass(frozen=True)
+class LcovData:
+    file_lines: dict[str, dict[int, int]]
+    total_covered: int
+    total_lines: int
+
+
+def parse_lcov(text: str, root: Path) -> LcovData:
+    """Parse LCOV records into per-file DA hits and official LF/LH totals."""
+    files: dict[str, dict[int, int]] = {}
+    current: dict[int, int] | None = None
+    total_lines = 0
+    total_covered = 0
+    record_lf: int | None = None
+    record_lh: int | None = None
+
+    def flush_record() -> None:
+        nonlocal total_lines, total_covered, record_lf, record_lh, current
+        if current is not None:
+            if record_lf is not None and record_lh is not None:
+                total_lines += record_lf
+                total_covered += record_lh
+            else:
+                total_lines += len(current)
+                total_covered += sum(1 for hits in current.values() if hits > 0)
+        current = None
+        record_lf = None
+        record_lh = None
+
+    for raw_line in text.splitlines():
+        if raw_line.startswith("SF:"):
+            rel = normalize_relpath(raw_line[3:].strip(), root)
+            current = files.setdefault(rel, {})
+            record_lf = None
+            record_lh = None
+        elif raw_line.startswith("DA:") and current is not None:
+            parts = raw_line[3:].split(",")
+            if len(parts) >= 2:
+                line_no = int(parts[0])
+                hits = int(parts[1])
+                current[line_no] = current.get(line_no, 0) + hits
+        elif raw_line.startswith("LF:"):
+            record_lf = int(raw_line[3:].strip())
+        elif raw_line.startswith("LH:"):
+            record_lh = int(raw_line[3:].strip())
+        elif raw_line == "end_of_record":
+            flush_record()
+    flush_record()
+    return LcovData(
+        file_lines=files,
+        total_covered=total_covered,
+        total_lines=total_lines,
+    )
+
+
+def parse_unified_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
+    """Extract added or modified target line numbers per file from `git diff -U0`."""
+    added: dict[str, set[int]] = {}
+    current_file: str | None = None
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target == "/dev/null":
+                current_file = None
+            elif target.startswith("b/"):
+                current_file = target[2:]
+            else:
+                current_file = target
+        elif raw_line.startswith("@@ ") and current_file is not None:
+            match = HUNK_HEADER_RE.match(raw_line)
+            if not match:
+                continue
+            start = int(match.group(1))
+            count = int(match.group(2)) if match.group(2) is not None else 1
+            if count > 0:
+                added.setdefault(current_file, set()).update(
+                    range(start, start + count)
+                )
+    return added
+
+
+def evaluate_coverage(
+    lcov: LcovData,
+    changed_lines: dict[str, set[int]] | None,
+) -> CoverageReport:
+    if changed_lines is None:
+        return CoverageReport(
+            total_covered=lcov.total_covered,
+            total_lines=lcov.total_lines,
+            diff_covered=None,
+            diff_lines=None,
+        )
+
+    diff_lines = 0
+    diff_covered = 0
+    uncovered: list[tuple[str, int]] = []
+    for path in sorted(changed_lines):
+        measured = lcov.file_lines.get(path)
+        if not measured:
+            continue
+        for line_no in sorted(changed_lines[path]):
+            if line_no not in measured:
+                continue
+            diff_lines += 1
+            if measured[line_no] > 0:
+                diff_covered += 1
+            else:
+                uncovered.append((path, line_no))
+
+    return CoverageReport(
+        total_covered=lcov.total_covered,
+        total_lines=lcov.total_lines,
+        diff_covered=diff_covered,
+        diff_lines=diff_lines,
+        uncovered_diff_lines=uncovered,
+    )
+
+
+def parse_outcomes_json(payload: dict) -> MutationReport:
+    outcomes = payload.get("outcomes")
+    if not isinstance(outcomes, list):
+        raise ValueError("outcomes.json is missing an 'outcomes' list")
+
+    baseline_ok = True
+    caught = 0
+    missed = 0
+    timeout = 0
+    unviable = 0
+    failures: list[MutantItem] = []
+
+    for entry in outcomes:
+        scenario = entry.get("scenario")
+        summary = entry.get("summary")
+        if scenario == "Baseline":
+            if summary != "Success":
+                baseline_ok = False
+            continue
+        if not isinstance(scenario, dict) or "Mutant" not in scenario:
+            continue
+        mutant = scenario["Mutant"]
+        file_path = str(mutant.get("file", "<unknown>"))
+        span_start = mutant.get("span", {}).get("start", {})
+        line = int(span_start.get("line", 0))
+        name = str(mutant.get("name", "<unnamed>"))
+
+        if summary == "CaughtMutant":
+            caught += 1
+        elif summary == "MissedMutant":
+            missed += 1
+            failures.append(MutantItem(summary=summary, file=file_path, line=line, name=name))
+        elif summary == "Timeout":
+            timeout += 1
+            failures.append(MutantItem(summary=summary, file=file_path, line=line, name=name))
+        elif summary == "Unviable":
+            unviable += 1
+        else:
+            raise ValueError(f"unexpected mutant outcome summary: {summary!r}")
+
+    return MutationReport(
+        baseline_ok=baseline_ok,
+        caught=caught,
+        missed=missed,
+        timeout=timeout,
+        unviable=unviable,
+        failures=failures,
+    )
+
+
+def evaluate_guard(changed_files: list[str], src_diff_text: str) -> list[GuardFinding]:
+    findings: list[GuardFinding] = []
+    for path in sorted(set(changed_files)):
+        if path in GATE_FILES:
+            findings.append(
+                GuardFinding(
+                    kind="gate-file",
+                    path=path,
+                    line=None,
+                    detail="quality gate configuration or workflow was modified",
+                )
+            )
+
+    current_file: str | None = None
+    current_line = 0
+    for raw_line in src_diff_text.splitlines():
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            current_file = target[2:] if target.startswith("b/") else target
+            continue
+        if raw_line.startswith("@@ "):
+            match = HUNK_HEADER_RE.match(raw_line)
+            if match:
+                current_line = int(match.group(1))
+            continue
+        if current_file is None:
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            added_code = raw_line[1:]
+            for label, pattern in SKIP_PATTERNS:
+                if pattern.search(added_code):
+                    findings.append(
+                        GuardFinding(
+                            kind="skip-attribute",
+                            path=current_file,
+                            line=current_line,
+                            detail=f"added line matches `{label}`",
+                        )
+                    )
+            current_line += 1
+        elif not raw_line.startswith("-"):
+            current_line += 1
+    return findings
+
+
+def git_diff(root: Path, base: str, extra_args: list[str], working_tree: bool = False) -> str:
+    if working_tree:
+        mb = subprocess.run(
+            ["git", "-C", str(root), "merge-base", base, "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        if mb.returncode != 0:
+            raise RuntimeError(
+                f"git merge-base failed for base {base!r}: {mb.stderr.strip()}"
+            )
+        rev_spec = mb.stdout.strip()
+    else:
+        rev_spec = f"{base}...HEAD"
+
+    cmd = ["git", "-C", str(root), "diff", rev_spec, *extra_args]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"git diff failed for base {base!r}: {result.stderr.strip()}"
+        )
+    return result.stdout
+
+
+def cmd_coverage(args: argparse.Namespace) -> int:
+    root = repo_root()
+    with tempfile.TemporaryDirectory(prefix="zacrs-cov-") as tmpdir:
+        lcov_path = Path(args.out_lcov) if args.out_lcov else Path(tmpdir) / "lcov.info"
+        cmd = ["cargo", "llvm-cov"]
+        if not args.all_tests:
+            cmd.append("--lib")
+        cmd.extend(["--lcov", "--output-path", str(lcov_path)])
+
+        proc = subprocess.run(cmd, cwd=root)
+        if proc.returncode != 0:
+            print(f"error: cargo llvm-cov exited with status {proc.returncode}", file=sys.stderr)
+            return 2
+
+        lcov_data = parse_lcov(lcov_path.read_text(encoding="utf-8"), root)
+
+    changed_lines: dict[str, set[int]] | None = None
+    if args.base:
+        diff_text = git_diff(
+            root,
+            args.base,
+            ["--unified=0", "--", "src/"],
+            working_tree=args.working_tree,
+        )
+        changed_lines = {
+            path: lines
+            for path, lines in parse_unified_diff_added_lines(diff_text).items()
+            if path.endswith(".rs")
+        }
+
+    report = evaluate_coverage(lcov_data, changed_lines)
+    total_pct = report.total_percent
+    if total_pct is None:
+        print("error: no executable lines were recorded by cargo llvm-cov", file=sys.stderr)
+        return 2
+
+    print(
+        f"Total line coverage: {report.total_covered}/{report.total_lines} "
+        f"({total_pct:.2f}%, threshold >= {args.min_total:.2f}%)"
+    )
+
+    ok = total_pct >= args.min_total
+    if not ok:
+        print(
+            f"FAIL: total line coverage {total_pct:.2f}% is below {args.min_total:.2f}%",
+            file=sys.stderr,
+        )
+
+    if args.base:
+        diff_pct = report.diff_percent
+        if diff_pct is None:
+            print(f"Diff line coverage ({args.base}...HEAD): N/A (0 changed executable lines)")
+        else:
+            print(
+                f"Diff line coverage ({args.base}...HEAD): "
+                f"{report.diff_covered}/{report.diff_lines} "
+                f"({diff_pct:.2f}%, threshold >= {args.min_diff:.2f}%)"
+            )
+            if diff_pct < args.min_diff:
+                ok = False
+                print(
+                    f"FAIL: diff line coverage {diff_pct:.2f}% is below {args.min_diff:.2f}%",
+                    file=sys.stderr,
+                )
+                print("Uncovered changed lines:", file=sys.stderr)
+                for path, line_no in report.uncovered_diff_lines:
+                    print(f"  {path}:{line_no}", file=sys.stderr)
+
+    return 0 if ok else 1
+
+
+def cmd_mutants(args: argparse.Namespace) -> int:
+    root = repo_root()
+    with tempfile.TemporaryDirectory(prefix="zacrs-mutants-") as tmpdir:
+        tmp = Path(tmpdir)
+        out_dir = Path(args.out_dir) if args.out_dir else tmp / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        cmd = ["cargo", "mutants", "--output", str(out_dir)]
+        if args.base:
+            diff_text = git_diff(
+                root,
+                args.base,
+                ["--", "src/"],
+                working_tree=args.working_tree,
+            )
+            if not diff_text.strip():
+                print(f"Mutation score ({args.base}...HEAD): N/A (no changes under src/)")
+                return 0
+            diff_file = tmp / "changes.diff"
+            diff_file.write_text(diff_text, encoding="utf-8")
+            cmd.extend(["--in-diff", str(diff_file)])
+
+        for pattern in args.file or []:
+            cmd.extend(["--file", pattern])
+        if args.shard:
+            cmd.extend(["--shard", args.shard, "--sharding", args.sharding])
+        if args.jobs is not None:
+            cmd.extend(["--jobs", str(args.jobs)])
+
+        # Strip CARGO_TARGET_DIR so parallel cargo-mutants workers never share
+        # a target directory, contend on locks, or run stale Fresh binaries.
+        env = os.environ.copy()
+        env.pop("CARGO_TARGET_DIR", None)
+
+        proc = subprocess.run(cmd, cwd=root, env=env)
+        if proc.returncode not in (0, 2):
+            print(
+                f"error: cargo mutants failed with exit status {proc.returncode}",
+                file=sys.stderr,
+            )
+            return 2
+
+        outcomes_path = out_dir / "mutants.out" / "outcomes.json"
+        if not outcomes_path.is_file():
+            print(f"error: missing {outcomes_path}", file=sys.stderr)
+            return 2
+
+        payload = json.loads(outcomes_path.read_text(encoding="utf-8"))
+        report = parse_outcomes_json(payload)
+
+    if not report.baseline_ok:
+        print("error: unmutated baseline failed in cargo mutants", file=sys.stderr)
+        return 2
+
+    scope = f"{args.base}...HEAD" if args.base else "full"
+    if args.shard:
+        scope = f"{scope} shard {args.shard}"
+
+    if report.score is None:
+        print(
+            f"Mutation score ({scope}): N/A "
+            f"(0 viable tested mutants; {report.unviable} unviable)"
+        )
+        return 0
+
+    print(
+        f"Mutation score ({scope}): {report.caught}/{report.tested} "
+        f"({report.score:.2f}%, threshold >= {args.min_score:.2f}%; "
+        f"{report.missed} missed, {report.timeout} timeout, {report.unviable} unviable)"
+    )
+
+    if report.score < args.min_score:
+        print(
+            f"FAIL: mutation score {report.score:.2f}% is below {args.min_score:.2f}%",
+            file=sys.stderr,
+        )
+        for item in report.failures:
+            print(f"  [{item.summary}] {item.name}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+def cmd_guard(args: argparse.Namespace) -> int:
+    root = repo_root()
+    names_raw = git_diff(
+        root,
+        args.base,
+        ["--name-only"],
+        working_tree=args.working_tree,
+    )
+    changed_files = [line.strip() for line in names_raw.splitlines() if line.strip()]
+    if args.working_tree:
+        untracked = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        changed_files.extend(
+            line.strip() for line in untracked.stdout.splitlines() if line.strip()
+        )
+    src_diff = git_diff(
+        root,
+        args.base,
+        ["--unified=0", "--", "src/"],
+        working_tree=args.working_tree,
+    )
+    findings = evaluate_guard(changed_files, src_diff)
+
+    if not findings:
+        print(f"Gate integrity ({args.base}...HEAD): OK (no gate modifications or skip attributes)")
+        return 0
+
+    print(f"Gate integrity ({args.base}...HEAD): {len(findings)} review item(s) detected")
+    for item in findings:
+        loc = f"{item.path}:{item.line}" if item.line is not None else item.path
+        print(f"  [{item.kind}] {loc}: {item.detail}")
+        if args.github_annotations:
+            if item.line is not None:
+                print(
+                    f"::warning file={item.path},line={item.line}::"
+                    f"Quality gate review required: {item.detail}"
+                )
+            else:
+                print(
+                    f"::warning file={item.path}::"
+                    f"Quality gate review required: {item.detail}"
+                )
+
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if args.github_annotations and summary_path:
+        lines = [
+            "### Quality gate review required",
+            "",
+            "| Kind | Location | Detail |",
+            "| --- | --- | --- |",
+        ]
+        for item in findings:
+            loc = f"`{item.path}:{item.line}`" if item.line is not None else f"`{item.path}`"
+            lines.append(f"| `{item.kind}` | {loc} | {item.detail} |")
+        lines.append("")
+        with open(summary_path, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines))
+
+    return 1 if args.strict else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dev/quality-gate",
+        description="Run coverage, mutation testing, and gate-integrity checks.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    cov = sub.add_parser("coverage", help="Check total and optional diff line coverage.")
+    cov.add_argument("--base", help="Git ref to compute diff line coverage against.")
+    cov.add_argument(
+        "--working-tree",
+        action="store_true",
+        help="Include uncommitted working tree changes when diffing against --base.",
+    )
+    cov.add_argument("--min-total", type=float, default=85.0)
+    cov.add_argument("--min-diff", type=float, default=85.0)
+    cov.add_argument(
+        "--all-tests",
+        action="store_true",
+        help="Run all test targets instead of --lib unit tests only.",
+    )
+    cov.add_argument("--out-lcov", help="Optional path to save the generated LCOV file.")
+    cov.set_defaults(func=cmd_coverage)
+
+    mut = sub.add_parser("mutants", help="Check mutation score using cargo-mutants.")
+    mut.add_argument("--base", help="Git ref to restrict mutations with --in-diff.")
+    mut.add_argument(
+        "--working-tree",
+        action="store_true",
+        help="Include uncommitted working tree changes when diffing against --base.",
+    )
+    mut.add_argument("--min-score", type=float, default=85.0)
+    mut.add_argument("--shard", help="Shard spec such as 1/4.")
+    mut.add_argument(
+        "--sharding",
+        choices=("round-robin", "slice"),
+        default="round-robin",
+    )
+    mut.add_argument("--jobs", type=int, help="Parallel cargo-mutants workers.")
+    mut.add_argument("--out-dir", help="Directory to keep cargo-mutants output.")
+    mut.add_argument(
+        "--file",
+        action="append",
+        help="Limit mutation testing to matching file globs (repeatable).",
+    )
+    mut.set_defaults(func=cmd_mutants)
+
+    guard = sub.add_parser(
+        "guard",
+        help="Flag edits to quality gate files or added coverage/mutation skip attributes.",
+    )
+    guard.add_argument("--base", required=True, help="Git ref to compare against.")
+    guard.add_argument(
+        "--working-tree",
+        action="store_true",
+        help="Include uncommitted working tree changes when diffing against --base.",
+    )
+    guard.add_argument("--github-annotations", action="store_true")
+    guard.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero when any gate modification or skip attribute is found.",
+    )
+    guard.set_defaults(func=cmd_guard)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
