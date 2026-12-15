@@ -1,647 +1,603 @@
-#!/usr/bin/env python3
-"""Coverage, mutation testing, and gate-integrity checks for local and CI use."""
+#!/bin/sh
+# Coverage, mutation testing, and gate-integrity checks for local and CI use.
+set -eu
 
-from __future__ import annotations
+usage() {
+    cat <<'EOF'
+Usage:
+  dev/quality-gate coverage [--base REF] [--working-tree] [--min-total N] [--min-diff N] [--all-tests] [--out-lcov PATH]
+  dev/quality-gate mutants  [--base REF] [--working-tree] [--min-score N] [--shard K/N] [--sharding MODE] [--jobs N] [--out-dir DIR] [--file GLOB]...
+  dev/quality-gate guard    --base REF [--working-tree] [--github-annotations] [--strict]
+EOF
+}
 
-import argparse
-from dataclasses import dataclass, field
-import json
-import os
-from pathlib import Path
-import re
-import subprocess
-import sys
-import tempfile
+die() {
+    printf 'error: %s\n' "$1" >&2
+    exit 2
+}
 
-GATE_FILES = frozenset(
-    {
-        ".cargo/mutants.toml",
-        "dev/quality-gate",
-        ".github/workflows/ci.yml",
-        ".github/workflows/mutants-nightly.yml",
-    }
-)
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
 
-SKIP_PATTERNS = (
-    ("mutants::skip", re.compile(r"mutants::skip")),
-    ("coverage(off)", re.compile(r"coverage\s*\(\s*off\s*\)")),
-    ("no_coverage", re.compile(r"\bno_coverage\b")),
-)
+validate_number() {
+    awk -v v="$1" 'BEGIN { exit (v ~ /^[0-9]+(\.[0-9]+)?$/ ? 0 : 1) }' \
+        || die "invalid number: $1"
+}
 
-HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+validate_uint() {
+    awk -v v="$1" 'BEGIN { exit (v ~ /^[0-9]+$/ ? 0 : 1) }' \
+        || die "invalid integer: $1"
+}
 
+repo_root() {
+    git rev-parse --show-toplevel 2>/dev/null || die "not inside a git repository"
+}
 
-@dataclass(frozen=True)
-class CoverageReport:
-    total_covered: int
-    total_lines: int
-    diff_covered: int | None
-    diff_lines: int | None
-    uncovered_diff_lines: list[tuple[str, int]] = field(default_factory=list)
+resolve_diff_spec() {
+    root=$1
+    base=$2
+    working_tree=$3
+    if [ "$working_tree" -eq 1 ]; then
+        git -C "$root" merge-base "$base" HEAD 2>/dev/null \
+            || die "git merge-base failed for base '$base'"
+    else
+        git -C "$root" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1 \
+            || die "unknown git ref '$base'"
+        printf '%s...HEAD\n' "$base"
+    fi
+}
 
-    @property
-    def total_percent(self) -> float | None:
-        if self.total_lines == 0:
-            return None
-        return 100.0 * self.total_covered / self.total_lines
+cmd_coverage() {
+    base=''
+    working_tree=0
+    min_total=85
+    min_diff=85
+    all_tests=0
+    out_lcov=''
 
-    @property
-    def diff_percent(self) -> float | None:
-        if self.diff_lines is None or self.diff_lines == 0:
-            return None
-        assert self.diff_covered is not None
-        return 100.0 * self.diff_covered / self.diff_lines
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --base)
+                [ "$#" -ge 2 ] || die "--base requires a value"
+                base=$2; shift 2 ;;
+            --working-tree)
+                working_tree=1; shift ;;
+            --min-total)
+                [ "$#" -ge 2 ] || die "--min-total requires a value"
+                min_total=$2; shift 2 ;;
+            --min-diff)
+                [ "$#" -ge 2 ] || die "--min-diff requires a value"
+                min_diff=$2; shift 2 ;;
+            --all-tests)
+                all_tests=1; shift ;;
+            --out-lcov)
+                [ "$#" -ge 2 ] || die "--out-lcov requires a value"
+                out_lcov=$2; shift 2 ;;
+            -h|--help)
+                usage; exit 0 ;;
+            *)
+                die "unknown option for coverage: $1" ;;
+        esac
+    done
 
+    validate_number "$min_total"
+    validate_number "$min_diff"
+    require_cmd cargo
+    require_cmd awk
+    require_cmd git
 
-@dataclass(frozen=True)
-class MutantItem:
-    summary: str
-    file: str
-    line: int
-    name: str
+    root=$(repo_root)
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/zacrs-cov.XXXXXX")
+    trap 'rm -rf -- "$tmpdir"' EXIT INT TERM HUP
 
+    if [ -n "$out_lcov" ]; then
+        lcov_path=$out_lcov
+    else
+        lcov_path=$tmpdir/lcov.info
+    fi
 
-@dataclass(frozen=True)
-class MutationReport:
-    baseline_ok: bool
-    caught: int
-    missed: int
-    timeout: int
-    unviable: int
-    failures: list[MutantItem] = field(default_factory=list)
+    if [ "$all_tests" -eq 1 ]; then
+        (cd "$root" && cargo llvm-cov --lcov --output-path "$lcov_path") \
+            || die "cargo llvm-cov failed"
+    else
+        (cd "$root" && cargo llvm-cov --lib --lcov --output-path "$lcov_path") \
+            || die "cargo llvm-cov failed"
+    fi
 
-    @property
-    def tested(self) -> int:
-        return self.caught + self.missed + self.timeout
+    [ -f "$lcov_path" ] || die "missing LCOV output: $lcov_path"
 
-    @property
-    def score(self) -> float | None:
-        if self.tested == 0:
-            return None
-        return 100.0 * self.caught / self.tested
+    diff_file=$tmpdir/changes.diff
+    : > "$diff_file"
+    has_base=0
+    if [ -n "$base" ]; then
+        has_base=1
+        rev_spec=$(resolve_diff_spec "$root" "$base" "$working_tree")
+        git -C "$root" diff "$rev_spec" --unified=0 -- src/ > "$diff_file" \
+            || die "git diff failed for base '$base'"
+    fi
 
-
-@dataclass(frozen=True)
-class GuardFinding:
-    kind: str
-    path: str
-    line: int | None
-    detail: str
-
-
-def repo_root() -> Path:
-    result = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return Path(result.stdout.strip()).resolve()
-
-
-def normalize_relpath(raw_path: str, root: Path) -> str:
-    candidate = Path(raw_path)
-    if candidate.is_absolute():
-        try:
-            return candidate.resolve().relative_to(root).as_posix()
-        except ValueError:
-            return candidate.as_posix()
-    return candidate.as_posix().lstrip("./")
-
-
-@dataclass(frozen=True)
-class LcovData:
-    file_lines: dict[str, dict[int, int]]
-    total_covered: int
-    total_lines: int
-
-
-def parse_lcov(text: str, root: Path) -> LcovData:
-    """Parse LCOV records into per-file DA hits and official LF/LH totals."""
-    files: dict[str, dict[int, int]] = {}
-    current: dict[int, int] | None = None
-    total_lines = 0
-    total_covered = 0
-    record_lf: int | None = None
-    record_lh: int | None = None
-
-    def flush_record() -> None:
-        nonlocal total_lines, total_covered, record_lf, record_lh, current
-        if current is not None:
-            if record_lf is not None and record_lh is not None:
-                total_lines += record_lf
-                total_covered += record_lh
-            else:
-                total_lines += len(current)
-                total_covered += sum(1 for hits in current.values() if hits > 0)
-        current = None
-        record_lf = None
-        record_lh = None
-
-    for raw_line in text.splitlines():
-        if raw_line.startswith("SF:"):
-            rel = normalize_relpath(raw_line[3:].strip(), root)
-            current = files.setdefault(rel, {})
-            record_lf = None
-            record_lh = None
-        elif raw_line.startswith("DA:") and current is not None:
-            parts = raw_line[3:].split(",")
-            if len(parts) >= 2:
-                line_no = int(parts[0])
-                hits = int(parts[1])
-                current[line_no] = current.get(line_no, 0) + hits
-        elif raw_line.startswith("LF:"):
-            record_lf = int(raw_line[3:].strip())
-        elif raw_line.startswith("LH:"):
-            record_lh = int(raw_line[3:].strip())
-        elif raw_line == "end_of_record":
-            flush_record()
-    flush_record()
-    return LcovData(
-        file_lines=files,
-        total_covered=total_covered,
-        total_lines=total_lines,
-    )
-
-
-def parse_unified_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
-    """Extract added or modified target line numbers per file from `git diff -U0`."""
-    added: dict[str, set[int]] = {}
-    current_file: str | None = None
-    for raw_line in diff_text.splitlines():
-        if raw_line.startswith("+++ "):
-            target = raw_line[4:].strip()
-            if target == "/dev/null":
-                current_file = None
-            elif target.startswith("b/"):
-                current_file = target[2:]
-            else:
-                current_file = target
-        elif raw_line.startswith("@@ ") and current_file is not None:
-            match = HUNK_HEADER_RE.match(raw_line)
-            if not match:
-                continue
-            start = int(match.group(1))
-            count = int(match.group(2)) if match.group(2) is not None else 1
-            if count > 0:
-                added.setdefault(current_file, set()).update(
-                    range(start, start + count)
-                )
-    return added
-
-
-def evaluate_coverage(
-    lcov: LcovData,
-    changed_lines: dict[str, set[int]] | None,
-) -> CoverageReport:
-    if changed_lines is None:
-        return CoverageReport(
-            total_covered=lcov.total_covered,
-            total_lines=lcov.total_lines,
-            diff_covered=None,
-            diff_lines=None,
-        )
-
-    diff_lines = 0
-    diff_covered = 0
-    uncovered: list[tuple[str, int]] = []
-    for path in sorted(changed_lines):
-        measured = lcov.file_lines.get(path)
-        if not measured:
-            continue
-        for line_no in sorted(changed_lines[path]):
-            if line_no not in measured:
-                continue
-            diff_lines += 1
-            if measured[line_no] > 0:
-                diff_covered += 1
-            else:
-                uncovered.append((path, line_no))
-
-    return CoverageReport(
-        total_covered=lcov.total_covered,
-        total_lines=lcov.total_lines,
-        diff_covered=diff_covered,
-        diff_lines=diff_lines,
-        uncovered_diff_lines=uncovered,
-    )
-
-
-def parse_outcomes_json(payload: dict) -> MutationReport:
-    outcomes = payload.get("outcomes")
-    if not isinstance(outcomes, list):
-        raise ValueError("outcomes.json is missing an 'outcomes' list")
-
-    baseline_ok = True
-    caught = 0
-    missed = 0
-    timeout = 0
-    unviable = 0
-    failures: list[MutantItem] = []
-
-    for entry in outcomes:
-        scenario = entry.get("scenario")
-        summary = entry.get("summary")
-        if scenario == "Baseline":
-            if summary != "Success":
-                baseline_ok = False
-            continue
-        if not isinstance(scenario, dict) or "Mutant" not in scenario:
-            continue
-        mutant = scenario["Mutant"]
-        file_path = str(mutant.get("file", "<unknown>"))
-        span_start = mutant.get("span", {}).get("start", {})
-        line = int(span_start.get("line", 0))
-        name = str(mutant.get("name", "<unnamed>"))
-
-        if summary == "CaughtMutant":
-            caught += 1
-        elif summary == "MissedMutant":
-            missed += 1
-            failures.append(MutantItem(summary=summary, file=file_path, line=line, name=name))
-        elif summary == "Timeout":
-            timeout += 1
-            failures.append(MutantItem(summary=summary, file=file_path, line=line, name=name))
-        elif summary == "Unviable":
-            unviable += 1
-        else:
-            raise ValueError(f"unexpected mutant outcome summary: {summary!r}")
-
-    return MutationReport(
-        baseline_ok=baseline_ok,
-        caught=caught,
-        missed=missed,
-        timeout=timeout,
-        unviable=unviable,
-        failures=failures,
-    )
-
-
-def evaluate_guard(changed_files: list[str], src_diff_text: str) -> list[GuardFinding]:
-    findings: list[GuardFinding] = []
-    for path in sorted(set(changed_files)):
-        if path in GATE_FILES:
-            findings.append(
-                GuardFinding(
-                    kind="gate-file",
-                    path=path,
-                    line=None,
-                    detail="quality gate configuration or workflow was modified",
-                )
-            )
-
-    current_file: str | None = None
-    current_line = 0
-    for raw_line in src_diff_text.splitlines():
-        if raw_line.startswith("+++ "):
-            target = raw_line[4:].strip()
-            current_file = target[2:] if target.startswith("b/") else target
-            continue
-        if raw_line.startswith("@@ "):
-            match = HUNK_HEADER_RE.match(raw_line)
-            if match:
-                current_line = int(match.group(1))
-            continue
-        if current_file is None:
-            continue
-        if raw_line.startswith("+") and not raw_line.startswith("+++"):
-            added_code = raw_line[1:]
-            for label, pattern in SKIP_PATTERNS:
-                if pattern.search(added_code):
-                    findings.append(
-                        GuardFinding(
-                            kind="skip-attribute",
-                            path=current_file,
-                            line=current_line,
-                            detail=f"added line matches `{label}`",
-                        )
-                    )
-            current_line += 1
-        elif not raw_line.startswith("-"):
-            current_line += 1
-    return findings
-
-
-def git_diff(root: Path, base: str, extra_args: list[str], working_tree: bool = False) -> str:
-    if working_tree:
-        mb = subprocess.run(
-            ["git", "-C", str(root), "merge-base", base, "HEAD"],
-            capture_output=True,
-            text=True,
-        )
-        if mb.returncode != 0:
-            raise RuntimeError(
-                f"git merge-base failed for base {base!r}: {mb.stderr.strip()}"
-            )
-        rev_spec = mb.stdout.strip()
-    else:
-        rev_spec = f"{base}...HEAD"
-
-    cmd = ["git", "-C", str(root), "diff", rev_spec, *extra_args]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"git diff failed for base {base!r}: {result.stderr.strip()}"
-        )
-    return result.stdout
-
-
-def cmd_coverage(args: argparse.Namespace) -> int:
-    root = repo_root()
-    with tempfile.TemporaryDirectory(prefix="zacrs-cov-") as tmpdir:
-        lcov_path = Path(args.out_lcov) if args.out_lcov else Path(tmpdir) / "lcov.info"
-        cmd = ["cargo", "llvm-cov"]
-        if not args.all_tests:
-            cmd.append("--lib")
-        cmd.extend(["--lcov", "--output-path", str(lcov_path)])
-
-        proc = subprocess.run(cmd, cwd=root)
-        if proc.returncode != 0:
-            print(f"error: cargo llvm-cov exited with status {proc.returncode}", file=sys.stderr)
-            return 2
-
-        lcov_data = parse_lcov(lcov_path.read_text(encoding="utf-8"), root)
-
-    changed_lines: dict[str, set[int]] | None = None
-    if args.base:
-        diff_text = git_diff(
-            root,
-            args.base,
-            ["--unified=0", "--", "src/"],
-            working_tree=args.working_tree,
-        )
-        changed_lines = {
-            path: lines
-            for path, lines in parse_unified_diff_added_lines(diff_text).items()
-            if path.endswith(".rs")
+    status=0
+    awk -v root="$root" -v has_base="$has_base" -v base="$base" \
+        -v diff_file="$diff_file" -v min_total="$min_total" -v min_diff="$min_diff" '
+        function norm_path(p) {
+            prefix = root "/"
+            if (index(p, prefix) == 1) {
+                return substr(p, length(prefix) + 1)
+            }
+            if (index(p, "./") == 1) {
+                return substr(p, 3)
+            }
+            return p
         }
+        function flush_record() {
+            if (!in_record) return
+            if (has_lf && has_lh) {
+                total_lines += rec_lf
+                total_covered += rec_lh
+            } else {
+                total_lines += rec_da_total
+                total_covered += rec_da_cov
+            }
+            in_record = 0
+            has_lf = 0
+            has_lh = 0
+            rec_lf = 0
+            rec_lh = 0
+            rec_da_total = 0
+            rec_da_cov = 0
+        }
+        BEGIN {
+            if (has_base == 1) {
+                cur_diff = ""
+                while ((getline dline < diff_file) > 0) {
+                    if (substr(dline, 1, 4) == "+++ ") {
+                        t = substr(dline, 5)
+                        if (t == "/dev/null") {
+                            cur_diff = ""
+                        } else if (substr(t, 1, 2) == "b/") {
+                            cur_diff = substr(t, 3)
+                        } else {
+                            cur_diff = t
+                        }
+                    } else if (cur_diff != "" && cur_diff ~ /\.rs$/ && substr(dline, 1, 3) == "@@ ") {
+                        if (match(dline, /\+[0-9]+(,[0-9]+)?/)) {
+                            spec = substr(dline, RSTART + 1, RLENGTH - 1)
+                            comma = index(spec, ",")
+                            if (comma > 0) {
+                                start = substr(spec, 1, comma - 1) + 0
+                                cnt = substr(spec, comma + 1) + 0
+                            } else {
+                                start = spec + 0
+                                cnt = 1
+                            }
+                            for (i = 0; i < cnt; i++) {
+                                changed[cur_diff SUBSEP (start + i)] = 1
+                                if (!seen_file[cur_diff]) {
+                                    seen_file[cur_diff] = 1
+                                    diff_files[++n_diff_files] = cur_diff
+                                }
+                            }
+                        }
+                    }
+                }
+                close(diff_file)
+            }
+        }
+        {
+            if (substr($0, 1, 3) == "SF:") {
+                flush_record()
+                cur_sf = norm_path(substr($0, 4))
+                in_record = 1
+                next
+            }
+            if (substr($0, 1, 3) == "DA:" && in_record) {
+                rest = substr($0, 4)
+                n = split(rest, parts, ",")
+                if (n >= 2) {
+                    ln = parts[1] + 0
+                    hits = parts[2] + 0
+                    key = cur_sf SUBSEP ln
+                    if (!(key in da_seen)) {
+                        da_seen[key] = 1
+                        da_hits[key] = hits
+                        rec_da_total++
+                        if (hits > 0) rec_da_cov++
+                        file_lines[cur_sf, ++file_line_cnt[cur_sf]] = ln
+                    } else {
+                        prev = da_hits[key]
+                        da_hits[key] = prev + hits
+                        if (prev == 0 && da_hits[key] > 0) rec_da_cov++
+                    }
+                }
+                next
+            }
+            if (substr($0, 1, 3) == "LF:") {
+                rec_lf = substr($0, 4) + 0
+                has_lf = 1
+                next
+            }
+            if (substr($0, 1, 3) == "LH:") {
+                rec_lh = substr($0, 4) + 0
+                has_lh = 1
+                next
+            }
+            if ($0 == "end_of_record") {
+                flush_record()
+                next
+            }
+        }
+        END {
+            flush_record()
+            if (total_lines == 0) {
+                print "error: no executable lines were recorded by cargo llvm-cov" > "/dev/stderr"
+                exit 2
+            }
+            total_pct = 100.0 * total_covered / total_lines
+            printf "Total line coverage: %d/%d (%.2f%%, threshold >= %.2f%%)\n",
+                total_covered, total_lines, total_pct, min_total + 0
 
-    report = evaluate_coverage(lcov_data, changed_lines)
-    total_pct = report.total_percent
-    if total_pct is None:
-        print("error: no executable lines were recorded by cargo llvm-cov", file=sys.stderr)
-        return 2
+            ok = 1
+            if (total_pct < min_total + 0) {
+                ok = 0
+                printf "FAIL: total line coverage %.2f%% is below %.2f%%\n",
+                    total_pct, min_total + 0 > "/dev/stderr"
+            }
 
-    print(
-        f"Total line coverage: {report.total_covered}/{report.total_lines} "
-        f"({total_pct:.2f}%, threshold >= {args.min_total:.2f}%)"
-    )
+            if (has_base == 1) {
+                diff_total = 0
+                diff_cov = 0
+                n_uncov = 0
+                for (f = 1; f <= n_diff_files; f++) {
+                    path = diff_files[f]
+                    cnt = file_line_cnt[path] + 0
+                    for (j = 1; j <= cnt; j++) {
+                        ln = file_lines[path, j]
+                        key = path SUBSEP ln
+                        if (key in changed) {
+                            diff_total++
+                            if (da_hits[key] > 0) {
+                                diff_cov++
+                            } else {
+                                uncov[++n_uncov] = path ":" ln
+                            }
+                        }
+                    }
+                }
+                if (diff_total == 0) {
+                    printf "Diff line coverage (%s...HEAD): N/A (0 changed executable lines)\n", base
+                } else {
+                    diff_pct = 100.0 * diff_cov / diff_total
+                    printf "Diff line coverage (%s...HEAD): %d/%d (%.2f%%, threshold >= %.2f%%)\n",
+                        base, diff_cov, diff_total, diff_pct, min_diff + 0
+                    if (diff_pct < min_diff + 0) {
+                        ok = 0
+                        printf "FAIL: diff line coverage %.2f%% is below %.2f%%\n",
+                            diff_pct, min_diff + 0 > "/dev/stderr"
+                        print "Uncovered changed lines:" > "/dev/stderr"
+                        for (u = 1; u <= n_uncov; u++) {
+                            printf "  %s\n", uncov[u] > "/dev/stderr"
+                        }
+                    }
+                }
+            }
+            exit (ok ? 0 : 1)
+        }
+    ' "$lcov_path" || status=$?
 
-    ok = total_pct >= args.min_total
-    if not ok:
-        print(
-            f"FAIL: total line coverage {total_pct:.2f}% is below {args.min_total:.2f}%",
-            file=sys.stderr,
-        )
+    exit "$status"
+}
 
-    if args.base:
-        diff_pct = report.diff_percent
-        if diff_pct is None:
-            print(f"Diff line coverage ({args.base}...HEAD): N/A (0 changed executable lines)")
-        else:
-            print(
-                f"Diff line coverage ({args.base}...HEAD): "
-                f"{report.diff_covered}/{report.diff_lines} "
-                f"({diff_pct:.2f}%, threshold >= {args.min_diff:.2f}%)"
-            )
-            if diff_pct < args.min_diff:
-                ok = False
-                print(
-                    f"FAIL: diff line coverage {diff_pct:.2f}% is below {args.min_diff:.2f}%",
-                    file=sys.stderr,
-                )
-                print("Uncovered changed lines:", file=sys.stderr)
-                for path, line_no in report.uncovered_diff_lines:
-                    print(f"  {path}:{line_no}", file=sys.stderr)
+cmd_mutants() {
+    base=''
+    working_tree=0
+    min_score=85
+    shard=''
+    sharding=round-robin
+    jobs=''
+    out_dir=''
+    file_globs=''
 
-    return 0 if ok else 1
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --base)
+                [ "$#" -ge 2 ] || die "--base requires a value"
+                base=$2; shift 2 ;;
+            --working-tree)
+                working_tree=1; shift ;;
+            --min-score)
+                [ "$#" -ge 2 ] || die "--min-score requires a value"
+                min_score=$2; shift 2 ;;
+            --shard)
+                [ "$#" -ge 2 ] || die "--shard requires a value"
+                shard=$2; shift 2 ;;
+            --sharding)
+                [ "$#" -ge 2 ] || die "--sharding requires a value"
+                case "$2" in
+                    round-robin|slice) sharding=$2 ;;
+                    *) die "invalid --sharding mode: $2" ;;
+                esac
+                shift 2 ;;
+            --jobs)
+                [ "$#" -ge 2 ] || die "--jobs requires a value"
+                jobs=$2; shift 2 ;;
+            --out-dir)
+                [ "$#" -ge 2 ] || die "--out-dir requires a value"
+                out_dir=$2; shift 2 ;;
+            --file)
+                [ "$#" -ge 2 ] || die "--file requires a value"
+                file_globs="${file_globs}${file_globs:+
+}$2"
+                shift 2 ;;
+            -h|--help)
+                usage; exit 0 ;;
+            *)
+                die "unknown option for mutants: $1" ;;
+        esac
+    done
 
+    validate_number "$min_score"
+    if [ -n "$jobs" ]; then
+        validate_uint "$jobs"
+    fi
+    require_cmd cargo
+    require_cmd jq
+    require_cmd awk
+    require_cmd git
 
-def cmd_mutants(args: argparse.Namespace) -> int:
-    root = repo_root()
-    with tempfile.TemporaryDirectory(prefix="zacrs-mutants-") as tmpdir:
-        tmp = Path(tmpdir)
-        out_dir = Path(args.out_dir) if args.out_dir else tmp / "out"
-        out_dir.mkdir(parents=True, exist_ok=True)
+    root=$(repo_root)
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/zacrs-mutants.XXXXXX")
+    trap 'rm -rf -- "$tmpdir"' EXIT INT TERM HUP
 
-        cmd = ["cargo", "mutants", "--output", str(out_dir)]
-        if args.base:
-            diff_text = git_diff(
-                root,
-                args.base,
-                ["--", "src/"],
-                working_tree=args.working_tree,
-            )
-            if not diff_text.strip():
-                print(f"Mutation score ({args.base}...HEAD): N/A (no changes under src/)")
-                return 0
-            diff_file = tmp / "changes.diff"
-            diff_file.write_text(diff_text, encoding="utf-8")
-            cmd.extend(["--in-diff", str(diff_file)])
+    if [ -n "$out_dir" ]; then
+        run_out=$out_dir
+    else
+        run_out=$tmpdir/out
+    fi
+    mkdir -p "$run_out"
 
-        for pattern in args.file or []:
-            cmd.extend(["--file", pattern])
-        if args.shard:
-            cmd.extend(["--shard", args.shard, "--sharding", args.sharding])
-        if args.jobs is not None:
-            cmd.extend(["--jobs", str(args.jobs)])
+    set -- cargo mutants --output "$run_out"
+    scope=full
+    if [ -n "$base" ]; then
+        scope="${base}...HEAD"
+        rev_spec=$(resolve_diff_spec "$root" "$base" "$working_tree")
+        diff_file=$tmpdir/changes.diff
+        git -C "$root" diff "$rev_spec" -- src/ > "$diff_file" \
+            || die "git diff failed for base '$base'"
+        if [ ! -s "$diff_file" ]; then
+            printf 'Mutation score (%s): N/A (no changes under src/)\n' "$scope"
+            exit 0
+        fi
+        set -- "$@" --in-diff "$diff_file"
+    fi
 
-        # Strip CARGO_TARGET_DIR so parallel cargo-mutants workers never share
-        # a target directory, contend on locks, or run stale Fresh binaries.
-        env = os.environ.copy()
-        env.pop("CARGO_TARGET_DIR", None)
+    if [ -n "$file_globs" ]; then
+        old_ifs=$IFS
+        IFS='
+'
+        for glob in $file_globs; do
+            set -- "$@" --file "$glob"
+        done
+        IFS=$old_ifs
+    fi
+    if [ -n "$shard" ]; then
+        scope="$scope shard $shard"
+        set -- "$@" --shard "$shard" --sharding "$sharding"
+    fi
+    if [ -n "$jobs" ]; then
+        set -- "$@" --jobs "$jobs"
+    fi
 
-        proc = subprocess.run(cmd, cwd=root, env=env)
-        if proc.returncode not in (0, 2):
-            print(
-                f"error: cargo mutants failed with exit status {proc.returncode}",
-                file=sys.stderr,
-            )
-            return 2
+    # Unset CARGO_TARGET_DIR so parallel cargo-mutants workers never share one
+    # target directory, contend on locks, or run stale Fresh binaries.
+    mutants_rc=0
+    (
+        cd "$root"
+        unset CARGO_TARGET_DIR
+        "$@"
+    ) || mutants_rc=$?
 
-        outcomes_path = out_dir / "mutants.out" / "outcomes.json"
-        if not outcomes_path.is_file():
-            print(f"error: missing {outcomes_path}", file=sys.stderr)
-            return 2
+    if [ "$mutants_rc" -ne 0 ] && [ "$mutants_rc" -ne 2 ]; then
+        die "cargo mutants failed with exit status $mutants_rc"
+    fi
 
-        payload = json.loads(outcomes_path.read_text(encoding="utf-8"))
-        report = parse_outcomes_json(payload)
+    outcomes_path=$run_out/mutants.out/outcomes.json
+    [ -f "$outcomes_path" ] || die "missing $outcomes_path"
 
-    if not report.baseline_ok:
-        print("error: unmutated baseline failed in cargo mutants", file=sys.stderr)
-        return 2
+    stats=$(jq -r '
+        (.outcomes | if type != "array" then error("missing outcomes list") else . end) as $items
+        | ([ $items[] | select(.scenario == "Baseline" and .summary != "Success") ] | length) as $bad_base
+        | [ $items[] | select((.scenario | type) == "object" and (.scenario | has("Mutant"))) ] as $mutants
+        | ([ $mutants[] | select(.summary != "CaughtMutant" and .summary != "MissedMutant" and .summary != "Timeout" and .summary != "Unviable") ] | length) as $unknown
+        | if $unknown > 0 then error("unexpected mutant outcome summary") else . end
+        | ([ $mutants[] | select(.summary == "CaughtMutant") ] | length) as $caught
+        | ([ $mutants[] | select(.summary == "MissedMutant") ] | length) as $missed
+        | ([ $mutants[] | select(.summary == "Timeout") ] | length) as $timeout
+        | ([ $mutants[] | select(.summary == "Unviable") ] | length) as $unviable
+        | "\($bad_base) \($caught) \($missed) \($timeout) \($unviable)"
+    ' "$outcomes_path") || die "failed to parse $outcomes_path"
 
-    scope = f"{args.base}...HEAD" if args.base else "full"
-    if args.shard:
-        scope = f"{scope} shard {args.shard}"
+    set -- $stats
+    bad_base=$1
+    caught=$2
+    missed=$3
+    timeout_cnt=$4
+    unviable=$5
 
-    if report.score is None:
-        print(
-            f"Mutation score ({scope}): N/A "
-            f"(0 viable tested mutants; {report.unviable} unviable)"
-        )
-        return 0
+    if [ "$bad_base" -ne 0 ]; then
+        die "unmutated baseline failed in cargo mutants"
+    fi
 
-    print(
-        f"Mutation score ({scope}): {report.caught}/{report.tested} "
-        f"({report.score:.2f}%, threshold >= {args.min_score:.2f}%; "
-        f"{report.missed} missed, {report.timeout} timeout, {report.unviable} unviable)"
-    )
+    tested=$((caught + missed + timeout_cnt))
+    if [ "$tested" -eq 0 ]; then
+        printf 'Mutation score (%s): N/A (0 viable tested mutants; %d unviable)\n' "$scope" "$unviable"
+        exit 0
+    fi
 
-    if report.score < args.min_score:
-        print(
-            f"FAIL: mutation score {report.score:.2f}% is below {args.min_score:.2f}%",
-            file=sys.stderr,
-        )
-        for item in report.failures:
-            print(f"  [{item.summary}] {item.name}", file=sys.stderr)
-        return 1
+    score_line=$(awk -v c="$caught" -v t="$tested" -v min="$min_score" '
+        BEGIN {
+            score = 100.0 * c / t
+            printf "%.2f %.2f %d\n", score, min + 0, (score >= min + 0 ? 1 : 0)
+        }
+    ')
+    set -- $score_line
+    score_fmt=$1
+    min_fmt=$2
+    passed=$3
 
-    return 0
+    printf 'Mutation score (%s): %d/%d (%s%%, threshold >= %s%%; %d missed, %d timeout, %d unviable)\n' \
+        "$scope" "$caught" "$tested" "$score_fmt" "$min_fmt" "$missed" "$timeout_cnt" "$unviable"
 
+    if [ "$passed" -ne 1 ]; then
+        printf 'FAIL: mutation score %s%% is below %s%%\n' "$score_fmt" "$min_fmt" >&2
+        jq -r '
+            .outcomes[]
+            | select((.scenario | type) == "object" and (.scenario | has("Mutant")))
+            | select(.summary == "MissedMutant" or .summary == "Timeout")
+            | "  [\(.summary)] \(.scenario.Mutant.name // "<unnamed>")"
+        ' "$outcomes_path" >&2
+        exit 1
+    fi
+}
 
-def cmd_guard(args: argparse.Namespace) -> int:
-    root = repo_root()
-    names_raw = git_diff(
-        root,
-        args.base,
-        ["--name-only"],
-        working_tree=args.working_tree,
-    )
-    changed_files = [line.strip() for line in names_raw.splitlines() if line.strip()]
-    if args.working_tree:
-        untracked = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        changed_files.extend(
-            line.strip() for line in untracked.stdout.splitlines() if line.strip()
-        )
-    src_diff = git_diff(
-        root,
-        args.base,
-        ["--unified=0", "--", "src/"],
-        working_tree=args.working_tree,
-    )
-    findings = evaluate_guard(changed_files, src_diff)
+cmd_guard() {
+    base=''
+    working_tree=0
+    github_annotations=0
+    strict=0
 
-    if not findings:
-        print(f"Gate integrity ({args.base}...HEAD): OK (no gate modifications or skip attributes)")
-        return 0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --base)
+                [ "$#" -ge 2 ] || die "--base requires a value"
+                base=$2; shift 2 ;;
+            --working-tree)
+                working_tree=1; shift ;;
+            --github-annotations)
+                github_annotations=1; shift ;;
+            --strict)
+                strict=1; shift ;;
+            -h|--help)
+                usage; exit 0 ;;
+            *)
+                die "unknown option for guard: $1" ;;
+        esac
+    done
 
-    print(f"Gate integrity ({args.base}...HEAD): {len(findings)} review item(s) detected")
-    for item in findings:
-        loc = f"{item.path}:{item.line}" if item.line is not None else item.path
-        print(f"  [{item.kind}] {loc}: {item.detail}")
-        if args.github_annotations:
-            if item.line is not None:
-                print(
-                    f"::warning file={item.path},line={item.line}::"
-                    f"Quality gate review required: {item.detail}"
-                )
-            else:
-                print(
-                    f"::warning file={item.path}::"
-                    f"Quality gate review required: {item.detail}"
-                )
+    [ -n "$base" ] || die "guard requires --base REF"
+    require_cmd git
+    require_cmd awk
 
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if args.github_annotations and summary_path:
-        lines = [
-            "### Quality gate review required",
-            "",
-            "| Kind | Location | Detail |",
-            "| --- | --- | --- |",
-        ]
-        for item in findings:
-            loc = f"`{item.path}:{item.line}`" if item.line is not None else f"`{item.path}`"
-            lines.append(f"| `{item.kind}` | {loc} | {item.detail} |")
-        lines.append("")
-        with open(summary_path, "a", encoding="utf-8") as handle:
-            handle.write("\n".join(lines))
+    root=$(repo_root)
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/zacrs-guard.XXXXXX")
+    trap 'rm -rf -- "$tmpdir"' EXIT INT TERM HUP
 
-    return 1 if args.strict else 0
+    rev_spec=$(resolve_diff_spec "$root" "$base" "$working_tree")
+    names_file=$tmpdir/names.txt
+    src_diff=$tmpdir/src.diff
+    findings_file=$tmpdir/findings.tsv
 
+    git -C "$root" diff "$rev_spec" --name-only > "$names_file" \
+        || die "git diff failed for base '$base'"
+    if [ "$working_tree" -eq 1 ]; then
+        git -C "$root" ls-files --others --exclude-standard >> "$names_file"
+    fi
+    git -C "$root" diff "$rev_spec" --unified=0 -- src/ > "$src_diff" \
+        || die "git diff failed for base '$base'"
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="dev/quality-gate",
-        description="Run coverage, mutation testing, and gate-integrity checks.",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sort -u "$names_file" | awk '
+        $0 == ".cargo/mutants.toml" ||
+        $0 == "dev/quality-gate" ||
+        $0 == ".github/workflows/ci.yml" ||
+        $0 == ".github/workflows/mutants-nightly.yml" {
+            printf "gate-file|%s|-|quality gate configuration or workflow was modified\n", $0
+        }
+    ' > "$findings_file"
 
-    cov = sub.add_parser("coverage", help="Check total and optional diff line coverage.")
-    cov.add_argument("--base", help="Git ref to compute diff line coverage against.")
-    cov.add_argument(
-        "--working-tree",
-        action="store_true",
-        help="Include uncommitted working tree changes when diffing against --base.",
-    )
-    cov.add_argument("--min-total", type=float, default=85.0)
-    cov.add_argument("--min-diff", type=float, default=85.0)
-    cov.add_argument(
-        "--all-tests",
-        action="store_true",
-        help="Run all test targets instead of --lib unit tests only.",
-    )
-    cov.add_argument("--out-lcov", help="Optional path to save the generated LCOV file.")
-    cov.set_defaults(func=cmd_coverage)
+    awk '
+        substr($0, 1, 4) == "+++ " {
+            t = substr($0, 5)
+            cur = (substr(t, 1, 2) == "b/") ? substr(t, 3) : t
+            next
+        }
+        substr($0, 1, 3) == "@@ " {
+            if (match($0, /\+[0-9]+/)) {
+                ln = substr($0, RSTART + 1, RLENGTH - 1) + 0
+            }
+            next
+        }
+        cur == "" { next }
+        substr($0, 1, 1) == "+" && substr($0, 1, 3) != "+++" {
+            code = substr($0, 2)
+            if (index(code, "mutants::skip") > 0) {
+                printf "skip-attribute|%s|%d|added line matches `mutants::skip`\n", cur, ln
+            }
+            if (code ~ /coverage[[:space:]]*\([[:space:]]*off[[:space:]]*\)/) {
+                printf "skip-attribute|%s|%d|added line matches `coverage(off)`\n", cur, ln
+            }
+            if ((" " code " ") ~ /[^A-Za-z0-9_]no_coverage[^A-Za-z0-9_]/) {
+                printf "skip-attribute|%s|%d|added line matches `no_coverage`\n", cur, ln
+            }
+            ln++
+            next
+        }
+        substr($0, 1, 1) != "-" {
+            ln++
+        }
+    ' "$src_diff" >> "$findings_file"
 
-    mut = sub.add_parser("mutants", help="Check mutation score using cargo-mutants.")
-    mut.add_argument("--base", help="Git ref to restrict mutations with --in-diff.")
-    mut.add_argument(
-        "--working-tree",
-        action="store_true",
-        help="Include uncommitted working tree changes when diffing against --base.",
-    )
-    mut.add_argument("--min-score", type=float, default=85.0)
-    mut.add_argument("--shard", help="Shard spec such as 1/4.")
-    mut.add_argument(
-        "--sharding",
-        choices=("round-robin", "slice"),
-        default="round-robin",
-    )
-    mut.add_argument("--jobs", type=int, help="Parallel cargo-mutants workers.")
-    mut.add_argument("--out-dir", help="Directory to keep cargo-mutants output.")
-    mut.add_argument(
-        "--file",
-        action="append",
-        help="Limit mutation testing to matching file globs (repeatable).",
-    )
-    mut.set_defaults(func=cmd_mutants)
+    count=$(wc -l < "$findings_file" | tr -d ' ')
+    if [ "$count" -eq 0 ]; then
+        printf 'Gate integrity (%s...HEAD): OK (no gate modifications or skip attributes)\n' "$base"
+        exit 0
+    fi
 
-    guard = sub.add_parser(
-        "guard",
-        help="Flag edits to quality gate files or added coverage/mutation skip attributes.",
-    )
-    guard.add_argument("--base", required=True, help="Git ref to compare against.")
-    guard.add_argument(
-        "--working-tree",
-        action="store_true",
-        help="Include uncommitted working tree changes when diffing against --base.",
-    )
-    guard.add_argument("--github-annotations", action="store_true")
-    guard.add_argument(
-        "--strict",
-        action="store_true",
-        help="Exit non-zero when any gate modification or skip attribute is found.",
-    )
-    guard.set_defaults(func=cmd_guard)
+    printf 'Gate integrity (%s...HEAD): %s review item(s) detected\n' "$base" "$count"
+    while IFS='|' read -r kind path line detail; do
+        if [ "$line" != "-" ]; then
+            printf '  [%s] %s:%s: %s\n' "$kind" "$path" "$line" "$detail"
+            if [ "$github_annotations" -eq 1 ]; then
+                printf '::warning file=%s,line=%s::Quality gate review required: %s\n' \
+                    "$path" "$line" "$detail"
+            fi
+        else
+            printf '  [%s] %s: %s\n' "$kind" "$path" "$detail"
+            if [ "$github_annotations" -eq 1 ]; then
+                printf '::warning file=%s::Quality gate review required: %s\n' \
+                    "$path" "$detail"
+            fi
+        fi
+    done < "$findings_file"
 
-    return parser
+    if [ "$github_annotations" -eq 1 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        {
+            printf '### Quality gate review required\n\n'
+            printf '| Kind | Location | Detail |\n'
+            printf '| --- | --- | --- |\n'
+            while IFS='|' read -r kind path line detail; do
+                if [ "$line" != "-" ]; then
+                    printf '| `%s` | `%s:%s` | %s |\n' "$kind" "$path" "$line" "$detail"
+                else
+                    printf '| `%s` | `%s` | %s |\n' "$kind" "$path" "$detail"
+                fi
+            done < "$findings_file"
+            printf '\n'
+        } >> "$GITHUB_STEP_SUMMARY"
+    fi
 
+    if [ "$strict" -eq 1 ]; then
+        exit 1
+    fi
+}
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    try:
-        return args.func(args)
-    except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+[ "$#" -ge 1 ] || { usage >&2; exit 2; }
+subcmd=$1
+shift
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+case "$subcmd" in
+    coverage) cmd_coverage "$@" ;;
+    mutants)  cmd_mutants "$@" ;;
+    guard)    cmd_guard "$@" ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown command: $subcmd" ;;
+esac

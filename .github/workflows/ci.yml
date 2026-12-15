@@ -140,7 +140,7 @@ jobs:
           shared-key: ci-coverage
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test quality gate script
-        run: python3 -m unittest discover -s dev -p 'test_*.py'
+        run: sh dev/test-quality-gate.sh
       - name: Install cargo-llvm-cov
         run: cargo install --locked cargo-llvm-cov
       - name: Check coverage gate (PR)
