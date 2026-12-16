@@ -141,13 +141,12 @@ Benchmark results remain advisory.
 ### Coverage and mutation gates
 
 Use `cargo xtask` to run the same coverage, mutation, and script-allowlist
-checks locally that CI runs on pull requests. Install the pinned tool versions
-once before running them:
+checks locally that CI runs on pull requests. Install `cargo-llvm-cov` and
+`cargo-mutants` once before running them:
 
 ```sh
 rustup component add llvm-tools-preview
-cargo install --locked cargo-llvm-cov --version 0.9.4
-cargo install --locked cargo-mutants --version 27.1.0
+cargo install --locked cargo-llvm-cov cargo-mutants
 ```
 
 Check library line coverage (default threshold: 85% via

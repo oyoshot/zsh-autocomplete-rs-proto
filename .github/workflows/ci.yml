@@ -144,7 +144,7 @@ jobs:
           cargo test --manifest-path xtask/Cargo.toml
           cargo xtask check-scripts
       - name: Install cargo-llvm-cov
-        run: cargo install --locked cargo-llvm-cov --version 0.9.4
+        run: cargo install --locked cargo-llvm-cov
       - name: Check library line coverage (>= 85%)
         run: cargo xtask coverage --min-lines 85
 
@@ -163,7 +163,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-mutants
         if: github.event_name == 'pull_request'
-        run: cargo install --locked cargo-mutants --version 27.1.0
+        run: cargo install --locked cargo-mutants
       - name: Check diff mutation gate (PR)
         if: github.event_name == 'pull_request'
         env:
