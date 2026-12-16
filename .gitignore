@@ -1,7 +1,6 @@
 /target
+/xtask/target
 
 tmp/
 benches/results/
-.worktrees/
-.claude/worktrees/
 mutants.out/
