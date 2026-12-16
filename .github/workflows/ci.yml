@@ -47,6 +47,9 @@ jobs:
         with:
           shared-key: ci-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            xtask -> xtask/target
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
 
@@ -139,6 +142,9 @@ jobs:
         with:
           shared-key: ci-coverage
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            xtask -> xtask/target
       - name: Test xtask and check script allowlist
         run: |
           cargo test --manifest-path xtask/Cargo.toml
@@ -161,6 +167,9 @@ jobs:
         with:
           shared-key: ci-mutants
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            xtask -> xtask/target
       - name: Install cargo-mutants
         if: github.event_name == 'pull_request'
         run: cargo install --locked cargo-mutants
