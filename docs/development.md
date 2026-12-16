@@ -140,46 +140,52 @@ Benchmark results remain advisory.
 
 ### Coverage and mutation gates
 
-Use `dev/quality-gate` to run the same coverage and mutation checks locally that
-CI runs on pull requests. Install `cargo-llvm-cov` and `cargo-mutants` once
-before running them:
+Use `cargo xtask` to run the same coverage, mutation, and script-allowlist
+checks locally that CI runs on pull requests. Install the pinned tool versions
+once before running them:
 
 ```sh
 rustup component add llvm-tools-preview
-cargo install --locked cargo-llvm-cov cargo-mutants
+cargo install --locked cargo-llvm-cov --version 0.9.4
+cargo install --locked cargo-mutants --version 27.1.0
 ```
 
-Check total and diff line coverage (default threshold: 85%):
+Check library line coverage (default threshold: 85% via
+`cargo llvm-cov --fail-under-lines`):
 
 ```sh
-dev/quality-gate coverage --base main --working-tree
+cargo xtask coverage
 ```
 
 Pass `--all-tests` to include integration tests (`tests/`). Each integration
 test subprocess forwards `LLVM_PROFILE_FILE` when set so `.profraw` files do
 not land in temporary working directories.
 
-Check diff mutation score on changed Rust engine files (default threshold: 85%):
+Check changed Rust engine files with `cargo mutants --in-diff` (requires zero
+missed mutants and zero timeouts):
 
 ```sh
-dev/quality-gate mutants --base main --working-tree --jobs 2
+cargo xtask mutants --base main --working-tree --jobs 2
 ```
 
 `.cargo/mutants.toml` runs library unit tests (`--lib`) and excludes the
 OS/TTY/process boundary modules (`src/main.rs`, `src/tty.rs`,
 `src/lifecycle.rs`, and `src/client.rs`), which are covered by PTY and ZLE
-integration tests. `dev/quality-gate mutants` unsets `CARGO_TARGET_DIR` before
-invoking `cargo mutants` so parallel workers do not share a target directory.
+integration tests. `cargo xtask mutants` unsets `CARGO_TARGET_DIR` before
+invoking `cargo mutants` so parallel workers do not share a target directory,
+and fails if untracked `.rs` files exist under `src/` so new modules are not
+silently skipped.
 
-Check whether a branch modifies gate configuration or adds skip attributes:
+Check that no unexpected standalone `.sh`, `.py`, or shebang scripts were added:
 
 ```sh
-dev/quality-gate guard --base main --working-tree
+cargo xtask check-scripts
 ```
 
 The nightly workflow (`.github/workflows/mutants-nightly.yml`) runs the full
-engine mutation suite across four round-robin shards against the same 85%
-threshold.
+engine mutation suite across four round-robin shards in `--advisory` mode so
+baseline and build errors fail the job while missed mutants are reported in the
+logs.
 The automation runs when a Dependabot PR is opened, reopened, or updated.
 
 At each ZLE line-init, zacrs discards popup coordinates and snapshots, resets

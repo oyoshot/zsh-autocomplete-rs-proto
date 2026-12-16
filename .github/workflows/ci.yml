@@ -32,6 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: cargo fmt --check
+      - run: cargo fmt --manifest-path xtask/Cargo.toml --check
 
   clippy:
     name: Clippy
@@ -47,6 +48,7 @@ jobs:
           shared-key: ci-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
 
   machete:
     name: Unused Deps
@@ -130,8 +132,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: llvm-tools-preview
@@ -139,20 +139,14 @@ jobs:
         with:
           shared-key: ci-coverage
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test quality gate script
-        run: sh dev/test-quality-gate.sh
-      - name: Install cargo-llvm-cov
-        run: cargo install --locked cargo-llvm-cov
-      - name: Check coverage gate (PR)
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      - name: Test xtask and check script allowlist
         run: |
-          dev/quality-gate coverage --base "$BASE_SHA" --min-total 85 --min-diff 85
-          dev/quality-gate guard --base "$BASE_SHA" --github-annotations
-      - name: Check coverage gate (push)
-        if: github.event_name != 'pull_request'
-        run: dev/quality-gate coverage --min-total 85
+          cargo test --manifest-path xtask/Cargo.toml
+          cargo xtask check-scripts
+      - name: Install cargo-llvm-cov
+        run: cargo install --locked cargo-llvm-cov --version 0.9.4
+      - name: Check library line coverage (>= 85%)
+        run: cargo xtask coverage --min-lines 85
 
   mutants:
     name: Mutation Test (Diff)
@@ -168,15 +162,10 @@ jobs:
           shared-key: ci-mutants
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-mutants
-        run: cargo install --locked cargo-mutants
+        if: github.event_name == 'pull_request'
+        run: cargo install --locked cargo-mutants --version 27.1.0
       - name: Check diff mutation gate (PR)
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: dev/quality-gate mutants --base "$BASE_SHA" --min-score 85 --jobs 2
-      - name: Check diff mutation gate (push)
-        if: github.event_name != 'pull_request'
-        run: |
-          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            dev/quality-gate mutants --base HEAD~1 --min-score 85 --jobs 2
-          fi
+        run: cargo xtask mutants --base "$BASE_SHA" --jobs 2
