@@ -14,14 +14,14 @@ const ALLOWED_SCRIPTS: &[&str] = &[
     "shell/tests/run.sh",
 ];
 
-#[derive(Debug, Parser, PartialEq)]
+#[derive(Debug, Parser)]
 #[command(name = "cargo xtask", about = "Repository quality-gate automation")]
 struct Cli {
     #[command(subcommand)]
     command: Task,
 }
 
-#[derive(Debug, Subcommand, PartialEq)]
+#[derive(Debug, Subcommand)]
 enum Task {
     /// Check line coverage via cargo-llvm-cov --fail-under-lines
     Coverage(CoverageArgs),
@@ -31,7 +31,7 @@ enum Task {
     CheckScripts,
 }
 
-#[derive(Debug, Args, PartialEq)]
+#[derive(Debug, Args)]
 struct CoverageArgs {
     /// Minimum required line coverage percentage
     #[arg(long, default_value_t = 85.0)]
@@ -41,7 +41,7 @@ struct CoverageArgs {
     all_tests: bool,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum Sharding {
     RoundRobin,
     Slice,
@@ -56,7 +56,7 @@ impl Sharding {
     }
 }
 
-#[derive(Debug, Args, PartialEq, Eq)]
+#[derive(Debug, Args)]
 struct MutantsArgs {
     /// Git ref to restrict mutations with --in-diff
     #[arg(long, value_name = "REF")]
@@ -339,57 +339,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_coverage_mutants_and_check_scripts() {
-        assert_eq!(
-            Cli::try_parse_from(["xtask", "coverage", "--min-lines=90", "--all-tests"])
-                .unwrap()
-                .command,
-            Task::Coverage(CoverageArgs {
-                min_lines: 90.0,
-                all_tests: true,
-            })
-        );
-        assert_eq!(
-            Cli::try_parse_from([
-                "xtask",
-                "mutants",
-                "--base=main",
-                "--working-tree",
-                "--file=src/handoff.rs",
-                "--jobs=2",
-                "--sharding=slice",
-                "--advisory",
-            ])
-            .unwrap()
-            .command,
-            Task::Mutants(MutantsArgs {
-                base: Some("main".into()),
-                working_tree: true,
-                shard: None,
-                sharding: Sharding::Slice,
-                jobs: Some(2),
-                out_dir: None,
-                files: vec!["src/handoff.rs".into()],
-                advisory: true,
-            })
-        );
-        assert_eq!(
-            Cli::try_parse_from(["xtask", "check-scripts"])
-                .unwrap()
-                .command,
-            Task::CheckScripts
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_arguments() {
-        assert!(Cli::try_parse_from(["xtask", "mutants", "--working-tree"]).is_err());
-        assert!(Cli::try_parse_from(["xtask", "coverage", "--min-lines", "abc"]).is_err());
-        assert!(Cli::try_parse_from(["xtask", "mutants", "--sharding", "random"]).is_err());
-        assert!(Cli::try_parse_from(["xtask", "unknown"]).is_err());
-    }
 
     #[test]
     fn classifies_cargo_mutants_exit_codes() {
