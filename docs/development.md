@@ -164,16 +164,17 @@ Check changed Rust engine files with `cargo mutants --in-diff` (requires zero
 missed mutants and zero timeouts):
 
 ```sh
-cargo xtask mutants --base main --working-tree --jobs 2
+cargo xtask mutants --base main --working-tree
 ```
 
 `.cargo/mutants.toml` runs library unit tests (`--lib`) and excludes the
 OS/TTY/process boundary modules (`src/main.rs`, `src/tty.rs`,
 `src/lifecycle.rs`, and `src/client.rs`), which are covered by PTY and ZLE
-integration tests. `cargo xtask mutants` unsets `CARGO_TARGET_DIR` before
-invoking `cargo mutants` so parallel workers do not share a target directory,
-and fails if untracked `.rs` files exist under `src/` so new modules are not
-silently skipped.
+integration tests. `cargo xtask mutants` preserves `CARGO_TARGET_DIR` (refusing
+`--jobs > 1` when `CARGO_TARGET_DIR` is set, because parallel workers sharing
+one target directory produce false missed mutants), leaves `mutants.out/` in
+place for inspection unless `--out-dir` is passed, and fails if untracked
+`.rs` files exist under `src/` so new modules are not silently skipped.
 
 Check that no unexpected standalone `.sh`, `.py`, or shebang scripts were added:
 

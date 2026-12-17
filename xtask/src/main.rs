@@ -1,11 +1,10 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::env;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::NamedTempFile;
 
 const ALLOWED_SCRIPTS: &[&str] = &[
     "dev/entrypoint.sh",
@@ -71,9 +70,9 @@ struct MutantsArgs {
     #[arg(long, value_enum, default_value_t = Sharding::RoundRobin)]
     sharding: Sharding,
     /// Parallel cargo-mutants worker count
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     jobs: Option<u32>,
-    /// Directory to keep cargo-mutants output
+    /// Directory to write mutants.out into (defaults to ./mutants.out)
     #[arg(long, value_name = "DIR")]
     out_dir: Option<PathBuf>,
     /// Limit mutation testing to matching file globs (repeatable)
@@ -89,33 +88,6 @@ enum MutantsVerdict {
     Pass,
     GateFailed(i32),
     ToolError(i32),
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Result<Self, String> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let pid = std::process::id();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("{prefix}-{pid}-{nanos}-{seq}"));
-        fs::create_dir_all(&path)
-            .map_err(|e| format!("failed to create temp dir {}: {e}", path.display()))?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 fn repo_root() -> Result<PathBuf, String> {
@@ -175,6 +147,19 @@ fn classify_mutants_exit(code: Option<i32>, advisory: bool) -> MutantsVerdict {
     }
 }
 
+fn validate_parallel_target_dir(
+    jobs: Option<u32>,
+    has_cargo_target_dir: bool,
+) -> Result<(), String> {
+    if has_cargo_target_dir && jobs.is_some_and(|n| n > 1) {
+        return Err(
+            "CARGO_TARGET_DIR is set, so running cargo-mutants with --jobs > 1 causes parallel workers to share one target directory and produce false missed mutants; omit --jobs or pass --jobs 1"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn is_disallowed_script(path: &str, head: &[u8]) -> bool {
     if ALLOWED_SCRIPTS.contains(&path) {
         return false;
@@ -203,30 +188,18 @@ fn run_coverage(root: &Path, args: &CoverageArgs) -> Result<ExitCode, String> {
 }
 
 fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
-    let temp = TempDir::new("zacrs-mutants")?;
-    let out_dir = match &args.out_dir {
-        Some(dir) => {
-            fs::create_dir_all(dir)
-                .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-            dir.clone()
-        }
-        None => {
-            let dir = temp.path().join("out");
-            fs::create_dir_all(&dir)
-                .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-            dir
-        }
-    };
+    let has_cargo_target_dir = env::var_os("CARGO_TARGET_DIR").is_some_and(|v| !v.is_empty());
+    validate_parallel_target_dir(args.jobs, has_cargo_target_dir)?;
 
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root)
-        // Strip CARGO_TARGET_DIR so parallel cargo-mutants workers never share
-        // one target directory, contend on locks, or run stale Fresh binaries.
-        .env_remove("CARGO_TARGET_DIR")
-        .args(["mutants", "--output"])
-        .arg(&out_dir);
+    cmd.current_dir(root).arg("mutants");
 
-    if let Some(base) = &args.base {
+    if let Some(dir) = &args.out_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+        cmd.arg("--output").arg(dir);
+    }
+
+    let _diff_file: Option<NamedTempFile> = if let Some(base) = &args.base {
         if args.working_tree {
             let untracked = git_output(
                 root,
@@ -251,11 +224,19 @@ fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
             println!("Mutation test ({base}...HEAD): N/A (no changes under src/)");
             return Ok(ExitCode::SUCCESS);
         }
-        let diff_file = temp.path().join("changes.diff");
-        fs::write(&diff_file, diff)
-            .map_err(|e| format!("failed to write {}: {e}", diff_file.display()))?;
-        cmd.arg("--in-diff").arg(&diff_file);
-    }
+        let mut temp = tempfile::Builder::new()
+            .prefix("zacrs-mutants-")
+            .suffix(".diff")
+            .tempfile()
+            .map_err(|e| format!("failed to create diff temp file: {e}"))?;
+        temp.write_all(diff.as_bytes())
+            .and_then(|()| temp.as_file().flush())
+            .map_err(|e| format!("failed to write diff temp file: {e}"))?;
+        cmd.arg("--in-diff").arg(temp.path());
+        Some(temp)
+    } else {
+        None
+    };
 
     for glob in &args.files {
         cmd.args(["--file", glob]);
@@ -365,6 +346,14 @@ mod tests {
             classify_mutants_exit(None, false),
             MutantsVerdict::ToolError(1)
         );
+    }
+
+    #[test]
+    fn rejects_parallel_mutants_when_cargo_target_dir_is_shared() {
+        assert!(validate_parallel_target_dir(None, true).is_ok());
+        assert!(validate_parallel_target_dir(Some(1), true).is_ok());
+        assert!(validate_parallel_target_dir(Some(2), true).is_err());
+        assert!(validate_parallel_target_dir(Some(2), false).is_ok());
     }
 
     #[test]
