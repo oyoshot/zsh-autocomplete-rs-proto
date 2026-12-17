@@ -176,7 +176,8 @@ one target directory produce false missed mutants), leaves `mutants.out/` in
 place for inspection unless `--out-dir` is passed, and fails if untracked
 `.rs` files exist under `src/` so new modules are not silently skipped.
 
-Check that no unexpected standalone `.sh`, `.py`, or shebang scripts were added:
+Check that no unexpected standalone scripts (`.sh`, `.py`, `.ps1`, `.bat`,
+`.cmd`, or shebang files) were added:
 
 ```sh
 cargo xtask check-scripts

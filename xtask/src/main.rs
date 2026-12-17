@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use tempfile::NamedTempFile;
+use tempfile::TempPath;
 
 const ALLOWED_SCRIPTS: &[&str] = &[
     "dev/entrypoint.sh",
@@ -135,6 +135,14 @@ fn resolve_diff_spec(root: &Path, base: &str, working_tree: bool) -> Result<Stri
     }
 }
 
+fn exit_code_byte(code: Option<i32>) -> u8 {
+    match code {
+        Some(0) => 0,
+        Some(n) => u8::try_from(n).unwrap_or(1),
+        None => 1,
+    }
+}
+
 fn classify_mutants_exit(code: Option<i32>, advisory: bool) -> MutantsVerdict {
     match code {
         Some(0) => MutantsVerdict::Pass,
@@ -164,11 +172,14 @@ fn is_disallowed_script(path: &str, head: &[u8]) -> bool {
     if ALLOWED_SCRIPTS.contains(&path) {
         return false;
     }
-    if path.ends_with(".zsh") || path.ends_with(".rs") {
-        return false;
-    }
-    if path.ends_with(".sh") || path.ends_with(".py") {
-        return true;
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("zsh" | "rs") => return false,
+        Some("sh" | "py" | "bat" | "cmd" | "ps1") => return true,
+        _ => {}
     }
     head.starts_with(b"#!") && !head.starts_with(b"#![")
 }
@@ -185,7 +196,7 @@ fn run_coverage(root: &Path, args: &CoverageArgs) -> Result<ExitCode, String> {
     let status = cmd
         .status()
         .map_err(|e| format!("failed to run cargo llvm-cov: {e}"))?;
-    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+    Ok(ExitCode::from(exit_code_byte(status.code())))
 }
 
 fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
@@ -201,7 +212,7 @@ fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
         cmd.arg("--output").arg(dir);
     }
 
-    let _diff_file: Option<NamedTempFile> = if let Some(base) = &args.base {
+    let _diff_path: Option<TempPath> = if let Some(base) = &args.base {
         if args.working_tree {
             let untracked = git_output(
                 root,
@@ -234,8 +245,10 @@ fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
         temp.write_all(diff.as_bytes())
             .and_then(|()| temp.as_file().flush())
             .map_err(|e| format!("failed to write diff temp file: {e}"))?;
-        cmd.arg("--in-diff").arg(temp.path());
-        Some(temp)
+        // Close the write handle before passing the path to a child process on Windows.
+        let path = temp.into_temp_path();
+        cmd.arg("--in-diff").arg(&path);
+        Some(path)
     } else {
         None
     };
@@ -255,7 +268,7 @@ fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
         .map_err(|e| format!("failed to run cargo mutants: {e}"))?;
     match classify_mutants_exit(status.code(), args.advisory) {
         MutantsVerdict::Pass => Ok(ExitCode::SUCCESS),
-        MutantsVerdict::GateFailed(code) => Ok(ExitCode::from(code as u8)),
+        MutantsVerdict::GateFailed(code) => Ok(ExitCode::from(exit_code_byte(Some(code)))),
         MutantsVerdict::ToolError(code) => Err(format!(
             "cargo mutants exited with status {code} (baseline or build failure)"
         )),
@@ -359,6 +372,15 @@ mod tests {
     }
 
     #[test]
+    fn maps_wide_or_negative_exit_codes_without_truncating_to_success() {
+        assert_eq!(exit_code_byte(Some(0)), 0);
+        assert_eq!(exit_code_byte(Some(2)), 2);
+        assert_eq!(exit_code_byte(Some(256)), 1);
+        assert_eq!(exit_code_byte(Some(-1)), 1);
+        assert_eq!(exit_code_byte(None), 1);
+    }
+
+    #[test]
     fn script_allowlist_flags_new_scripts_and_ignores_rust_inner_attributes() {
         assert!(!is_disallowed_script("dev/shell", b"#!/"));
         assert!(!is_disallowed_script("dev/entrypoint.sh", b"#!/"));
@@ -372,5 +394,8 @@ mod tests {
         assert!(is_disallowed_script("dev/quality-gate", b"#!/"));
         assert!(is_disallowed_script("dev/helper.sh", b""));
         assert!(is_disallowed_script("scripts/tool.py", b""));
+        assert!(is_disallowed_script("scripts/setup.ps1", b""));
+        assert!(is_disallowed_script("scripts/BUILD.BAT", b""));
+        assert!(is_disallowed_script("scripts/run.cmd", b""));
     }
 }
