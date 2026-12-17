@@ -176,7 +176,8 @@ fn is_disallowed_script(path: &str, head: &[u8]) -> bool {
 fn run_coverage(root: &Path, args: &CoverageArgs) -> Result<ExitCode, String> {
     let min_lines = args.min_lines.to_string();
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root).arg("llvm-cov");
+    cmd.current_dir(root)
+        .args(["llvm-cov", "-p", "zsh-autocomplete-rs"]);
     if !args.all_tests {
         cmd.arg("--lib");
     }
@@ -192,7 +193,8 @@ fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
     validate_parallel_target_dir(args.jobs, has_cargo_target_dir)?;
 
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root).arg("mutants");
+    cmd.current_dir(root)
+        .args(["mutants", "-p", "zsh-autocomplete-rs"]);
 
     if let Some(dir) = &args.out_dir {
         fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;

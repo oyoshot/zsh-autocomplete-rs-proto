@@ -1,5 +1,4 @@
 /target
-/xtask/target
 
 tmp/
 benches/results/

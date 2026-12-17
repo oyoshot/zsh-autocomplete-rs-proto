@@ -28,9 +28,6 @@ jobs:
         with:
           shared-key: ci-mutants-nightly
           save-if: true
-          workspaces: |
-            . -> target
-            xtask -> xtask/target
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants
       - name: Run engine mutation test shard

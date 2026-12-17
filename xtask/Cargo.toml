@@ -5,8 +5,6 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 
-[workspace]
-
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"

@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.89"
 autobenches = false
 
+[workspace]
+members = [".", "xtask"]
+default-members = ["."]
+
 [lib]
 name = "zsh_autocomplete_rs"
 path = "src/lib.rs"
