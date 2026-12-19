@@ -223,45 +223,47 @@ when.command = "scoped -s*"
     )
     .unwrap();
     let (output, timed_out) = run_shell(
-        Command::new("zsh")
-            .args(["-df", "-c", script])
-            .env_clear()
-            .env("PATH", env::var_os("PATH").unwrap_or_default())
-            // Only Space fixtures type multibyte keys. Keep the existing byte-oriented
-            // adapter fixtures (including deliberately invalid UTF-8) in C.
-            .env(
-                "LC_ALL",
-                if !script.contains("export ZACRS_TEST_SPACE=1") {
-                    "C"
-                } else if cfg!(target_os = "macos") {
-                    "en_US.UTF-8"
-                } else {
-                    "C.UTF-8"
-                },
-            )
-            .env("HOME", root.path())
-            .env("ZDOTDIR", root.path())
-            .env("XDG_CONFIG_HOME", root.path().join("config"))
-            .env("ZACRS_BIN", env!("CARGO_BIN_EXE_zsh-autocomplete-rs"))
-            .env(
-                "ZACRS_ADAPTER_TEST_FILE",
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/tests/support/abbreviation_enter.zsh"
-                ),
-            )
-            .env(
-                "ZACRS_SPACE_TEST_FILE",
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/tests/support/abbreviation_space.zsh"
-                ),
-            )
-            .env("XDG_RUNTIME_DIR", runtime.path())
-            .env("ZACRS_TEST_DAEMON", if daemon { "1" } else { "0" })
-            .env("ZACRS_PLUGIN", plugin)
-            .env("TERM", "xterm-256color")
-            .current_dir(root.path()),
+        support::preserve_coverage_env(
+            Command::new("zsh")
+                .args(["-df", "-c", script])
+                .env_clear()
+                .env("PATH", env::var_os("PATH").unwrap_or_default())
+                // Only Space fixtures type multibyte keys. Keep the existing byte-oriented
+                // adapter fixtures (including deliberately invalid UTF-8) in C.
+                .env(
+                    "LC_ALL",
+                    if !script.contains("export ZACRS_TEST_SPACE=1") {
+                        "C"
+                    } else if cfg!(target_os = "macos") {
+                        "en_US.UTF-8"
+                    } else {
+                        "C.UTF-8"
+                    },
+                )
+                .env("HOME", root.path())
+                .env("ZDOTDIR", root.path())
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("ZACRS_BIN", env!("CARGO_BIN_EXE_zsh-autocomplete-rs"))
+                .env(
+                    "ZACRS_ADAPTER_TEST_FILE",
+                    concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/support/abbreviation_enter.zsh"
+                    ),
+                )
+                .env(
+                    "ZACRS_SPACE_TEST_FILE",
+                    concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/support/abbreviation_space.zsh"
+                    ),
+                )
+                .env("XDG_RUNTIME_DIR", runtime.path())
+                .env("ZACRS_TEST_DAEMON", if daemon { "1" } else { "0" })
+                .env("ZACRS_PLUGIN", plugin)
+                .env("TERM", "xterm-256color")
+                .current_dir(root.path()),
+        ),
         Duration::from_secs(30),
     );
     // zpty children have their own process group. Also stop the private daemon

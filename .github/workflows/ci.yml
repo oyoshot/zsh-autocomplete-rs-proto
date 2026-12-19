@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
 
   clippy:
     name: Clippy
@@ -46,7 +46,7 @@ jobs:
         with:
           shared-key: ci-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   machete:
     name: Unused Deps
@@ -123,3 +123,47 @@ jobs:
           cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --samples 3 --warmups 0 --output "$RUNNER_TEMP/zacrs-keys-smoke.toml"
           cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --workload popup --samples 3 --warmups 0 --output "$RUNNER_TEMP/zacrs-popup-smoke.toml"
       - run: sh shell/tests/run.sh
+
+  coverage:
+    name: Code Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test xtask and check script allowlist
+        run: |
+          cargo test -p xtask
+          cargo xtask check-scripts
+      - name: Install cargo-llvm-cov
+        run: cargo install --locked cargo-llvm-cov
+      - name: Check library line coverage (>= 85%)
+        run: cargo xtask coverage --min-lines 85
+
+  mutants:
+    name: Mutation Test (Diff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-mutants
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-mutants
+        if: github.event_name == 'pull_request'
+        run: cargo install --locked cargo-mutants
+      - name: Check diff mutation gate (PR)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: cargo xtask mutants --base "$BASE_SHA" --jobs 2

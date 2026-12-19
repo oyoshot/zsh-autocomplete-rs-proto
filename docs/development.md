@@ -133,9 +133,60 @@ Dependabot enables auto-merge for patch and minor updates after checking every
 updated dependency. Cargo updates must stay within the same major version, or
 the same minor version for `0.x` crates; `0.0.x`, prerelease, and unrecognized
 Cargo versions require manual review. Major updates also require manual review.
-The `main` branch must require the eight CI checks (Spell Check, Format, Clippy,
-Unused Deps, MSRV Check, Kani Proofs, and Test on both Linux and macOS) so
-auto-merge waits for successful validation. Benchmark results remain advisory.
+The `main` branch must require the ten CI checks (Spell Check, Format, Clippy,
+Unused Deps, MSRV Check, Kani Proofs, Code Coverage, Mutation Test (Diff), and
+Test on both Linux and macOS) so auto-merge waits for successful validation.
+Benchmark results remain advisory.
+
+### Coverage and mutation gates
+
+Use `cargo xtask` to run the same coverage, mutation, and script-allowlist
+checks locally that CI runs on pull requests. Install `cargo-llvm-cov` and
+`cargo-mutants` once before running them:
+
+```sh
+rustup component add llvm-tools-preview
+cargo install --locked cargo-llvm-cov cargo-mutants
+```
+
+Check library line coverage (default threshold: 85% via
+`cargo llvm-cov --fail-under-lines`):
+
+```sh
+cargo xtask coverage
+```
+
+Pass `--all-tests` to include integration tests (`tests/`). Each integration
+test subprocess forwards `LLVM_PROFILE_FILE` when set so `.profraw` files do
+not land in temporary working directories.
+
+Check changed Rust engine files with `cargo mutants --in-diff` (requires zero
+missed mutants and zero timeouts):
+
+```sh
+cargo xtask mutants --base main --working-tree
+```
+
+`.cargo/mutants.toml` runs library unit tests (`--lib`) and excludes the
+OS/TTY/process boundary modules (`src/main.rs`, `src/tty.rs`,
+`src/lifecycle.rs`, and `src/client.rs`), which are covered by PTY and ZLE
+integration tests. `cargo xtask mutants` preserves `CARGO_TARGET_DIR` (refusing
+`--jobs > 1` when `CARGO_TARGET_DIR` is set, because parallel workers sharing
+one target directory produce false missed mutants), leaves `mutants.out/` in
+place for inspection unless `--out-dir` is passed, and fails if untracked
+`.rs` files exist under `src/` so new modules are not silently skipped.
+
+Check that no unexpected standalone scripts (`.sh`, `.py`, `.ps1`, `.bat`,
+`.cmd`, or shebang files) were added:
+
+```sh
+cargo xtask check-scripts
+```
+
+The nightly workflow (`.github/workflows/mutants-nightly.yml`) runs the full
+engine mutation suite across four round-robin shards in `--advisory` mode so
+baseline and build errors fail the job while missed mutants are reported in the
+logs.
 The automation runs when a Dependabot PR is opened, reopened, or updated.
 
 At each ZLE line-init, zacrs discards popup coordinates and snapshots, resets
