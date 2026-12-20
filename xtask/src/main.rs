@@ -1,8 +1,8 @@
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use tempfile::TempPath;
 
@@ -13,6 +13,8 @@ const ALLOWED_SCRIPTS: &[&str] = &[
     "shell/tests/run.sh",
 ];
 
+const ALLOWED_ZSH_PREFIXES: &[&str] = &["shell/", "tests/support/", "benches/zle/"];
+
 #[derive(Debug, Parser)]
 #[command(name = "cargo xtask", about = "Repository quality-gate automation")]
 struct Cli {
@@ -22,7 +24,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Task {
-    /// Check line coverage via cargo-llvm-cov --fail-under-lines
+    /// Check library line coverage via cargo-llvm-cov --fail-under-lines
     Coverage(CoverageArgs),
     /// Run diff or sharded mutation tests via cargo-mutants
     Mutants(MutantsArgs),
@@ -40,70 +42,26 @@ struct CoverageArgs {
     all_tests: bool,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Sharding {
-    RoundRobin,
-    Slice,
-}
-
-impl Sharding {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::RoundRobin => "round-robin",
-            Self::Slice => "slice",
-        }
-    }
-}
-
 #[derive(Debug, Args)]
 struct MutantsArgs {
-    /// Git ref to restrict mutations with --in-diff
+    /// Git ref to restrict mutations with --in-diff (compares merge-base to working tree)
     #[arg(long, value_name = "REF")]
     base: Option<String>,
-    /// Include uncommitted working tree changes when diffing against --base
-    #[arg(long, requires = "base")]
-    working_tree: bool,
-    /// Shard specification such as 1/4
-    #[arg(long, value_name = "K/N")]
-    shard: Option<String>,
-    /// Sharding strategy when --shard is passed
-    #[arg(long, value_enum, default_value_t = Sharding::RoundRobin)]
-    sharding: Sharding,
     /// Parallel cargo-mutants worker count
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     jobs: Option<u32>,
-    /// Directory to write mutants.out into (defaults to ./mutants.out)
-    #[arg(long, value_name = "DIR")]
-    out_dir: Option<PathBuf>,
-    /// Limit mutation testing to matching file globs (repeatable)
-    #[arg(long = "file", value_name = "GLOB")]
-    files: Vec<String>,
     /// Report missed/timed-out mutants without failing the job (still fails on baseline/build errors)
     #[arg(long)]
     advisory: bool,
+    /// Extra arguments forwarded verbatim to `cargo mutants` after `--`
+    #[arg(last = true, value_name = "MUTANTS_ARGS")]
+    extra_args: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum MutantsVerdict {
-    Pass,
-    GateFailed(i32),
-    ToolError(i32),
-}
-
-fn repo_root() -> Result<PathBuf, String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .map_err(|e| format!("failed to run git rev-parse: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git rev-parse failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let text =
-        String::from_utf8(output.stdout).map_err(|e| format!("non-UTF-8 git root path: {e}"))?;
-    Ok(PathBuf::from(text.trim()))
+fn workspace_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives directly under workspace root")
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -124,64 +82,124 @@ fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
         .map_err(|e| format!("non-UTF-8 output from git {}: {e}", args.join(" ")))
 }
 
-fn resolve_diff_spec(root: &Path, base: &str, working_tree: bool) -> Result<String, String> {
-    if working_tree {
-        let mb = git_output(root, &["merge-base", base, "HEAD"])?;
-        Ok(mb.trim().to_owned())
-    } else {
-        let verify = format!("{base}^{{commit}}");
-        git_output(root, &["rev-parse", "--verify", &verify])?;
-        Ok(format!("{base}...HEAD"))
-    }
+fn split_nul_paths(output: &str) -> impl Iterator<Item = &str> {
+    output.split('\0').filter(|path| !path.is_empty())
 }
 
 fn exit_code_byte(code: Option<i32>) -> u8 {
-    match code {
-        Some(0) => 0,
-        Some(n) => u8::try_from(n).unwrap_or(1),
-        None => 1,
-    }
+    code.and_then(|n| u8::try_from(n).ok()).unwrap_or(1)
 }
 
-fn classify_mutants_exit(code: Option<i32>, advisory: bool) -> MutantsVerdict {
+fn classify_mutants_exit(code: Option<i32>, advisory: bool) -> Result<u8, String> {
     match code {
-        Some(0) => MutantsVerdict::Pass,
+        Some(0) => Ok(0),
         // cargo-mutants exits 2 for missed mutants and 3 for timeouts.
-        Some(2 | 3) if advisory => MutantsVerdict::Pass,
-        Some(c @ (2 | 3)) => MutantsVerdict::GateFailed(c),
+        Some(2 | 3) if advisory => Ok(0),
+        Some(c @ (2 | 3)) => Ok(c as u8),
         // Exit 4 is baseline test failure; exit 1 or others are CLI/build errors.
-        Some(other) => MutantsVerdict::ToolError(other),
-        None => MutantsVerdict::ToolError(1),
+        Some(other) => Err(format!(
+            "cargo mutants exited with status {other} (baseline or build failure)"
+        )),
+        None => Err("cargo mutants terminated by signal".to_owned()),
     }
 }
 
-fn validate_parallel_target_dir(
-    jobs: Option<u32>,
-    has_cargo_target_dir: bool,
-) -> Result<(), String> {
-    if has_cargo_target_dir && jobs.is_some_and(|n| n > 1) {
+fn resolve_mutants_jobs(
+    requested: Option<u32>,
+    has_shared_target_dir: bool,
+) -> Result<Option<u32>, String> {
+    if !has_shared_target_dir {
+        return Ok(requested);
+    }
+    if requested.is_some_and(|n| n > 1) {
         return Err(
-            "CARGO_TARGET_DIR is set, so running cargo-mutants with --jobs > 1 causes parallel workers to share one target directory and produce false missed mutants; omit --jobs or pass --jobs 1"
+            "CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR is set, so running cargo-mutants with --jobs > 1 causes parallel workers to share one target directory and produce false missed mutants; omit --jobs or pass --jobs 1"
                 .to_owned(),
         );
     }
-    Ok(())
+    // Pin --jobs 1 explicitly so an inherited CARGO_MUTANTS_JOBS cannot re-enable parallelism.
+    Ok(Some(1))
+}
+
+fn check_script_path(path: &str) -> Option<bool> {
+    if ALLOWED_SCRIPTS.contains(&path) {
+        return Some(false);
+    }
+    let ext = Path::new(path).extension().and_then(|e| e.to_str());
+    match ext {
+        Some(e) if e.eq_ignore_ascii_case("zsh") => {
+            let allowed = ALLOWED_ZSH_PREFIXES
+                .iter()
+                .any(|prefix| path.starts_with(prefix));
+            Some(!allowed)
+        }
+        Some(e)
+            if ["sh", "py", "bat", "cmd", "ps1"]
+                .iter()
+                .any(|disallowed| e.eq_ignore_ascii_case(disallowed)) =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
 }
 
 fn is_disallowed_script(path: &str, head: &[u8]) -> bool {
-    if ALLOWED_SCRIPTS.contains(&path) {
-        return false;
+    check_script_path(path).unwrap_or_else(|| head.starts_with(b"#!") && !head.starts_with(b"#!["))
+}
+
+fn write_diff_file(root: &Path, base: &str) -> Result<Option<TempPath>, String> {
+    let untracked = git_output(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "src/",
+        ],
+    )?;
+    let untracked_rs: Vec<&str> = split_nul_paths(&untracked)
+        .filter(|path| path.ends_with(".rs"))
+        .collect();
+    if !untracked_rs.is_empty() {
+        return Err(format!(
+            "untracked Rust files under src/ would be skipped by --in-diff; stage them (e.g. `git add -N`) first: {}",
+            untracked_rs.join(", ")
+        ));
     }
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("zsh" | "rs") => return false,
-        Some("sh" | "py" | "bat" | "cmd" | "ps1") => return true,
-        _ => {}
+
+    let diff = git_output(
+        root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--merge-base",
+            base,
+            "--",
+            "src/",
+        ],
+    )?;
+    if diff.trim().is_empty() {
+        return Ok(None);
     }
-    head.starts_with(b"#!") && !head.starts_with(b"#![")
+
+    let mut temp = tempfile::Builder::new()
+        .prefix("zacrs-mutants-")
+        .suffix(".diff")
+        .tempfile()
+        .map_err(|e| format!("failed to create diff temp file: {e}"))?;
+    temp.write_all(diff.as_bytes())
+        .map_err(|e| format!("failed to write diff temp file: {e}"))?;
+    Ok(Some(temp.into_temp_path()))
 }
 
 fn run_coverage(root: &Path, args: &CoverageArgs) -> Result<ExitCode, String> {
@@ -200,91 +218,62 @@ fn run_coverage(root: &Path, args: &CoverageArgs) -> Result<ExitCode, String> {
 }
 
 fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
-    let has_cargo_target_dir = env::var_os("CARGO_TARGET_DIR").is_some_and(|v| !v.is_empty());
-    validate_parallel_target_dir(args.jobs, has_cargo_target_dir)?;
+    let has_shared_target_dir = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+        .iter()
+        .any(|var| env::var_os(var).is_some_and(|v| !v.is_empty()));
+    let effective_jobs = resolve_mutants_jobs(args.jobs, has_shared_target_dir)?;
 
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .args(["mutants", "-p", "zsh-autocomplete-rs"]);
 
-    if let Some(dir) = &args.out_dir {
-        fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-        cmd.arg("--output").arg(dir);
-    }
-
-    let _diff_path: Option<TempPath> = if let Some(base) = &args.base {
-        if args.working_tree {
-            let untracked = git_output(
-                root,
-                &["ls-files", "--others", "--exclude-standard", "--", "src/"],
-            )?;
-            let untracked_rs: Vec<&str> = untracked
-                .lines()
-                .map(str::trim)
-                .filter(|line| line.ends_with(".rs"))
-                .collect();
-            if !untracked_rs.is_empty() {
-                return Err(format!(
-                    "untracked Rust files under src/ would be skipped by --in-diff; stage them (e.g. `git add -N`) first: {}",
-                    untracked_rs.join(", ")
-                ));
-            }
-        }
-
-        let rev_spec = resolve_diff_spec(root, base, args.working_tree)?;
-        let diff = git_output(root, &["diff", &rev_spec, "--", "src/"])?;
-        if diff.trim().is_empty() {
-            println!("Mutation test ({base}...HEAD): N/A (no changes under src/)");
+    let _diff_path = if let Some(base) = &args.base {
+        let Some(path) = write_diff_file(root, base)? else {
+            println!("Mutation test (merge-base with {base}): N/A (no changes under src/)");
             return Ok(ExitCode::SUCCESS);
-        }
-        let mut temp = tempfile::Builder::new()
-            .prefix("zacrs-mutants-")
-            .suffix(".diff")
-            .tempfile()
-            .map_err(|e| format!("failed to create diff temp file: {e}"))?;
-        temp.write_all(diff.as_bytes())
-            .and_then(|()| temp.as_file().flush())
-            .map_err(|e| format!("failed to write diff temp file: {e}"))?;
-        // Close the write handle before passing the path to a child process on Windows.
-        let path = temp.into_temp_path();
+        };
         cmd.arg("--in-diff").arg(&path);
         Some(path)
     } else {
         None
     };
 
-    for glob in &args.files {
-        cmd.args(["--file", glob]);
-    }
-    if let Some(shard) = &args.shard {
-        cmd.args(["--shard", shard, "--sharding", args.sharding.as_str()]);
-    }
-    if let Some(jobs) = args.jobs {
+    if let Some(jobs) = effective_jobs {
         cmd.args(["--jobs", &jobs.to_string()]);
     }
+    cmd.args(&args.extra_args);
 
     let status = cmd
         .status()
         .map_err(|e| format!("failed to run cargo mutants: {e}"))?;
-    match classify_mutants_exit(status.code(), args.advisory) {
-        MutantsVerdict::Pass => Ok(ExitCode::SUCCESS),
-        MutantsVerdict::GateFailed(code) => Ok(ExitCode::from(exit_code_byte(Some(code)))),
-        MutantsVerdict::ToolError(code) => Err(format!(
-            "cargo mutants exited with status {code} (baseline or build failure)"
-        )),
-    }
+    let code = classify_mutants_exit(status.code(), args.advisory)?;
+    Ok(ExitCode::from(code))
 }
 
 fn run_check_scripts(root: &Path) -> Result<ExitCode, String> {
-    let tracked = git_output(root, &["ls-files"])?;
+    let tracked = git_output(root, &["ls-files", "-z"])?;
     let mut violations = Vec::new();
-    for rel in tracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for rel in split_nul_paths(&tracked) {
+        if let Some(disallowed) = check_script_path(rel) {
+            if disallowed {
+                violations.push(rel.to_owned());
+            }
+            continue;
+        }
         let full = root.join(rel);
-        let mut head = [0u8; 3];
-        let n = match File::open(&full) {
-            Ok(mut f) => f.read(&mut head).unwrap_or(0),
-            Err(_) => continue,
+        let meta = match fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("failed to stat {rel}: {err}")),
         };
+        if !meta.is_file() {
+            continue;
+        }
+        let mut head = [0u8; 3];
+        let mut file = File::open(&full).map_err(|err| format!("failed to open {rel}: {err}"))?;
+        let n = file
+            .read(&mut head)
+            .map_err(|err| format!("failed to read {rel}: {err}"))?;
         if is_disallowed_script(rel, &head[..n]) {
             violations.push(rel.to_owned());
         }
@@ -304,30 +293,25 @@ fn run_check_scripts(root: &Path) -> Result<ExitCode, String> {
     for path in &violations {
         eprintln!("  {path}");
     }
-    Ok(ExitCode::from(1))
+    Ok(ExitCode::FAILURE)
+}
+
+fn run() -> Result<ExitCode, String> {
+    let cli = Cli::parse();
+    let root = workspace_root();
+    match &cli.command {
+        Task::Coverage(cfg) => run_coverage(root, cfg),
+        Task::Mutants(cfg) => run_mutants(root, cfg),
+        Task::CheckScripts => run_check_scripts(root),
+    }
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let root = match repo_root() {
-        Ok(root) => root,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(2);
-        }
-    };
-
-    let result = match &cli.command {
-        Task::Coverage(cfg) => run_coverage(&root, cfg),
-        Task::Mutants(cfg) => run_mutants(&root, cfg),
-        Task::CheckScripts => run_check_scripts(&root),
-    };
-
-    match result {
+    match run() {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
-            ExitCode::from(2)
+            ExitCode::FAILURE
         }
     }
 }
@@ -338,37 +322,15 @@ mod tests {
 
     #[test]
     fn classifies_cargo_mutants_exit_codes() {
-        assert_eq!(classify_mutants_exit(Some(0), false), MutantsVerdict::Pass);
-        assert_eq!(
-            classify_mutants_exit(Some(2), false),
-            MutantsVerdict::GateFailed(2)
-        );
-        assert_eq!(
-            classify_mutants_exit(Some(3), false),
-            MutantsVerdict::GateFailed(3)
-        );
-        assert_eq!(classify_mutants_exit(Some(2), true), MutantsVerdict::Pass);
-        assert_eq!(classify_mutants_exit(Some(3), true), MutantsVerdict::Pass);
-        assert_eq!(
-            classify_mutants_exit(Some(4), true),
-            MutantsVerdict::ToolError(4)
-        );
-        assert_eq!(
-            classify_mutants_exit(Some(1), true),
-            MutantsVerdict::ToolError(1)
-        );
-        assert_eq!(
-            classify_mutants_exit(None, false),
-            MutantsVerdict::ToolError(1)
-        );
-    }
-
-    #[test]
-    fn rejects_parallel_mutants_when_cargo_target_dir_is_shared() {
-        assert!(validate_parallel_target_dir(None, true).is_ok());
-        assert!(validate_parallel_target_dir(Some(1), true).is_ok());
-        assert!(validate_parallel_target_dir(Some(2), true).is_err());
-        assert!(validate_parallel_target_dir(Some(2), false).is_ok());
+        assert_eq!(classify_mutants_exit(Some(0), false), Ok(0));
+        assert_eq!(classify_mutants_exit(Some(2), false), Ok(2));
+        assert_eq!(classify_mutants_exit(Some(3), false), Ok(3));
+        assert_eq!(classify_mutants_exit(Some(2), true), Ok(0));
+        assert_eq!(classify_mutants_exit(Some(3), true), Ok(0));
+        assert!(classify_mutants_exit(Some(4), true).is_err());
+        assert!(classify_mutants_exit(Some(1), true).is_err());
+        let signal_err = classify_mutants_exit(None, false).unwrap_err();
+        assert!(signal_err.contains("signal"), "{signal_err}");
     }
 
     #[test]
@@ -381,7 +343,16 @@ mod tests {
     }
 
     #[test]
-    fn script_allowlist_flags_new_scripts_and_ignores_rust_inner_attributes() {
+    fn pins_single_worker_or_rejects_parallel_when_target_dir_is_shared() {
+        assert_eq!(resolve_mutants_jobs(None, true), Ok(Some(1)));
+        assert_eq!(resolve_mutants_jobs(Some(1), true), Ok(Some(1)));
+        assert!(resolve_mutants_jobs(Some(2), true).is_err());
+        assert_eq!(resolve_mutants_jobs(None, false), Ok(None));
+        assert_eq!(resolve_mutants_jobs(Some(2), false), Ok(Some(2)));
+    }
+
+    #[test]
+    fn script_allowlist_scopes_zsh_and_checks_shebangs_on_rust_and_unicode_paths() {
         assert!(!is_disallowed_script("dev/shell", b"#!/"));
         assert!(!is_disallowed_script("dev/entrypoint.sh", b"#!/"));
         assert!(!is_disallowed_script("shell/tests/run.sh", b"#!/"));
@@ -390,12 +361,24 @@ mod tests {
             b"#!/",
         ));
         assert!(!is_disallowed_script("shell/tests/foo.zsh", b"#!/"));
+        assert!(!is_disallowed_script("tests/support/helper.zsh", b""));
+        assert!(!is_disallowed_script("benches/zle/startup.zsh", b""));
         assert!(!is_disallowed_script("benches/helpers/mod.rs", b"#!["));
+
+        assert!(is_disallowed_script("dev/helper.zsh", b""));
+        assert!(is_disallowed_script("scripts/rust_script.rs", b"#!/"));
         assert!(is_disallowed_script("dev/quality-gate", b"#!/"));
         assert!(is_disallowed_script("dev/helper.sh", b""));
-        assert!(is_disallowed_script("scripts/tool.py", b""));
+        assert!(is_disallowed_script("scripts/テスト.sh", b""));
+        assert!(is_disallowed_script(" leading-space.py", b""));
         assert!(is_disallowed_script("scripts/setup.ps1", b""));
         assert!(is_disallowed_script("scripts/BUILD.BAT", b""));
         assert!(is_disallowed_script("scripts/run.cmd", b""));
+    }
+
+    #[test]
+    fn nul_path_splitter_preserves_spaces_and_unicode() {
+        let paths: Vec<&str> = split_nul_paths(" leading.rs\0src/日本語.rs\0").collect();
+        assert_eq!(paths, vec![" leading.rs", "src/日本語.rs"]);
     }
 }

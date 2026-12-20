@@ -18,6 +18,7 @@ rustPlatform.buildRustPackage {
       ./shell
       ./tests
       ./benches
+      ./xtask
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;

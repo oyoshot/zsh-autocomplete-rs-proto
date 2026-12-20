@@ -24,6 +24,7 @@ impl Drop for ShellGroup {
 }
 
 fn run_shell(command: &mut Command, timeout: Duration) -> (Output, bool) {
+    support::preserve_coverage_env(command);
     // Files cannot keep us waiting for EOF when a daemon inherits the streams.
     let mut stdout = tempfile::tempfile().unwrap();
     let mut stderr = tempfile::tempfile().unwrap();
@@ -101,12 +102,11 @@ fn zsh_reload_reuses_daemon_without_shell_handshake_support() {
         requests
     });
     let (output, timed_out) = run_shell(
-        support::preserve_coverage_env(
-            Command::new("zsh")
-                .args([
-                    "-dfi",
-                    "-c",
-                    r#"
+        Command::new("zsh")
+            .args([
+                "-dfi",
+                "-c",
+                r#"
 unsetopt MONITOR
 _test_start() {
     [[ "$*" == 'daemon ensure' ]] && return 2
@@ -120,19 +120,18 @@ for reload in 1 2; do
 done
 [[ ! -e "$HOME/started" ]]
 "#,
-                ])
-                .env_clear()
-                .env("PATH", env::var_os("PATH").unwrap_or_default())
-                .env("HOME", root.path())
-                .env("XDG_RUNTIME_DIR", runtime.path())
-                .env(
-                    "ZACRS_PLUGIN",
-                    concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/shell/zsh-autocomplete-rs.plugin.zsh"
-                    ),
+            ])
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.path())
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env(
+                "ZACRS_PLUGIN",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/shell/zsh-autocomplete-rs.plugin.zsh"
                 ),
-        ),
+            ),
         Duration::from_secs(5),
     );
     let requests = server.join().unwrap();
@@ -173,14 +172,13 @@ fn installed_plugin_starts_a_private_daemon(compiled: bool) {
     )
     .unwrap();
     let (output, timed_out) = run_shell(
-        support::preserve_coverage_env(
-            Command::new("zsh")
-                .args([
-                    "-d",
-                    "-f",
-                    "-i",
-                    "-c",
-                    r#"unsetopt MONITOR
+        Command::new("zsh")
+            .args([
+                "-d",
+                "-f",
+                "-i",
+                "-c",
+                r#"unsetopt MONITOR
 trap 'zsh-autocomplete-rs daemon stop >/dev/null 2>&1' EXIT
 autoload -Uz compinit
 compinit
@@ -192,18 +190,17 @@ done
 [[ "$(zsh-autocomplete-rs daemon status)" == running ]] || exit 1
 [[ "$(bindkey '^I')" == *'_zacrs_complete_popup' ]] || exit 1
 "#,
-                ])
-                .env_clear()
-                .env("PATH", path)
-                .env("HOME", root.path())
-                .env("ZDOTDIR", root.path())
-                .env("XDG_CONFIG_HOME", root.path().join("config"))
-                .env("XDG_RUNTIME_DIR", runtime.path())
-                .env("TMPDIR", root.path())
-                .env("TERM", "xterm-256color")
-                .env("ZACRS_PLUGIN", plugin)
-                .current_dir(root.path()),
-        ),
+            ])
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", root.path())
+            .env("ZDOTDIR", root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("TMPDIR", root.path())
+            .env("TERM", "xterm-256color")
+            .env("ZACRS_PLUGIN", plugin)
+            .current_dir(root.path()),
         Duration::from_secs(15),
     );
     assert!(!timed_out, "Zsh initialization timed out: {:?}", output);
@@ -238,23 +235,21 @@ fn zsh_new_lines_discard_popup_state_after_cancellation_and_acceptance() {
             .unwrap();
             let binary = env!("CARGO_BIN_EXE_zsh-autocomplete-rs");
             let (output, timed_out) = run_shell(
-                support::preserve_coverage_env(
-                    Command::new("zsh")
-                        .args(["-df", "-c", include_str!("support/popup_lifecycle.zsh")])
-                        .env_clear()
-                        .env("PATH", env::var_os("PATH").unwrap_or_default())
-                        .env("HOME", root.path())
-                        .env("ZDOTDIR", root.path())
-                        .env("XDG_CONFIG_HOME", root.path().join("config"))
-                        .env("XDG_RUNTIME_DIR", runtime.path())
-                        .env("ZACRS_BIN", binary)
-                        .env("ZACRS_PLUGIN", plugin)
-                        .env("ZACRS_TEST_DAEMON", if daemon { "1" } else { "0" })
-                        .env("ZACRS_TEST_ENTER", if enter { "1" } else { "0" })
-                        .env("ZACRS_HOOK_ORDER", order)
-                        .env("TERM", "xterm-256color")
-                        .current_dir(root.path()),
-                ),
+                Command::new("zsh")
+                    .args(["-df", "-c", include_str!("support/popup_lifecycle.zsh")])
+                    .env_clear()
+                    .env("PATH", env::var_os("PATH").unwrap_or_default())
+                    .env("HOME", root.path())
+                    .env("ZDOTDIR", root.path())
+                    .env("XDG_CONFIG_HOME", root.path().join("config"))
+                    .env("XDG_RUNTIME_DIR", runtime.path())
+                    .env("ZACRS_BIN", binary)
+                    .env("ZACRS_PLUGIN", plugin)
+                    .env("ZACRS_TEST_DAEMON", if daemon { "1" } else { "0" })
+                    .env("ZACRS_TEST_ENTER", if enter { "1" } else { "0" })
+                    .env("ZACRS_HOOK_ORDER", order)
+                    .env("TERM", "xterm-256color")
+                    .current_dir(root.path()),
                 Duration::from_secs(20),
             );
             // Also stop the private daemon if the PTY script timed out.
@@ -285,21 +280,19 @@ fn run_popup_script(script: &str, envs: &[(&str, &str)]) {
     let binary = env!("CARGO_BIN_EXE_zsh-autocomplete-rs");
     let script = format!("{}{script}", include_str!("support/popup_pty.zsh"));
     let (output, timed_out) = run_shell(
-        support::preserve_coverage_env(
-            Command::new("zsh")
-                .args(["-df", "-c", &script])
-                .env_clear()
-                .env("PATH", env::var_os("PATH").unwrap_or_default())
-                .env("HOME", root.path())
-                .env("ZDOTDIR", root.path())
-                .env("XDG_CONFIG_HOME", root.path().join("config"))
-                .env("XDG_RUNTIME_DIR", runtime.path())
-                .env("ZACRS_BIN", binary)
-                .env("ZACRS_PLUGIN", plugin)
-                .env("TERM", "xterm-256color")
-                .envs(envs.iter().copied())
-                .current_dir(root.path()),
-        ),
+        Command::new("zsh")
+            .args(["-df", "-c", &script])
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.path())
+            .env("ZDOTDIR", root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("ZACRS_BIN", binary)
+            .env("ZACRS_PLUGIN", plugin)
+            .env("TERM", "xterm-256color")
+            .envs(envs.iter().copied())
+            .current_dir(root.path()),
         Duration::from_secs(20),
     );
     // Also stop the private daemon if the PTY script timed out.
@@ -640,29 +633,27 @@ fn zsh_filesystem_provider_quotes_literal_selections_and_rejects_unknown_context
         let plugin = support::install_zsh_plugin(root.path(), false);
         let binary = env!("CARGO_BIN_EXE_zsh-autocomplete-rs");
         let (output, timed_out) = run_shell(
-            support::preserve_coverage_env(
-                Command::new("zsh")
-                    .args(["-df", "-c", include_str!("support/filesystem_provider.zsh")])
-                    .env_clear()
-                    .env("PATH", env::var_os("PATH").unwrap_or_default())
-                    .env("HOME", root.path())
-                    .env("ZDOTDIR", root.path())
-                    .env("XDG_CONFIG_HOME", root.path().join("config"))
-                    .env("XDG_RUNTIME_DIR", runtime.path())
-                    .env("ZACRS_BIN", binary)
-                    .env("ZACRS_PLUGIN", plugin)
-                    .env("ZACRS_TEST_DAEMON", if daemon { "1" } else { "0" })
-                    .env("TERM", "xterm-256color")
-                    .env(
-                        "LC_ALL",
-                        if cfg!(target_os = "macos") {
-                            "en_US.UTF-8"
-                        } else {
-                            "C.UTF-8"
-                        },
-                    )
-                    .current_dir(root.path()),
-            ),
+            Command::new("zsh")
+                .args(["-df", "-c", include_str!("support/filesystem_provider.zsh")])
+                .env_clear()
+                .env("PATH", env::var_os("PATH").unwrap_or_default())
+                .env("HOME", root.path())
+                .env("ZDOTDIR", root.path())
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_RUNTIME_DIR", runtime.path())
+                .env("ZACRS_BIN", binary)
+                .env("ZACRS_PLUGIN", plugin)
+                .env("ZACRS_TEST_DAEMON", if daemon { "1" } else { "0" })
+                .env("TERM", "xterm-256color")
+                .env(
+                    "LC_ALL",
+                    if cfg!(target_os = "macos") {
+                        "en_US.UTF-8"
+                    } else {
+                        "C.UTF-8"
+                    },
+                )
+                .current_dir(root.path()),
             Duration::from_secs(20),
         );
         let _ = Command::new(binary)
