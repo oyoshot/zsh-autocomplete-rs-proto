@@ -198,9 +198,22 @@ impl CompletionSet {
         command_position: bool,
         command_context: Option<&str>,
     ) -> Self {
+        let native = Candidate::parse_lines_dedup(native_tsv);
+        Self::from_parsed(config, files, &native, command_position, command_context)
+    }
+
+    /// Build a completion set from pre-parsed candidate slices without
+    /// reparsing TSV lines.
+    pub fn from_parsed(
+        config: &Config,
+        files: Vec<Candidate>,
+        native: &[Candidate],
+        command_position: bool,
+        command_context: Option<&str>,
+    ) -> Self {
         let collected_files = !files.is_empty();
         let mut candidates = files;
-        candidates.extend(Candidate::parse_lines_dedup(native_tsv));
+        candidates.extend_from_slice(native);
         candidates.extend(
             config
                 .abbreviations
@@ -400,8 +413,11 @@ impl App {
             self.fuzzy
                 .filter_with_mode(&self.all_candidates, &self.filter_text, fuzzy_scope);
         if collected_files {
-            self.fuzzy
-                .include_collected_files(&self.all_candidates, &mut result.matches);
+            self.fuzzy.include_collected_files(
+                &self.all_candidates,
+                &self.filter_text,
+                &mut result.matches,
+            );
         }
         self.filtered_indices = result
             .matches
@@ -764,6 +780,7 @@ mod tests {
                 insert_text: None,
                 cursor_offset: None,
                 source_group: Default::default(),
+                ..Candidate::default()
             })
             .collect()
     }

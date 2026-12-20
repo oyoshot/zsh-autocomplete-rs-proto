@@ -18,9 +18,17 @@ pub fn stable_hash_text(payload: &str) -> u64 {
 }
 
 pub fn compute_reuse_token(prefix: &str, candidates_tsv: &str, app: &App, popup: &Popup) -> u64 {
+    compute_reuse_token_with_hash(prefix, stable_hash_text(candidates_tsv), app, popup)
+}
+
+pub fn compute_reuse_token_with_hash(
+    prefix: &str,
+    candidates_hash: u64,
+    app: &App,
+    popup: &Popup,
+) -> u64 {
     let signature = format!(
-        "prefix={prefix}\ncandidates={:016x}\ncursor_row={}\ncursor_col={}\nterm_cols={}\nterm_rows={}\npopup_row={}\npopup_col={}\npopup_width={}\npopup_height={}\nfilter_text={}\nkind_order={:?}\n",
-        stable_hash_text(candidates_tsv),
+        "prefix={prefix}\ncandidates={candidates_hash:016x}\ncursor_row={}\ncursor_col={}\nterm_cols={}\nterm_rows={}\npopup_row={}\npopup_col={}\npopup_width={}\npopup_height={}\nfilter_text={}\nkind_order={:?}\n",
         app.cursor_row,
         app.cursor_col,
         app.term_cols,

@@ -1,8 +1,47 @@
 use crate::config::{Abbreviation, SuffixConfig};
+use crate::domain::{EditSpan, InsertionPayload, PayloadSpelling};
 use std::collections::HashMap;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf, is_separator};
 
-#[derive(Clone)]
+/// Optional per-candidate dialogue metadata boxed behind a single pointer so
+/// common native candidates pay only 8 bytes and zero extra allocations.
+#[derive(Clone, Debug, Default)]
+pub struct CandidateExtras {
+    /// Optional per-candidate replacement span (validated UTF-8 byte offsets)
+    /// when a candidate replaces a different range than the token's default
+    /// `word_span` (for example Zsh `compset -P '--mode='`).
+    pub replace_span: Option<EditSpan>,
+    /// Optional explicit spelling mode for native candidates supplied over
+    /// the dialogue protocol. Suffix policy (`SuffixConfig`, command-position
+    /// space, dismiss) still applies unless `explicit_suffix` overrides it.
+    pub spelling: Option<PayloadSpelling>,
+    /// Optional adapter-supplied suffix override for a native candidate.
+    pub explicit_suffix: Option<String>,
+    /// Query-bound prematched marker: this candidate was already verified by
+    /// its source (e.g., native completer path normalization or filesystem
+    /// case-folded prefix check) ONLY for this exact query string.
+    pub prematched_for_query: Option<String>,
+}
+
+impl CandidateExtras {
+    pub fn is_empty(&self) -> bool {
+        self.replace_span.is_none()
+            && self.spelling.is_none()
+            && self.explicit_suffix.is_none()
+            && self.prematched_for_query.is_none()
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.explicit_suffix.as_ref().map_or(0, String::capacity)
+            + self
+                .prematched_for_query
+                .as_ref()
+                .map_or(0, String::capacity)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Candidate {
     pub text: String,
     pub description: String,
@@ -12,6 +51,7 @@ pub struct Candidate {
     /// Filesystem identity without presentation separators or configured suffixes.
     pub literal_path: Option<LiteralPath>,
     pub source_group: SourceGroup,
+    pub extras: Option<Box<CandidateExtras>>,
 }
 
 /// Where a candidate's source placed it, for ordering empty queries.
@@ -48,7 +88,7 @@ impl SourceGroup {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LiteralPath {
     pub path: PathBuf,
     pub ignore_case: bool,
@@ -77,6 +117,132 @@ impl Candidate {
         self.literal_path
             .as_ref()
             .is_some_and(|file| file.ignore_case)
+    }
+
+    pub fn replace_span(&self) -> Option<EditSpan> {
+        self.extras.as_deref().and_then(|e| e.replace_span)
+    }
+
+    pub fn set_replace_span(&mut self, span: Option<EditSpan>) {
+        if let Some(span) = span {
+            self.extras
+                .get_or_insert_with(|| Box::new(CandidateExtras::default()))
+                .replace_span = Some(span);
+        } else if let Some(extras) = self.extras.as_deref_mut() {
+            extras.replace_span = None;
+            if extras.is_empty() {
+                self.extras = None;
+            }
+        }
+    }
+
+    pub fn prematched_for_query(&self) -> Option<&str> {
+        self.extras
+            .as_deref()
+            .and_then(|e| e.prematched_for_query.as_deref())
+    }
+
+    pub fn set_prematched_for_query(&mut self, query: Option<String>) {
+        if let Some(query) = query {
+            self.extras
+                .get_or_insert_with(|| Box::new(CandidateExtras::default()))
+                .prematched_for_query = Some(query);
+        } else if let Some(extras) = self.extras.as_deref_mut() {
+            extras.prematched_for_query = None;
+            if extras.is_empty() {
+                self.extras = None;
+            }
+        }
+    }
+
+    /// True only when this candidate was prematched by its source for this exact `query`.
+    pub fn is_prematched_for(&self, query: &str) -> bool {
+        self.prematched_for_query()
+            .is_some_and(|bound| bound == query)
+    }
+
+    /// Resolve the explicit `InsertionPayload` for this candidate given suffix policy.
+    pub fn resolve_insertion_payload(
+        &self,
+        suffixes: &SuffixConfig,
+        is_command_position: bool,
+        dismiss: bool,
+    ) -> InsertionPayload {
+        if let Some((path, suffix)) =
+            self.literal_insertion(suffixes.suffix_for_kind(self.base_kind()), dismiss)
+            && let Some(text) = path.to_str()
+        {
+            return InsertionPayload::UnquotedLiteral {
+                text: text.to_owned(),
+                suffix,
+            };
+        }
+        if self.insert_text.is_some() {
+            let text = if dismiss {
+                self.text_for_dismiss_with_space(suffixes, is_command_position)
+            } else {
+                self.text_with_suffix_for_command_position(suffixes, is_command_position)
+            };
+            return InsertionPayload::LiteralWithCursor {
+                text,
+                cursor_offset: self.cursor_offset,
+            };
+        }
+        let spelling = self
+            .extras
+            .as_deref()
+            .and_then(|e| e.spelling)
+            .unwrap_or(PayloadSpelling::PreQuoted);
+        let explicit_suffix = self
+            .extras
+            .as_deref()
+            .and_then(|e| e.explicit_suffix.as_deref());
+        let (base_text, suffix) = match explicit_suffix {
+            Some(sfx) => {
+                let mut suffix = sfx.to_string();
+                if dismiss && !suffix.ends_with(|c| c == ' ' || is_separator(c)) {
+                    suffix.push(' ');
+                }
+                (self.text.as_str(), suffix)
+            }
+            None => {
+                let full = if dismiss {
+                    self.text_for_dismiss_with_space(suffixes, is_command_position)
+                } else {
+                    self.text_with_suffix_for_command_position(suffixes, is_command_position)
+                };
+                if let Some(sfx) = full.strip_prefix(self.text.as_str()) {
+                    (self.text.as_str(), sfx.to_string())
+                } else {
+                    return match spelling {
+                        PayloadSpelling::Unquoted => InsertionPayload::UnquotedLiteral {
+                            text: full,
+                            suffix: String::new(),
+                        },
+                        PayloadSpelling::Literal => InsertionPayload::LiteralWithCursor {
+                            text: full,
+                            cursor_offset: self.cursor_offset,
+                        },
+                        PayloadSpelling::PreQuoted => {
+                            InsertionPayload::PreQuotedNative { text: full }
+                        }
+                    };
+                }
+            }
+        };
+        match spelling {
+            PayloadSpelling::Unquoted => InsertionPayload::UnquotedLiteral {
+                text: base_text.to_string(),
+                suffix,
+            },
+            PayloadSpelling::Literal => InsertionPayload::LiteralWithCursor {
+                text: format!("{base_text}{suffix}"),
+                cursor_offset: self.cursor_offset,
+            },
+            PayloadSpelling::PreQuoted => InsertionPayload::PreQuotedNative {
+                text: format!("{base_text}{suffix}"),
+            },
+        }
     }
 
     /// Borrow the filesystem path and compute its separate shell insertion suffix.
@@ -203,27 +369,36 @@ impl Candidate {
             cursor_offset: None,
             literal_path: None,
             source_group,
+            extras: None,
         }
     }
 
-    pub fn parse_lines_dedup(input: &str) -> Vec<Self> {
-        let mut candidates: Vec<Self> = Vec::new();
-        let mut indices_by_identity: HashMap<(String, String), usize> = HashMap::new();
-
-        for line in input.lines().filter(|line| !line.is_empty()) {
-            let candidate = Self::parse_line(line);
+    pub fn dedup_in_place(candidates: &mut Vec<Self>) {
+        let mut deduped: Vec<Self> = Vec::with_capacity(candidates.len());
+        let mut indices_by_identity: HashMap<(String, String), usize> =
+            HashMap::with_capacity(candidates.len());
+        for candidate in candidates.drain(..) {
             let identity = (candidate.text.clone(), candidate.kind.clone());
             if let Some(&index) = indices_by_identity.get(&identity) {
-                let existing = &mut candidates[index];
+                let existing = &mut deduped[index];
                 if existing.description.is_empty() {
                     existing.description = candidate.description;
                 }
             } else {
-                indices_by_identity.insert(identity, candidates.len());
-                candidates.push(candidate);
+                indices_by_identity.insert(identity, deduped.len());
+                deduped.push(candidate);
             }
         }
+        *candidates = deduped;
+    }
 
+    pub fn parse_lines_dedup(input: &str) -> Vec<Self> {
+        let mut candidates: Vec<Self> = input
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(Self::parse_line)
+            .collect();
+        Self::dedup_in_place(&mut candidates);
         candidates
     }
 
@@ -253,6 +428,7 @@ impl Candidate {
             cursor_offset,
             literal_path: None,
             source_group: SourceGroup::default(),
+            extras: None,
         }
     }
 }

@@ -5,6 +5,7 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod daemon;
+pub mod domain;
 pub mod filesystem;
 pub mod fuzzy;
 pub mod handoff;

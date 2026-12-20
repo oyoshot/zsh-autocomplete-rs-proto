@@ -239,7 +239,8 @@ impl FuzzyMatcher {
             } else {
                 0
             };
-        let matches = self.filter_frizbee_matches(candidates, query, fuzzy_scope, max_typos);
+        let mut matches = self.filter_frizbee_matches(candidates, query, fuzzy_scope, max_typos);
+        self.include_prematched_for_query(candidates, query, fuzzy_scope, &mut matches);
         if matches.is_empty() {
             let overshoot =
                 self.filter_overshoot_matches(candidates, query, fuzzy_scope, max_typos);
@@ -301,11 +302,65 @@ impl FuzzyMatcher {
             .collect()
     }
 
+    /// Retain candidates explicitly prematched by their source for this exact
+    /// `query` (such as PowerShell path normalization or case-folded directory
+    /// filtering). Any change to `query` automatically invalidates the bypass.
+    fn include_prematched_for_query(
+        &self,
+        candidates: &[Candidate],
+        query: &str,
+        fuzzy_scope: Option<&[usize]>,
+        matches: &mut Vec<ScoredMatch>,
+    ) {
+        let has_prematched = match fuzzy_scope {
+            Some(scope) => scope
+                .iter()
+                .any(|&idx| candidates[idx].is_prematched_for(query)),
+            None => candidates.iter().any(|c| c.is_prematched_for(query)),
+        };
+        if !has_prematched || matches.len() == candidates.len() {
+            return;
+        }
+        let mut matched = vec![false; candidates.len()];
+        for row in matches.iter() {
+            matched[row.candidate_idx] = true;
+        }
+        let previous_len = matches.len();
+        match fuzzy_scope {
+            Some(scope) => {
+                for &idx in scope {
+                    if !matched[idx] && candidates[idx].is_prematched_for(query) {
+                        matches.push(ScoredMatch {
+                            candidate_idx: idx,
+                            score: 0,
+                        });
+                    }
+                }
+            }
+            None => {
+                for (idx, candidate) in candidates.iter().enumerate() {
+                    if !matched[idx] && candidate.is_prematched_for(query) {
+                        matches.push(ScoredMatch {
+                            candidate_idx: idx,
+                            score: 0,
+                        });
+                    }
+                }
+            }
+        }
+        if matches.len() != previous_len {
+            sort_scored_matches(matches, candidates, &self.kind_order);
+        }
+    }
+
     /// The provider already checked the initial literal prefix. Keep those
-    /// matches even if smart case or display escaping obscures the prefix.
+    /// matches even if smart case or display escaping obscures the prefix,
+    /// while respecting query-bound `prematched_for_query` so reused file sets
+    /// never resurrect non-matching entries under a different query.
     pub(crate) fn include_collected_files(
         &self,
         candidates: &[Candidate],
+        query: &str,
         matches: &mut Vec<ScoredMatch>,
     ) {
         if matches.len() == candidates.len() {
@@ -321,10 +376,15 @@ impl FuzzyMatcher {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, candidate)| {
-                    (candidate.literal_path.is_some() && !matched[index]).then_some(ScoredMatch {
-                        candidate_idx: index,
-                        score: 0,
-                    })
+                    (candidate.literal_path.is_some()
+                        && candidate
+                            .prematched_for_query()
+                            .is_none_or(|bound| bound == query)
+                        && !matched[index])
+                        .then_some(ScoredMatch {
+                            candidate_idx: index,
+                            score: 0,
+                        })
                 }),
         );
         if matches.len() != previous_len {
@@ -1047,6 +1107,7 @@ mod tests {
                 insert_text: None,
                 cursor_offset: None,
                 source_group: Default::default(),
+                ..Candidate::default()
             })
             .collect()
     }
@@ -1513,6 +1574,7 @@ mod tests {
                 insert_text: None,
                 cursor_offset: None,
                 source_group: Default::default(),
+                ..Candidate::default()
             })
             .collect()
     }
@@ -1808,5 +1870,25 @@ mod tests {
             .map(|r| candidates[r.candidate_idx].text.as_str())
             .collect();
         assert_eq!(scoped_texts, full_texts);
+    }
+
+    #[test]
+    fn query_bound_prematched_candidate_survives_only_for_its_exact_query() {
+        let mut m = FuzzyMatcher::new();
+        let mut c = Candidate::parse_line("'./sub/hello world.txt'\tfile\tfile");
+        c.set_prematched_for_query(Some("sub/hel".into()));
+        // Query does not match the quoted/normalized text directly under strict
+        // subsequence if characters diverge (e.g. Windows backslash vs slash):
+        let mut norm = Candidate::parse_line("'./sub/hello world.txt'\tfile\tfile");
+        norm.set_prematched_for_query(Some("sub\\hel".into()));
+        let candidates = vec![norm, c];
+
+        // Exact bound query keeps the normalized candidate.
+        let exact = m.filter_matches(&candidates, "sub\\hel", None);
+        assert!(exact.iter().any(|r| r.candidate_idx == 0));
+
+        // Changing the query invalidates the prematched bypass immediately.
+        let drifted = m.filter_matches(&candidates, "sub\\xyz", None);
+        assert!(!drifted.iter().any(|r| r.candidate_idx == 0));
     }
 }

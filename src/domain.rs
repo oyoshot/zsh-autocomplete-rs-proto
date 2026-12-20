@@ -1,0 +1,691 @@
+//! Shell-independent completion domain types.
+//!
+//! Wire framing (`protocol.rs`) decodes into and encodes from these types;
+//! internal engine logic (`resolve.rs`, `provider.rs`, `cache.rs`, `fuzzy.rs`)
+//! operates exclusively on normalized UTF-8 byte spans and domain facts.
+
+use std::fmt;
+
+/// Coordinate system used by a shell adapter when reporting buffer offsets and
+/// receiving edit spans.
+///
+/// This is a mathematical encoding choice (many-to-one across shells), never a
+/// proxy for shell identity:
+/// - `Utf8Bytes`: Nushell, raw byte editors
+/// - `UnicodeScalars`: Zsh (`$#LBUFFER`), fish (`commandline -C`), Bash
+/// - `Utf16CodeUnits`: PowerShell (`PSConsoleReadLine`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum OffsetEncoding {
+    #[default]
+    Utf8Bytes,
+    UnicodeScalars,
+    Utf16CodeUnits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanError {
+    Inverted { start: usize, end: usize },
+    OutOfBounds { offset: usize, limit: usize },
+    NotCharBoundary { offset: usize },
+    SurrogateBoundary { offset: usize },
+}
+
+impl fmt::Display for SpanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inverted { start, end } => write!(f, "inverted edit span {start}..{end}"),
+            Self::OutOfBounds { offset, limit } => {
+                write!(f, "offset {offset} exceeds buffer limit {limit}")
+            }
+            Self::NotCharBoundary { offset } => {
+                write!(f, "byte offset {offset} is not a UTF-8 character boundary")
+            }
+            Self::SurrogateBoundary { offset } => {
+                write!(f, "UTF-16 offset {offset} splits a surrogate pair")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SpanError {}
+
+impl OffsetEncoding {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Utf8Bytes => "utf8",
+            Self::UnicodeScalars => "scalar",
+            Self::Utf16CodeUnits => "utf16",
+        }
+    }
+
+    pub fn parse_wire(token: &str) -> Option<Self> {
+        match token {
+            "utf8" => Some(Self::Utf8Bytes),
+            "scalar" | "chars" => Some(Self::UnicodeScalars),
+            "utf16" => Some(Self::Utf16CodeUnits),
+            _ => None,
+        }
+    }
+
+    /// Convert an offset in this encoding into a validated UTF-8 byte offset
+    /// into `text`.
+    pub fn to_utf8_byte_offset(self, text: &str, offset: usize) -> Result<usize, SpanError> {
+        match self {
+            Self::Utf8Bytes => {
+                if offset > text.len() {
+                    return Err(SpanError::OutOfBounds {
+                        offset,
+                        limit: text.len(),
+                    });
+                }
+                if !text.is_char_boundary(offset) {
+                    return Err(SpanError::NotCharBoundary { offset });
+                }
+                Ok(offset)
+            }
+            Self::UnicodeScalars => {
+                if offset == 0 {
+                    return Ok(0);
+                }
+                let mut count = 0usize;
+                for (byte_idx, ch) in text.char_indices() {
+                    if count == offset {
+                        return Ok(byte_idx);
+                    }
+                    count += 1;
+                    let next_byte = byte_idx + ch.len_utf8();
+                    if count == offset {
+                        return Ok(next_byte);
+                    }
+                }
+                Err(SpanError::OutOfBounds {
+                    offset,
+                    limit: count,
+                })
+            }
+            Self::Utf16CodeUnits => {
+                if offset == 0 {
+                    return Ok(0);
+                }
+                let mut units = 0usize;
+                for (byte_idx, ch) in text.char_indices() {
+                    if units == offset {
+                        return Ok(byte_idx);
+                    }
+                    let ch_units = ch.len_utf16();
+                    let next_units = units + ch_units;
+                    if offset < next_units {
+                        return Err(SpanError::SurrogateBoundary { offset });
+                    }
+                    units = next_units;
+                    let next_byte = byte_idx + ch.len_utf8();
+                    if units == offset {
+                        return Ok(next_byte);
+                    }
+                }
+                Err(SpanError::OutOfBounds {
+                    offset,
+                    limit: units,
+                })
+            }
+        }
+    }
+
+    /// Convert a validated UTF-8 byte offset into this encoding's coordinate.
+    pub fn from_utf8_byte_offset(self, text: &str, byte_offset: usize) -> Result<usize, SpanError> {
+        if byte_offset > text.len() {
+            return Err(SpanError::OutOfBounds {
+                offset: byte_offset,
+                limit: text.len(),
+            });
+        }
+        if !text.is_char_boundary(byte_offset) {
+            return Err(SpanError::NotCharBoundary {
+                offset: byte_offset,
+            });
+        }
+        let prefix = &text[..byte_offset];
+        Ok(match self {
+            Self::Utf8Bytes => byte_offset,
+            Self::UnicodeScalars => prefix.chars().count(),
+            Self::Utf16CodeUnits => prefix.encode_utf16().count(),
+        })
+    }
+
+    pub fn normalize_span(
+        self,
+        text: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<EditSpan, SpanError> {
+        if start > end {
+            return Err(SpanError::Inverted { start, end });
+        }
+        let byte_start = self.to_utf8_byte_offset(text, start)?;
+        let byte_end = self.to_utf8_byte_offset(text, end)?;
+        Ok(EditSpan {
+            start: byte_start,
+            end: byte_end,
+        })
+    }
+
+    pub fn denormalize_span(self, text: &str, span: EditSpan) -> Result<(usize, usize), SpanError> {
+        span.validate_in(text)?;
+        let start = self.from_utf8_byte_offset(text, span.start)?;
+        let end = self.from_utf8_byte_offset(text, span.end)?;
+        Ok((start, end))
+    }
+
+    /// Convert a Unicode scalar offset within `text` into this encoding's units.
+    pub fn from_scalar_offset(self, text: &str, scalar_offset: usize) -> Option<usize> {
+        let byte_offset = Self::UnicodeScalars
+            .to_utf8_byte_offset(text, scalar_offset)
+            .ok()?;
+        self.from_utf8_byte_offset(text, byte_offset).ok()
+    }
+}
+
+impl std::str::FromStr for OffsetEncoding {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_wire(s).ok_or_else(|| format!("invalid encoding: {s}"))
+    }
+}
+
+/// Normalized UTF-8 byte span `[start, end)` within the edit buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct EditSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl EditSpan {
+    pub fn validate_in(self, buffer: &str) -> Result<(), SpanError> {
+        if self.start > self.end {
+            return Err(SpanError::Inverted {
+                start: self.start,
+                end: self.end,
+            });
+        }
+        if self.end > buffer.len() {
+            return Err(SpanError::OutOfBounds {
+                offset: self.end,
+                limit: buffer.len(),
+            });
+        }
+        if !buffer.is_char_boundary(self.start) {
+            return Err(SpanError::NotCharBoundary { offset: self.start });
+        }
+        if !buffer.is_char_boundary(self.end) {
+            return Err(SpanError::NotCharBoundary { offset: self.end });
+        }
+        Ok(())
+    }
+
+    pub fn slice(self, buffer: &str) -> Option<&str> {
+        self.validate_in(buffer).ok()?;
+        Some(&buffer[self.start..self.end])
+    }
+}
+
+/// How an adapter must spell a candidate when applying it to the edit buffer.
+///
+/// The engine decides which text and suffix are inserted; the adapter owns
+/// quoting/escaping in its shell's native syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertionPayload {
+    /// Unquoted literal text or path that the adapter must escape/quote in its
+    /// shell syntax, followed by an unquoted separator/suffix (e.g. `/` or ` `).
+    UnquotedLiteral { text: String, suffix: String },
+    /// Text already formatted and quoted by the shell's native completer.
+    PreQuotedNative { text: String },
+    /// Literal text inserted verbatim with an optional cursor offset (counted
+    /// in Unicode scalars from the start of the edit span, as in abbreviations).
+    LiteralWithCursor {
+        text: String,
+        cursor_offset: Option<usize>,
+    },
+}
+
+impl InsertionPayload {
+    pub fn retained_bytes(&self) -> usize {
+        match self {
+            Self::UnquotedLiteral { text, suffix } => text.capacity() + suffix.capacity(),
+            Self::PreQuotedNative { text } => text.capacity(),
+            Self::LiteralWithCursor { text, .. } => text.capacity(),
+        }
+    }
+}
+
+/// Normalized syntactic position of the word being completed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CommandPosition {
+    CommandWord,
+    Argument,
+    #[default]
+    Unknown,
+}
+
+impl CommandPosition {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::CommandWord => "command",
+            Self::Argument => "argument",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse_wire(token: &str) -> Option<Self> {
+        match token {
+            "command" => Some(Self::CommandWord),
+            "argument" => Some(Self::Argument),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    pub fn is_command_word(self) -> bool {
+        matches!(self, Self::CommandWord)
+    }
+}
+
+/// Normalized quoting state of the token being completed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum QuoteState {
+    #[default]
+    Unquoted,
+    Single,
+    Double,
+    Other,
+}
+
+impl QuoteState {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Unquoted => "unquoted",
+            Self::Single => "single",
+            Self::Double => "double",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse_wire(token: &str) -> Option<Self> {
+        match token {
+            "unquoted" => Some(Self::Unquoted),
+            "single" => Some(Self::Single),
+            "double" => Some(Self::Double),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// Normalized path/namespace classification reported by the adapter so the
+/// engine never hardcodes POSIX `/` assumptions or probes virtual drives
+/// (such as PowerShell `HKLM:\` or `Env:\`) against the host OS filesystem.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TokenTopology {
+    #[default]
+    BareWord,
+    OsPath,
+    ShellVirtualNamespace,
+}
+
+impl TokenTopology {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::BareWord => "bare",
+            Self::OsPath => "os_path",
+            Self::ShellVirtualNamespace => "virtual_ns",
+        }
+    }
+
+    pub fn parse_wire(token: &str) -> Option<Self> {
+        match token {
+            "bare" => Some(Self::BareWord),
+            "os_path" => Some(Self::OsPath),
+            "virtual_ns" => Some(Self::ShellVirtualNamespace),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the adapter could establish structured lexical context or must
+/// delegate straight to native completion (e.g. Zsh `QIPREFIX`/`vared`,
+/// Elvish non-argument contexts, or unverified syntax).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ContextSupport {
+    #[default]
+    Verified,
+    NativeOnly,
+}
+
+impl ContextSupport {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::NativeOnly => "native_only",
+        }
+    }
+
+    pub fn parse_wire(token: &str) -> Option<Self> {
+        match token {
+            "verified" => Some(Self::Verified),
+            "native_only" => Some(Self::NativeOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Normalized lexical facts observed by the shell adapter for one completion
+/// request. All spans and cursor offsets stored here are validated UTF-8 byte
+/// offsets into `buffer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LexicalFacts {
+    pub buffer: String,
+    pub cursor_byte: usize,
+    pub offset_encoding: OffsetEncoding,
+    pub word_span: EditSpan,
+    pub prefix_to_cursor: String,
+    pub command_position: CommandPosition,
+    pub command_context: Option<String>,
+    pub quote_state: QuoteState,
+    pub token_topology: TokenTopology,
+    pub context_support: ContextSupport,
+}
+
+impl LexicalFacts {
+    /// Construct normalized `LexicalFacts` from raw adapter coordinates in
+    /// `offset_encoding`, rejecting invalid or out-of-bounds spans at the boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_encoded(
+        buffer: String,
+        cursor: usize,
+        offset_encoding: OffsetEncoding,
+        word_start: usize,
+        word_end: usize,
+        command_position: CommandPosition,
+        command_context: Option<String>,
+        quote_state: QuoteState,
+        token_topology: TokenTopology,
+        context_support: ContextSupport,
+    ) -> Result<Self, SpanError> {
+        let cursor_byte = offset_encoding.to_utf8_byte_offset(&buffer, cursor)?;
+        let word_span = offset_encoding.normalize_span(&buffer, word_start, word_end)?;
+        if cursor_byte < word_span.start || cursor_byte > word_span.end {
+            return Err(SpanError::OutOfBounds {
+                offset: cursor,
+                limit: word_end,
+            });
+        }
+        let prefix_to_cursor = buffer[word_span.start..cursor_byte].to_string();
+        Ok(Self {
+            buffer,
+            cursor_byte,
+            offset_encoding,
+            word_span,
+            prefix_to_cursor,
+            command_position,
+            command_context,
+            quote_state,
+            token_topology,
+            context_support,
+        })
+    }
+
+    /// True when nothing but whitespace precedes the cursor.
+    pub fn is_blank_before_cursor(&self) -> bool {
+        self.buffer[..self.cursor_byte]
+            .chars()
+            .all(char::is_whitespace)
+    }
+
+    /// True when the cursor sits at the end of the current word span.
+    pub fn cursor_at_word_end(&self) -> bool {
+        self.cursor_byte == self.word_span.end
+    }
+}
+
+/// How a supplied native candidate's text should be spelled by the adapter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PayloadSpelling {
+    #[default]
+    PreQuoted,
+    Unquoted,
+    Literal,
+}
+
+impl PayloadSpelling {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::PreQuoted => "prequoted",
+            Self::Unquoted => "unquoted",
+            Self::Literal => "literal",
+        }
+    }
+
+    pub fn parse_wire(token: &str) -> Option<Self> {
+        match token {
+            "prequoted" => Some(Self::PreQuoted),
+            "unquoted" => Some(Self::Unquoted),
+            "literal" => Some(Self::Literal),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for PayloadSpelling {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_wire(s).ok_or_else(|| format!("invalid payload_kind: {s}"))
+    }
+}
+
+/// Stage 1 dialogue trigger kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DialogueAction {
+    #[default]
+    Popup,
+    Tab,
+}
+
+impl DialogueAction {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Popup => "popup",
+            Self::Tab => "tab",
+        }
+    }
+
+    pub fn parse_wire(token: &str) -> Option<Self> {
+        match token {
+            "popup" => Some(Self::Popup),
+            "tab" => Some(Self::Tab),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for DialogueAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_wire(s).ok_or_else(|| format!("invalid action: {s}"))
+    }
+}
+
+/// Raw shell symbol returned when `Gather { fallback_cmd_prefix: Some(..) }`
+/// is fulfilled after native completion yielded zero candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackSymbol {
+    pub name: String,
+    pub kind: String,
+}
+
+/// Finite six Engine instructions (Structure III / PR #196).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineInstruction {
+    Draw {
+        tty_bytes: Vec<u8>,
+        metadata: String,
+    },
+    Clear,
+    Nothing,
+    UseNative,
+    Gather {
+        seq: u64,
+        fallback_cmd_prefix: Option<String>,
+    },
+    Edit {
+        span: EditSpan,
+        encoding: OffsetEncoding,
+        payload: InsertionPayload,
+        chain: bool,
+        execute: bool,
+    },
+}
+
+impl std::str::FromStr for CommandPosition {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_wire(s).ok_or_else(|| format!("invalid command_position: {s}"))
+    }
+}
+
+impl std::str::FromStr for QuoteState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_wire(s).ok_or_else(|| format!("invalid quote_state: {s}"))
+    }
+}
+
+impl std::str::FromStr for TokenTopology {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_wire(s).ok_or_else(|| format!("invalid token_topology: {s}"))
+    }
+}
+
+impl std::str::FromStr for ContextSupport {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_wire(s).ok_or_else(|| format!("invalid context_support: {s}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offset_encoding_converts_ascii_cjk_and_surrogate_emoji_correctly() {
+        // "echo 🦀日本 "
+        // bytes:  "echo " (5) + "🦀" (4 -> 9) + "日" (3 -> 12) + "本" (3 -> 15) + " " (1 -> 16)
+        // scalar: 5 + 1 (6) + 1 (7) + 1 (8) + 1 (9)
+        // utf16:  5 + 2 (7) + 1 (8) + 1 (9) + 1 (10)
+        let buf = "echo 🦀日本 ";
+
+        let utf8 = OffsetEncoding::Utf8Bytes
+            .normalize_span(buf, 5, 15)
+            .unwrap();
+        let scalar = OffsetEncoding::UnicodeScalars
+            .normalize_span(buf, 5, 8)
+            .unwrap();
+        let utf16 = OffsetEncoding::Utf16CodeUnits
+            .normalize_span(buf, 5, 9)
+            .unwrap();
+
+        assert_eq!(utf8, EditSpan { start: 5, end: 15 });
+        assert_eq!(scalar, utf8);
+        assert_eq!(utf16, utf8);
+        assert_eq!(utf8.slice(buf), Some("🦀日本"));
+
+        assert_eq!(
+            OffsetEncoding::Utf8Bytes
+                .denormalize_span(buf, utf8)
+                .unwrap(),
+            (5, 15)
+        );
+        assert_eq!(
+            OffsetEncoding::UnicodeScalars
+                .denormalize_span(buf, utf8)
+                .unwrap(),
+            (5, 8)
+        );
+        assert_eq!(
+            OffsetEncoding::Utf16CodeUnits
+                .denormalize_span(buf, utf8)
+                .unwrap(),
+            (5, 9)
+        );
+    }
+
+    #[test]
+    fn offset_encoding_rejects_inverted_out_of_bounds_and_mid_character_spans() {
+        let buf = "a🦀b";
+        // Inverted
+        assert!(matches!(
+            OffsetEncoding::Utf8Bytes.normalize_span(buf, 5, 1),
+            Err(SpanError::Inverted { start: 5, end: 1 })
+        ));
+        // Mid UTF-8 char (byte 2 is inside 🦀)
+        assert!(matches!(
+            OffsetEncoding::Utf8Bytes.normalize_span(buf, 2, 5),
+            Err(SpanError::NotCharBoundary { offset: 2 })
+        ));
+        // Mid UTF-16 surrogate pair (unit 2 splits 🦀 which occupies units 1..3)
+        assert!(matches!(
+            OffsetEncoding::Utf16CodeUnits.normalize_span(buf, 1, 2),
+            Err(SpanError::SurrogateBoundary { offset: 2 })
+        ));
+        // Out of bounds
+        assert!(matches!(
+            OffsetEncoding::UnicodeScalars.normalize_span(buf, 0, 4),
+            Err(SpanError::OutOfBounds {
+                offset: 4,
+                limit: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn lexical_facts_rejects_cursor_outside_word_span() {
+        let err = LexicalFacts::from_encoded(
+            "git status".into(),
+            2,
+            OffsetEncoding::Utf8Bytes,
+            4,
+            10,
+            CommandPosition::Argument,
+            Some("git".into()),
+            QuoteState::Unquoted,
+            TokenTopology::BareWord,
+            ContextSupport::Verified,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SpanError::OutOfBounds { .. }));
+    }
+
+    #[test]
+    fn offset_encoding_round_trips_for_arbitrary_valid_char_boundaries() {
+        bolero::check!().with_type::<String>().for_each(|s| {
+            for (byte_idx, _) in s.char_indices().chain(std::iter::once((s.len(), '\0'))) {
+                for enc in [
+                    OffsetEncoding::Utf8Bytes,
+                    OffsetEncoding::UnicodeScalars,
+                    OffsetEncoding::Utf16CodeUnits,
+                ] {
+                    let encoded = enc.from_utf8_byte_offset(s, byte_idx).unwrap();
+                    let decoded = enc.to_utf8_byte_offset(s, encoded).unwrap();
+                    assert_eq!(decoded, byte_idx);
+                }
+            }
+        });
+    }
+}
