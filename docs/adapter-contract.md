@@ -147,47 +147,63 @@ path keeps behavior, not speed.
 
 ## Not yet specified
 
-The contract says who decides. It does not yet give numbers or rules for:
+The contract says who decides. The staged dialogue extension (`dialogue=1`,
+described in [`design/adr-staged-dialogue-engine.md`](design/adr-staged-dialogue-engine.md))
+implements bounded memory quotas, per-session cache isolation, bounded worker
+offloading, `PendingGather` TTL/sequence/Rule 8.2 enforcement, and
+`CancelToken` vs `SeqGuard` separation on the `ask`/`supply`/`cancel`/`session-close`
+verbs. Remaining items not yet pinned to numeric SLOs or still open on legacy paths:
 
 - **Latency.** No target for key-to-popup time, such as a 95th or 99th
   percentile. The round-trip budget above bounds the count, not the duration.
-- **Memory.** The daemon keeps 8 candidate sets, 16 popups and 128 abbreviation
-  sessions, each set at most 1 MiB. There is no stated total and no per-shell
-  share.
-- **Cancellation.** What happens to a request, or a slow gather, once the
-  snapshot has moved on. Rule 8 makes a late answer harmless; it does not stop
-  the work.
-- **Isolation between shells.** Several shells share one daemon and one cache.
-  One shell's slow request can delay another's: from a read of the code, the
-  daemon accepts requests on a single thread and collects file candidates
-  there.
-- **Failure.** A daemon restart, a timeout or a reply cut short must leave the
-  edit buffer and pending keys untouched. This is the intent of the current
-  code and is not written as a rule.
+- **Memory.** The `CandidateCache` enforces global entry, per-session entry,
+  and 16 MiB total byte limits, `DirectoryListingCache` enforces 32 directories
+  / 4 MiB, `DialogueManager` bounds 128 sessions, and `WorkerPool` bounds
+  concurrent threads and queue depth. Legacy single-session popup memory limits
+  remain 1 MiB per candidate set.
+- **Cancellation.** On the `dialogue=1` path, `SeqGuard` discards late answers
+  from uninterruptible in-shell native completion while `CancelToken`
+  cooperatively aborts Engine-owned directory enumeration and cancels queued
+  worker jobs.
+- **Isolation between shells.** `CandidateCache` isolates sessions by session
+  ID and per-session quotas, and `DaemonServer::serve` offloads uncached
+  dialogue filesystem enumeration onto a bounded round-robin `WorkerPool` woken
+  via a non-blocking self-pipe. Legacy `render-files` requests still run inline
+  on the event loop.
+- **Failure.** Daemon restart, timeout, `session-close`, or truncated replies
+  discard pending gathers cleanly and leave the edit buffer and pending keys
+  untouched.
 
 ## Checked against a model
 
-Three TLA+ specifications in
+Four TLA+ specifications in
 [`design/adapter-contract-spec`](design/adapter-contract-spec) check parts of
 the rules. `sh docs/design/adapter-contract-spec/check.sh` runs every
 configuration with `tlc` and checks that each one holds, or breaks the property
 named for it; CI runs it when a specification or this page changes. The header
 of each module says what it assumes and what it leaves out. None is tied to the
-Rust or Zsh sources: the first two check the design, and the third a model of
-the redraw hook written by hand from the code.
+Rust or Zsh sources: the first two and the fourth check the design, and the
+third a model of the redraw hook written by hand from the code.
 
 | Specification | What it checks | What follows, within the model |
 |---|---|---|
 | `AdapterContract.tla` | Rule 8: no popup is drawn and no edit applied from candidates that belong to another word, prefix or environment, under every interleaving of typing, other edits, environment changes, slow gathers, Tab and daemon restarts | Each of 8.1, 8.2 and 8.3 is needed, and together they are enough. A change from outside the shell is not covered, as "Not protected" says. A source that wrongly declares its set independent of the prefix breaks reuse |
 | `WireVersions.tla` | Rule 6 where the adapter, the binary on disk and the running daemon are of different versions | A request has to be held to what the daemon named at the moment it is sent; deciding earlier is not enough. Announcing a body part by the verb is needed when a daemon can be older than the adapter believes. Tab is not covered by the handshake (see the rule 6 row for Tab below) |
 | `Asking.tla` | Rule 9 for the automatic popup: whenever the shell waits for a key and none is typed ahead, the screen holds the answer to a request for the current text. Weaker than the rule: the text before the cursor stands for the whole snapshot, and nothing is required where the adapter decides for the engine | Holds, provided Zsh runs the redraw hook after the last key of a burst. The insertion widget the adapter borrows while keys are typed ahead is then not needed for the property; without that, it covers only a burst that ends in an insertion, and only if borrowing it succeeds. The two resize rows below are violations |
+| `StagedDialogue.tla` | `PendingGather` lifecycle, `SeqGuard`, Rule 8.2 `post_snapshot`, missing/duplicate/delayed/reordered `Supply`, daemon restarts, external directory changes, and uninterruptible native gathers | Both `SeqGuard` and `post_snapshot` are necessary; dropping either yields a counterexample, and with both active safety holds even under uninterruptible native gathers |
 
 ## Other shells
 
-The tables under "What the adapter sends" and "What the engine returns" name no
-Zsh syntax. Six throwaway adapters each drove the
-unchanged engine binary through Tab, a selection and the resulting edit in a
-pseudo-terminal, on one Linux machine:
+A `fish` adapter ([`shell/fish/zacrs.fish`](../shell/fish/zacrs.fish))
+exercises the `dialogue=1` daemon contract end-to-end in a real PTY
+(`tests/dialogue_and_fish.rs`), sharing the unchanged Rust Engine for
+abbreviations, filesystem fallback with shell-native quoting, Unicode scalar
+`EditSpan` replacement, command typo rescue via `fallback_cmd`, and native
+completion handoff. Interactive multi-candidate picker navigation is not yet
+wired for `fish`, so multi-candidate `OK` replies fall back cleanly to
+`commandline -f complete` without drawing a static frame.
+
+Earlier prototypes also exercised six shells on the subprocess path only:
 
 | Shell | Word and candidates from | Edit applied by | Gaps found |
 |---|---|---|---|
