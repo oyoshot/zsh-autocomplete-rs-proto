@@ -1,8 +1,10 @@
 use clap::{Args, Parser, Subcommand};
+use serde::Deserialize;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use tempfile::TempPath;
 
@@ -58,13 +60,32 @@ struct MutantsArgs {
     extra_args: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathClass {
+    Allowed,
+    Disallowed,
+    CheckShebang,
+}
+
+#[derive(Deserialize)]
+struct CargoMetadata {
+    workspace_root: PathBuf,
+    target_directory: PathBuf,
+}
+
 fn workspace_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask lives directly under workspace root")
 }
 
-fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
+fn cargo_bin() -> OsString {
+    env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| OsString::from("cargo"))
+}
+
+fn git_output_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -78,12 +99,31 @@ fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    String::from_utf8(output.stdout)
+    Ok(output.stdout)
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
+    let bytes = git_output_bytes(root, args)?;
+    String::from_utf8(bytes)
         .map_err(|e| format!("non-UTF-8 output from git {}: {e}", args.join(" ")))
 }
 
-fn split_nul_paths(output: &str) -> impl Iterator<Item = &str> {
-    output.split('\0').filter(|path| !path.is_empty())
+fn split_nul_bytes(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    output.split(|&b| b == 0).filter(|path| !path.is_empty())
+}
+
+fn raw_git_path(raw: &[u8]) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(OsStr::from_bytes(raw)))
+    }
+    #[cfg(not(unix))]
+    {
+        let s = std::str::from_utf8(raw)
+            .map_err(|e| format!("non-UTF-8 path from git ls-files: {e}"))?;
+        Ok(PathBuf::from(s))
+    }
 }
 
 fn exit_code_byte(code: Option<i32>) -> u8 {
@@ -96,12 +136,49 @@ fn classify_mutants_exit(code: Option<i32>, advisory: bool) -> Result<u8, String
         // cargo-mutants exits 2 for missed mutants and 3 for timeouts.
         Some(2 | 3) if advisory => Ok(0),
         Some(c @ (2 | 3)) => Ok(c as u8),
-        // Exit 4 is baseline test failure; exit 1 or others are CLI/build errors.
+        Some(4) => Err("cargo mutants exited with status 4 (baseline test failure)".to_owned()),
         Some(other) => Err(format!(
-            "cargo mutants exited with status {other} (baseline or build failure)"
+            "cargo mutants exited with status {other} (CLI, configuration, or build failure)"
         )),
         None => Err("cargo mutants terminated by signal".to_owned()),
     }
+}
+
+fn detect_shared_target_dir(
+    root: &Path,
+    target_dir_env: Option<&OsStr>,
+    build_target_dir_env: Option<&OsStr>,
+    cargo_home_override: Option<&Path>,
+) -> Result<bool, String> {
+    if let Some(val) = target_dir_env
+        .filter(|v| !v.is_empty())
+        .or_else(|| build_target_dir_env.filter(|v| !v.is_empty()))
+    {
+        // A relative CARGO_TARGET_DIR resolves inside each cargo-mutants worker
+        // copy and stays isolated; an absolute path is shared across all workers.
+        return Ok(Path::new(val).is_absolute());
+    }
+
+    let mut cmd = Command::new(cargo_bin());
+    cmd.current_dir(root)
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR");
+    if let Some(home) = cargo_home_override {
+        cmd.env("CARGO_HOME", home);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to run cargo metadata: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let meta: CargoMetadata = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("failed to parse cargo metadata: {e}"))?;
+    Ok(!meta.target_directory.starts_with(&meta.workspace_root))
 }
 
 fn resolve_mutants_jobs(
@@ -113,7 +190,7 @@ fn resolve_mutants_jobs(
     }
     if requested.is_some_and(|n| n > 1) {
         return Err(
-            "CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR is set, so running cargo-mutants with --jobs > 1 causes parallel workers to share one target directory and produce false missed mutants; omit --jobs or pass --jobs 1"
+            "a shared Cargo target directory is configured (absolute CARGO_TARGET_DIR/CARGO_BUILD_TARGET_DIR or Cargo [build] target-dir), so running cargo-mutants with --jobs > 1 causes parallel workers to share one target directory and produce false missed mutants; omit --jobs, pass --jobs 1, or set a relative CARGO_TARGET_DIR"
                 .to_owned(),
         );
     }
@@ -121,35 +198,65 @@ fn resolve_mutants_jobs(
     Ok(Some(1))
 }
 
-fn check_script_path(path: &str) -> Option<bool> {
+fn classify_script_path(path: &str) -> PathClass {
     if ALLOWED_SCRIPTS.contains(&path) {
-        return Some(false);
+        return PathClass::Allowed;
     }
     let ext = Path::new(path).extension().and_then(|e| e.to_str());
     match ext {
         Some(e) if e.eq_ignore_ascii_case("zsh") => {
-            let allowed = ALLOWED_ZSH_PREFIXES
+            if ALLOWED_ZSH_PREFIXES
                 .iter()
-                .any(|prefix| path.starts_with(prefix));
-            Some(!allowed)
+                .any(|prefix| path.starts_with(prefix))
+            {
+                PathClass::Allowed
+            } else {
+                PathClass::Disallowed
+            }
         }
         Some(e)
             if ["sh", "py", "bat", "cmd", "ps1"]
                 .iter()
                 .any(|disallowed| e.eq_ignore_ascii_case(disallowed)) =>
         {
-            Some(true)
+            PathClass::Disallowed
         }
-        _ => None,
+        _ => PathClass::CheckShebang,
     }
 }
 
-fn is_disallowed_script(path: &str, head: &[u8]) -> bool {
-    check_script_path(path).unwrap_or_else(|| head.starts_with(b"#!") && !head.starts_with(b"#!["))
+fn has_script_shebang(head: &[u8]) -> bool {
+    head.starts_with(b"#!") && !head.starts_with(b"#![")
+}
+
+fn read_head_bytes(file: &mut File) -> io::Result<([u8; 3], usize)> {
+    let mut head = [0u8; 3];
+    let mut filled = 0;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((head, filled))
 }
 
 fn write_diff_file(root: &Path, base: &str) -> Result<Option<TempPath>, String> {
-    let untracked = git_output(
+    if base.starts_with('-') {
+        return Err(format!(
+            "invalid --base ref `{base}`: ref must not start with '-'"
+        ));
+    }
+    let commit_spec = format!("{base}^{{commit}}");
+    let resolved = git_output(
+        root,
+        &["rev-parse", "--verify", "--end-of-options", &commit_spec],
+    )?;
+    let base_commit = resolved.trim();
+
+    let untracked = git_output_bytes(
         root,
         &[
             "ls-files",
@@ -160,8 +267,9 @@ fn write_diff_file(root: &Path, base: &str) -> Result<Option<TempPath>, String> 
             "src/",
         ],
     )?;
-    let untracked_rs: Vec<&str> = split_nul_paths(&untracked)
-        .filter(|path| path.ends_with(".rs"))
+    let untracked_rs: Vec<String> = split_nul_bytes(&untracked)
+        .filter(|path| path.ends_with(b".rs"))
+        .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect();
     if !untracked_rs.is_empty() {
         return Err(format!(
@@ -183,7 +291,7 @@ fn write_diff_file(root: &Path, base: &str) -> Result<Option<TempPath>, String> 
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--merge-base",
-            base,
+            base_commit,
             "--",
             "src/",
         ],
@@ -204,7 +312,7 @@ fn write_diff_file(root: &Path, base: &str) -> Result<Option<TempPath>, String> 
 
 fn run_coverage(root: &Path, args: &CoverageArgs) -> Result<ExitCode, String> {
     let min_lines = args.min_lines.to_string();
-    let mut cmd = Command::new("cargo");
+    let mut cmd = Command::new(cargo_bin());
     cmd.current_dir(root)
         .args(["llvm-cov", "-p", "zsh-autocomplete-rs"]);
     if !args.all_tests {
@@ -218,12 +326,22 @@ fn run_coverage(root: &Path, args: &CoverageArgs) -> Result<ExitCode, String> {
 }
 
 fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
-    let has_shared_target_dir = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
-        .iter()
-        .any(|var| env::var_os(var).is_some_and(|v| !v.is_empty()));
+    let target_dir_env = env::var_os("CARGO_TARGET_DIR");
+    let build_target_dir_env = env::var_os("CARGO_BUILD_TARGET_DIR");
+    let has_shared_target_dir = detect_shared_target_dir(
+        root,
+        target_dir_env.as_deref(),
+        build_target_dir_env.as_deref(),
+        None,
+    )?;
     let effective_jobs = resolve_mutants_jobs(args.jobs, has_shared_target_dir)?;
+    if has_shared_target_dir && args.jobs.is_none() {
+        eprintln!(
+            "note: shared Cargo target directory detected; pinning cargo-mutants to --jobs 1"
+        );
+    }
 
-    let mut cmd = Command::new("cargo");
+    let mut cmd = Command::new(cargo_bin());
     cmd.current_dir(root)
         .args(["mutants", "-p", "zsh-autocomplete-rs"]);
 
@@ -251,39 +369,39 @@ fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
 }
 
 fn run_check_scripts(root: &Path) -> Result<ExitCode, String> {
-    let tracked = git_output(root, &["ls-files", "-z"])?;
+    let tracked = git_output_bytes(root, &["ls-files", "-z"])?;
     let mut violations = Vec::new();
-    for rel in split_nul_paths(&tracked) {
-        if let Some(disallowed) = check_script_path(rel) {
-            if disallowed {
-                violations.push(rel.to_owned());
+    for raw in split_nul_bytes(&tracked) {
+        let display = String::from_utf8_lossy(raw);
+        match classify_script_path(&display) {
+            PathClass::Allowed => continue,
+            PathClass::Disallowed => {
+                violations.push(display.into_owned());
+                continue;
             }
-            continue;
+            PathClass::CheckShebang => {}
         }
-        let full = root.join(rel);
+        let rel = raw_git_path(raw)?;
+        let full = root.join(&rel);
         let meta = match fs::symlink_metadata(&full) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(format!("failed to stat {rel}: {err}")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("failed to stat {display}: {err}")),
         };
         if !meta.is_file() {
             continue;
         }
-        let mut head = [0u8; 3];
-        let mut file = File::open(&full).map_err(|err| format!("failed to open {rel}: {err}"))?;
-        let n = file
-            .read(&mut head)
-            .map_err(|err| format!("failed to read {rel}: {err}"))?;
-        if is_disallowed_script(rel, &head[..n]) {
-            violations.push(rel.to_owned());
+        let mut file =
+            File::open(&full).map_err(|err| format!("failed to open {display}: {err}"))?;
+        let (head, n) =
+            read_head_bytes(&mut file).map_err(|err| format!("failed to read {display}: {err}"))?;
+        if has_script_shebang(&head[..n]) {
+            violations.push(display.into_owned());
         }
     }
 
     if violations.is_empty() {
-        println!(
-            "Script allowlist check: OK ({} allowed script(s))",
-            ALLOWED_SCRIPTS.len()
-        );
+        println!("Script allowlist check: OK");
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -320,6 +438,17 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    fn init_git_repo(root: &Path) {
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test"][..],
+            &["config", "commit.gpgsign", "false"][..],
+        ] {
+            git_output(root, args).unwrap();
+        }
+    }
+
     #[test]
     fn classifies_cargo_mutants_exit_codes() {
         assert_eq!(classify_mutants_exit(Some(0), false), Ok(0));
@@ -327,8 +456,10 @@ mod tests {
         assert_eq!(classify_mutants_exit(Some(3), false), Ok(3));
         assert_eq!(classify_mutants_exit(Some(2), true), Ok(0));
         assert_eq!(classify_mutants_exit(Some(3), true), Ok(0));
-        assert!(classify_mutants_exit(Some(4), true).is_err());
-        assert!(classify_mutants_exit(Some(1), true).is_err());
+        let baseline_err = classify_mutants_exit(Some(4), true).unwrap_err();
+        assert!(baseline_err.contains("baseline"), "{baseline_err}");
+        let cli_err = classify_mutants_exit(Some(1), true).unwrap_err();
+        assert!(cli_err.contains("CLI"), "{cli_err}");
         let signal_err = classify_mutants_exit(None, false).unwrap_err();
         assert!(signal_err.contains("signal"), "{signal_err}");
     }
@@ -343,7 +474,32 @@ mod tests {
     }
 
     #[test]
-    fn pins_single_worker_or_rejects_parallel_when_target_dir_is_shared() {
+    fn detects_shared_target_dir_across_env_and_cargo_config() {
+        let root = workspace_root();
+        let abs = root.join("external-target");
+
+        // Relative env target-dir stays isolated per cargo-mutants worker copy.
+        assert!(!detect_shared_target_dir(root, Some(OsStr::new("target")), None, None).unwrap());
+        assert!(!detect_shared_target_dir(root, None, Some(OsStr::new("target")), None).unwrap());
+        // Absolute env target-dir is shared across workers.
+        assert!(detect_shared_target_dir(root, Some(abs.as_os_str()), None, None).unwrap());
+        assert!(detect_shared_target_dir(root, None, Some(abs.as_os_str()), None).unwrap());
+
+        // With env unset, inspect Cargo's effective configuration via CARGO_HOME.
+        let clean_home = tempfile::tempdir().unwrap();
+        assert!(!detect_shared_target_dir(root, None, None, Some(clean_home.path())).unwrap());
+
+        let shared_home = tempfile::tempdir().unwrap();
+        let shared_target = shared_home.path().join("shared-target");
+        let escaped = shared_target.to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            shared_home.path().join("config.toml"),
+            format!("[build]\ntarget-dir = \"{escaped}\"\n"),
+        )
+        .unwrap();
+        assert!(detect_shared_target_dir(root, None, None, Some(shared_home.path())).unwrap());
+
+        // Job guard pairs with sharing detection.
         assert_eq!(resolve_mutants_jobs(None, true), Ok(Some(1)));
         assert_eq!(resolve_mutants_jobs(Some(1), true), Ok(Some(1)));
         assert!(resolve_mutants_jobs(Some(2), true).is_err());
@@ -352,33 +508,128 @@ mod tests {
     }
 
     #[test]
-    fn script_allowlist_scopes_zsh_and_checks_shebangs_on_rust_and_unicode_paths() {
-        assert!(!is_disallowed_script("dev/shell", b"#!/"));
-        assert!(!is_disallowed_script("dev/entrypoint.sh", b"#!/"));
-        assert!(!is_disallowed_script("shell/tests/run.sh", b"#!/"));
-        assert!(!is_disallowed_script(
-            "docs/design/adapter-contract-spec/check.sh",
-            b"#!/",
-        ));
-        assert!(!is_disallowed_script("shell/tests/foo.zsh", b"#!/"));
-        assert!(!is_disallowed_script("tests/support/helper.zsh", b""));
-        assert!(!is_disallowed_script("benches/zle/startup.zsh", b""));
-        assert!(!is_disallowed_script("benches/helpers/mod.rs", b"#!["));
+    fn classifies_script_paths_and_shebangs() {
+        assert_eq!(classify_script_path("dev/shell"), PathClass::Allowed);
+        assert_eq!(
+            classify_script_path("dev/entrypoint.sh"),
+            PathClass::Allowed
+        );
+        assert_eq!(
+            classify_script_path("shell/tests/run.sh"),
+            PathClass::Allowed
+        );
+        assert_eq!(
+            classify_script_path("docs/design/adapter-contract-spec/check.sh"),
+            PathClass::Allowed
+        );
+        assert_eq!(
+            classify_script_path("shell/tests/foo.zsh"),
+            PathClass::Allowed
+        );
+        assert_eq!(
+            classify_script_path("tests/support/helper.zsh"),
+            PathClass::Allowed
+        );
+        assert_eq!(
+            classify_script_path("benches/zle/startup.zsh"),
+            PathClass::Allowed
+        );
 
-        assert!(is_disallowed_script("dev/helper.zsh", b""));
-        assert!(is_disallowed_script("scripts/rust_script.rs", b"#!/"));
-        assert!(is_disallowed_script("dev/quality-gate", b"#!/"));
-        assert!(is_disallowed_script("dev/helper.sh", b""));
-        assert!(is_disallowed_script("scripts/テスト.sh", b""));
-        assert!(is_disallowed_script(" leading-space.py", b""));
-        assert!(is_disallowed_script("scripts/setup.ps1", b""));
-        assert!(is_disallowed_script("scripts/BUILD.BAT", b""));
-        assert!(is_disallowed_script("scripts/run.cmd", b""));
+        assert_eq!(
+            classify_script_path("dev/helper.zsh"),
+            PathClass::Disallowed
+        );
+        assert_eq!(classify_script_path("dev/helper.sh"), PathClass::Disallowed);
+        assert_eq!(
+            classify_script_path("scripts/テスト.sh"),
+            PathClass::Disallowed
+        );
+        assert_eq!(
+            classify_script_path(" leading-space.py"),
+            PathClass::Disallowed
+        );
+        assert_eq!(
+            classify_script_path("scripts/setup.ps1"),
+            PathClass::Disallowed
+        );
+        assert_eq!(
+            classify_script_path("scripts/BUILD.BAT"),
+            PathClass::Disallowed
+        );
+        assert_eq!(
+            classify_script_path("scripts/run.cmd"),
+            PathClass::Disallowed
+        );
+
+        assert_eq!(
+            classify_script_path("benches/helpers/mod.rs"),
+            PathClass::CheckShebang
+        );
+        assert_eq!(
+            classify_script_path("dev/quality-gate"),
+            PathClass::CheckShebang
+        );
+
+        assert!(has_script_shebang(b"#!/"));
+        assert!(!has_script_shebang(b"#!["));
+        assert!(!has_script_shebang(b"fn "));
     }
 
     #[test]
-    fn nul_path_splitter_preserves_spaces_and_unicode() {
-        let paths: Vec<&str> = split_nul_paths(" leading.rs\0src/日本語.rs\0").collect();
-        assert_eq!(paths, vec![" leading.rs", "src/日本語.rs"]);
+    fn write_diff_file_enforces_untracked_rust_and_ignores_user_diff_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_git_repo(root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        fs::write(root.join("README.md"), "hello\n").unwrap();
+        git_output(root, &["add", "."]).unwrap();
+        git_output(root, &["commit", "-m", "init"]).unwrap();
+
+        // Hostile git diff config must not break --in-diff prefixes.
+        git_output(root, &["config", "diff.noprefix", "true"]).unwrap();
+        git_output(root, &["config", "diff.mnemonicPrefix", "true"]).unwrap();
+
+        // Option-like base ref is rejected.
+        assert!(write_diff_file(root, "--output=evil").is_err());
+
+        // Changes outside src/ yield None.
+        fs::write(root.join("README.md"), "changed\n").unwrap();
+        assert!(write_diff_file(root, "HEAD").unwrap().is_none());
+
+        // Untracked src/*.rs is rejected until tracked (e.g. git add -N).
+        fs::write(root.join("src/new.rs"), "pub fn g() -> u32 { 2 }\n").unwrap();
+        let err = write_diff_file(root, "HEAD").unwrap_err();
+        assert!(err.contains("src/new.rs"), "{err}");
+
+        git_output(root, &["add", "-N", "src/new.rs"]).unwrap();
+        let diff_path = write_diff_file(root, "HEAD").unwrap().unwrap();
+        let diff_text = fs::read_to_string(&diff_path).unwrap();
+        assert!(diff_text.contains("+++ b/src/new.rs"), "{diff_text}");
+    }
+
+    #[test]
+    fn run_check_scripts_catches_violations_and_tolerates_attributes_and_deleted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_git_repo(root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("dev")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "#![allow(dead_code)]\npub fn f() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("dev/shell"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(root.join("deleted.txt"), "gone\n").unwrap();
+        git_output(root, &["add", "."]).unwrap();
+        fs::remove_file(root.join("deleted.txt")).unwrap();
+
+        assert_eq!(run_check_scripts(root).unwrap(), ExitCode::SUCCESS);
+
+        // Extensionless shebang script fails the check.
+        fs::write(root.join("dev/rogue"), "#!/usr/bin/env bash\n").unwrap();
+        git_output(root, &["add", "dev/rogue"]).unwrap();
+        assert_eq!(run_check_scripts(root).unwrap(), ExitCode::FAILURE);
     }
 }

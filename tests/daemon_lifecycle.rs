@@ -86,25 +86,24 @@ impl Fixture {
     }
 
     fn shell(&self, binary: &std::path::Path, script: &str) {
-        let output = support::preserve_coverage_env(
-            Command::new("zsh")
-                .args(["-dfi", "-c", script])
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env("HOME", self.home.path())
-                .env("XDG_CONFIG_HOME", self.home.path().join("config"))
-                .env("XDG_RUNTIME_DIR", self.runtime.path())
-                .env("ZACRS_BIN", binary)
-                .env(
-                    "ZACRS_PLUGIN",
-                    concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/shell/zsh-autocomplete-rs.plugin.zsh"
-                    ),
+        let mut command = Command::new("zsh");
+        command
+            .args(["-dfi", "-c", script])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home.path())
+            .env("XDG_CONFIG_HOME", self.home.path().join("config"))
+            .env("XDG_RUNTIME_DIR", self.runtime.path())
+            .env("ZACRS_BIN", binary)
+            .env(
+                "ZACRS_PLUGIN",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/shell/zsh-autocomplete-rs.plugin.zsh"
                 ),
-        )
-        .output()
-        .unwrap();
+            );
+        support::preserve_coverage_env(&mut command);
+        let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
     }
 }

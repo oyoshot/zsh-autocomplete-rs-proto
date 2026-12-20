@@ -5,5 +5,3 @@ exclude_globs = [
     "src/client.rs",
 ]
 additional_cargo_args = ["--lib"]
-copy_vcs = false
-gitignore = true

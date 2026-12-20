@@ -112,13 +112,15 @@ Check library line coverage (default threshold: 85% via
 cargo xtask coverage
 ```
 
-Pass `--all-tests` to include integration tests (`tests/`). Each integration
-test subprocess forwards `LLVM_PROFILE_FILE` when set so `.profraw` files do
-not land in temporary working directories.
+Pass `--all-tests` when you want a local coverage report that also includes
+integration tests (`tests/`), such as PTY and daemon lifecycle tests not run by
+the CI library coverage gate. Each integration test subprocess forwards
+`LLVM_PROFILE_FILE` when set so `.profraw` files do not land in temporary
+working directories.
 
-Check changed Rust engine files with `cargo mutants --in-diff` (requires zero
-missed mutants and zero timeouts; compares the merge-base with `main` against
-the current working tree):
+Check mutants selected by `cargo mutants --in-diff` (requires zero missed
+mutants and zero timeouts for changed engine hunks; compares the merge-base
+with `main` against the current working tree):
 
 ```sh
 cargo xtask mutants --base main
@@ -129,11 +131,14 @@ Forward extra `cargo-mutants` flags after `--`, for example
 library unit tests (`--lib`) and excludes the OS/TTY/process boundary modules
 (`src/main.rs`, `src/tty.rs`, `src/lifecycle.rs`, and `src/client.rs`), which
 are covered by PTY and ZLE integration tests. `cargo xtask mutants` preserves
-`CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR` (pinning `--jobs 1` when either
-is set and refusing explicit `--jobs > 1`, because parallel workers sharing one
-target directory produce false missed mutants), leaves `mutants.out/` in place
-for inspection, and fails if untracked `.rs` files exist under `src/` so new
-modules are not silently skipped.
+`CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`; when a shared target directory
+is configured (an absolute `CARGO_TARGET_DIR`/`CARGO_BUILD_TARGET_DIR` or a
+Cargo `[build] target-dir` outside the workspace), it pins `--jobs 1` and
+refuses explicit `--jobs > 1` so parallel workers do not collide on one target
+directory and produce false missed mutants (a relative `CARGO_TARGET_DIR`, such
+as `CARGO_TARGET_DIR=target`, stays isolated per worker copy). It leaves
+`mutants.out/` in place for inspection and, with `--base`, fails if untracked
+`.rs` files exist under `src/` so new modules are not silently skipped.
 
 Check that no unexpected standalone scripts (`.sh`, `.py`, `.ps1`, `.bat`,
 `.cmd`, non-adapter `.zsh`, or shebang files) were added:
@@ -143,9 +148,10 @@ cargo xtask check-scripts
 ```
 
 The nightly workflow (`.github/workflows/mutants-nightly.yml`) runs the full
-engine mutation suite across four round-robin shards (`0/4` through `3/4`) in
+engine mutation suite across eight round-robin shards (`0/8` through `7/8`) in
 `--advisory` mode so baseline and build errors fail the job while missed and
-timed-out mutants are summarized in the workflow step summary.
+timed-out mutants are summarized in the workflow step summary and uploaded as
+artifacts.
 
 ### Proof harnesses
 

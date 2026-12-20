@@ -14,32 +14,46 @@ concurrency:
 
 jobs:
   mutants-full:
-    name: Mutation Test (Shard ${{ matrix.shard }}/4)
+    name: Mutation Test (Shard ${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # Save from main shard 0 only so parallel shards do not race on the same
+      # cache key and manual branch dispatches do not evict main's cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-mutants-nightly
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 0 }}
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants
       - name: Run engine mutation test shard
-        run: cargo xtask mutants --jobs 2 --advisory -- --shard "${{ matrix.shard }}/4" --sharding round-robin
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: cargo xtask mutants --jobs 2 --advisory -- --shard "$SHARD/8" --sharding round-robin
       - name: Summarize shard results
         if: always() && hashFiles('mutants.out/caught.txt') != ''
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
+          count_lines() {
+            if [ -f "$1" ]; then
+              wc -l < "$1"
+            else
+              printf '0\n'
+            fi
+          }
           {
-            printf '### Mutation Test Shard %s/4\n\n' "${{ matrix.shard }}"
-            printf -- '- Caught: %s\n' "$(wc -l < mutants.out/caught.txt)"
-            printf -- '- Missed: %s\n' "$(wc -l < mutants.out/missed.txt)"
-            printf -- '- Timeout: %s\n' "$(wc -l < mutants.out/timeout.txt)"
-            printf -- '- Unviable: %s\n\n' "$(wc -l < mutants.out/unviable.txt)"
+            printf '### Mutation Test Shard %s/8\n\n' "$SHARD"
+            printf -- '- Caught: %s\n' "$(count_lines mutants.out/caught.txt)"
+            printf -- '- Missed: %s\n' "$(count_lines mutants.out/missed.txt)"
+            printf -- '- Timeout: %s\n' "$(count_lines mutants.out/timeout.txt)"
+            printf -- '- Unviable: %s\n\n' "$(count_lines mutants.out/unviable.txt)"
             if [ -s mutants.out/missed.txt ]; then
               printf '#### Missed mutants\n```\n'
               cat mutants.out/missed.txt
@@ -51,3 +65,10 @@ jobs:
               printf '```\n'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload shard report
+        if: always() && hashFiles('mutants.out/**') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants.out/
+          retention-days: 14

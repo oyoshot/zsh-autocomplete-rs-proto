@@ -115,7 +115,8 @@ jobs:
       - name: Install Zsh
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y zsh
-      - run: cargo test
+      - run: cargo test --workspace
+      - run: cargo xtask check-scripts
       - name: Smoke-test ZLE benchmark
         run: |
           cargo build --bin zsh-autocomplete-rs
@@ -137,10 +138,6 @@ jobs:
         with:
           shared-key: ci-coverage
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test xtask and check script allowlist
-        run: |
-          cargo test -p xtask
-          cargo xtask check-scripts
       - name: Install cargo-llvm-cov
         run: cargo install --locked cargo-llvm-cov
       - name: Check library line coverage (>= 85%)
@@ -148,25 +145,41 @@ jobs:
 
   mutants:
     name: Mutation Test (Diff)
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 0
+      - name: Check for src/ changes
+        id: diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if git diff --quiet --merge-base "origin/$BASE_REF" -- src/; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Mutation test (merge-base with origin/$BASE_REF): N/A (no changes under src/)"
+          else
+            status=$?
+            if [ "$status" -eq 1 ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              exit "$status"
+            fi
+          fi
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        if: github.event_name == 'pull_request'
+        if: steps.diff.outputs.changed == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.event_name == 'pull_request'
+        if: steps.diff.outputs.changed == 'true'
         with:
           shared-key: ci-build
           save-if: false
       - name: Install cargo-mutants
-        if: github.event_name == 'pull_request'
+        if: steps.diff.outputs.changed == 'true'
         run: cargo install --locked cargo-mutants
       - name: Check diff mutation gate (PR)
-        if: github.event_name == 'pull_request'
+        if: steps.diff.outputs.changed == 'true'
         env:
           BASE_REF: ${{ github.base_ref }}
         run: cargo xtask mutants --base "origin/$BASE_REF" --jobs 2
