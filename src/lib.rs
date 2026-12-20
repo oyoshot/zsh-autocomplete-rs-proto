@@ -1,5 +1,6 @@
 pub mod abbreviation;
 pub mod app;
+pub mod cache;
 pub mod candidate;
 pub mod cli;
 pub mod client;
