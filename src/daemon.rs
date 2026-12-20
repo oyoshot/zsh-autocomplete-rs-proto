@@ -5,20 +5,30 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::app::{App, CompletionSet};
+use crate::cache::{
+    ActivePopupCache, ActivePopupEntry, CandidateCache, CandidateCacheEntry, ReuseScope,
+};
 use crate::candidate::Candidate;
 use crate::config::{Config, ConfigReloader, KeyBindings, SuffixConfig, Theme, config_path};
-use crate::fuzzy::{FuzzyMatcher, OvershootQuery};
-use crate::handoff::compute_reuse_token;
+use crate::filesystem::{CollectionError, DirectoryListing, DirectoryListingCache};
+use crate::fuzzy::FuzzyMatcher;
+use crate::handoff::stable_hash_text;
 use crate::input::{self, Action};
 use crate::protocol::{
-    self, Request, Response, TextClearRequest, TextCompleteRequest, TextCompleteResult,
-    TextFrameHeader, TextRenderRequest, TextRequest, TextSessionRequest,
+    self, Request, Response, TextAskRequest, TextClearRequest, TextCompleteRequest,
+    TextCompleteResult, TextFrameHeader, TextRenderRequest, TextRequest, TextSessionRequest,
+    TextSupplyRequest,
+};
+use crate::resolve::{
+    AskInput, DialogueManager, EngineContext, EngineInstruction, PreparedSupply, SupplyInput,
+    SupplyPrep, finish_supply, handle_ask, prepare_supply, render_popup_frame,
 };
 use crate::ui;
+use crate::worker::{CancelToken, SubmitError, WakeNotifier, WakePipe, WorkerPool};
 use tracing::{debug, error, info, info_span, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -200,7 +210,8 @@ struct CompleteParams {
 /// A larger set gets no popup and Tab is left to the shell's own completion,
 /// so a popup that is drawn can always be selected from.
 pub const MAX_CANDIDATE_BYTES: usize = 1_048_576;
-const CANDIDATE_CACHE_MAX_ENTRIES: usize = 8;
+#[cfg(test)]
+const CANDIDATE_CACHE_MAX_ENTRIES: usize = crate::cache::DEFAULT_CACHE_MAX_ENTRIES_PER_SESSION;
 const ACTIVE_POPUP_MAX_ENTRIES: usize = 16;
 
 const MAX_HEADER_BYTES: usize = 128 * 1024;
@@ -212,6 +223,7 @@ const MAX_FS_FIELD_BYTES: usize = 65_536;
 const MAX_OVERSIZED_DRAIN_BYTES: usize = 16 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING_CONNS: usize = 128;
+const MAX_COMPLETE_WORKERS: usize = 16;
 const MAX_ACCEPTS_PER_POLL: usize = 32;
 const REUSABLE_BUF_CAP: usize = 8_192;
 const REUSABLE_BUF_MAX_RETAIN: usize = 131_072;
@@ -237,9 +249,24 @@ enum FrameStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FieldKind {
-    Snapshot { filesystem_next: bool },
-    Filesystem { field_index: u8, relative_cwd: bool },
-    Abbreviation { total_bytes: usize },
+    Snapshot {
+        filesystem_next: bool,
+    },
+    Filesystem {
+        field_index: u8,
+        relative_cwd: bool,
+    },
+    Abbreviation {
+        total_bytes: usize,
+    },
+    /// Length-framed `Snapshot` followed by `next_fields` UTF-8 dialogue fields
+    /// (for `ask` and `supply`).
+    DialogueSnapshot {
+        next_fields: usize,
+    },
+    DialogueUtf8 {
+        total_bytes: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,11 +369,47 @@ impl RequestFramer {
                             req @ (TextRequest::Ping
                             | TextRequest::ShellPing
                             | TextRequest::Clear(_)
+                            | TextRequest::Cancel { .. }
+                            | TextRequest::SessionClose { .. }
                             | TextRequest::Shutdown),
                         ) => {
                             self.parsed_header = Some((req, header_end));
                             return FrameStatus::Complete {
                                 request_end: header_end,
+                            };
+                        }
+                        Some(req @ TextRequest::Ask(_)) => {
+                            self.parsed_header = Some((req, header_end));
+                            self.state = FramerState::Fields {
+                                kind: FieldKind::DialogueSnapshot {
+                                    next_fields: protocol::LEXICAL_FIELDS,
+                                },
+                                pos: header_end,
+                                remaining: protocol::Snapshot::FIELDS,
+                                awaiting_end: None,
+                            };
+                        }
+                        Some(
+                            req @ TextRequest::Supply(TextSupplyRequest {
+                                cand_count,
+                                fallback_count,
+                                ..
+                            }),
+                        ) => {
+                            let Some(next_fields) = cand_count
+                                .checked_mul(protocol::WIRE_CANDIDATE_FIELDS)
+                                .and_then(|c| {
+                                    fallback_count.checked_mul(2).and_then(|f| c.checked_add(f))
+                                })
+                            else {
+                                return FrameStatus::Malformed(MalformedKind::Header);
+                            };
+                            self.parsed_header = Some((req, header_end));
+                            self.state = FramerState::Fields {
+                                kind: FieldKind::DialogueSnapshot { next_fields },
+                                pos: header_end,
+                                remaining: protocol::Snapshot::FIELDS,
+                                awaiting_end: None,
                             };
                         }
                         Some(req @ TextRequest::Abbreviation { fields, .. }) => {
@@ -423,7 +486,8 @@ impl RequestFramer {
                                 let line_bytes = &buf[*pos..*pos + rel];
                                 let len_line_end = *pos + line_len;
                                 let size = match *kind {
-                                    FieldKind::Snapshot { .. } => {
+                                    FieldKind::Snapshot { .. }
+                                    | FieldKind::DialogueSnapshot { .. } => {
                                         let valid = !line_bytes.is_empty()
                                             && line_bytes.iter().all(u8::is_ascii_digit)
                                             && (line_bytes.len() == 1 || line_bytes[0] != b'0');
@@ -432,6 +496,28 @@ impl RequestFramer {
                                             .flatten()
                                             .and_then(|s| s.parse::<usize>().ok())
                                             .filter(|&n| n <= MAX_SNAPSHOT_FIELD_BYTES)
+                                    }
+                                    FieldKind::DialogueUtf8 {
+                                        ref mut total_bytes,
+                                    } => {
+                                        let valid = !line_bytes.is_empty()
+                                            && line_bytes.iter().all(u8::is_ascii_digit)
+                                            && (line_bytes.len() == 1 || line_bytes[0] != b'0');
+                                        let Some(size) = valid
+                                            .then(|| std::str::from_utf8(line_bytes).ok())
+                                            .flatten()
+                                            .and_then(|s| s.parse::<usize>().ok())
+                                        else {
+                                            return FrameStatus::Malformed(MalformedKind::Body);
+                                        };
+                                        let Some(new_total) = total_bytes
+                                            .checked_add(size)
+                                            .filter(|&n| n <= protocol::MAX_DIALOGUE_BODY_BYTES)
+                                        else {
+                                            return FrameStatus::Malformed(MalformedKind::Body);
+                                        };
+                                        *total_bytes = new_total;
+                                        Some(size)
                                     }
                                     FieldKind::Filesystem { .. } => std::str::from_utf8(line_bytes)
                                         .ok()
@@ -478,7 +564,7 @@ impl RequestFramer {
                         }
                         let payload = &buf[*pos..field_end - 1];
                         match *kind {
-                            FieldKind::Snapshot { .. } => {}
+                            FieldKind::Snapshot { .. } | FieldKind::DialogueSnapshot { .. } => {}
                             FieldKind::Filesystem {
                                 ref mut field_index,
                                 ref mut relative_cwd,
@@ -491,7 +577,7 @@ impl RequestFramer {
                                 }
                                 *field_index += 1;
                             }
-                            FieldKind::Abbreviation { .. } => {
+                            FieldKind::Abbreviation { .. } | FieldKind::DialogueUtf8 { .. } => {
                                 if std::str::from_utf8(payload).is_err() {
                                     return FrameStatus::Malformed(MalformedKind::Body);
                                 }
@@ -503,9 +589,22 @@ impl RequestFramer {
                     }
                     let next_pos = *pos;
                     match *kind {
-                        FieldKind::Abbreviation { .. } => {
+                        FieldKind::Abbreviation { .. } | FieldKind::DialogueUtf8 { .. } => {
                             return FrameStatus::Complete {
                                 request_end: next_pos,
+                            };
+                        }
+                        FieldKind::DialogueSnapshot { next_fields } => {
+                            if next_fields == 0 {
+                                return FrameStatus::Complete {
+                                    request_end: next_pos,
+                                };
+                            }
+                            self.state = FramerState::Fields {
+                                kind: FieldKind::DialogueUtf8 { total_bytes: 0 },
+                                pos: next_pos,
+                                remaining: next_fields,
+                                awaiting_end: None,
                             };
                         }
                         FieldKind::Snapshot {
@@ -852,37 +951,137 @@ impl PendingConn {
     }
 }
 
-#[derive(Clone)]
-struct CandidateCacheEntry {
-    filesystem: Arc<[Candidate]>,
-    source_prefix: String,
-    tsv: String,
+struct AsyncSupplyResult {
+    job_id: u64,
+    listing: Result<Option<DirectoryListing>, CollectionError>,
 }
 
-#[derive(Clone)]
-struct ActivePopupEntry {
-    filesystem: Arc<[Candidate]>,
-    prefix: String,
-    tsv: String,
+/// Guarantees that every submitted async job notifies the daemon event loop
+/// even if the `WorkerPool` drops the closure on cancellation, superseding,
+/// or a worker panic.
+struct NotifyOnDrop {
+    tx: Option<mpsc::Sender<AsyncSupplyResult>>,
+    wake: WakeNotifier,
+    job_id: u64,
+}
+
+impl NotifyOnDrop {
+    fn finish(mut self, listing: Result<Option<DirectoryListing>, CollectionError>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(AsyncSupplyResult {
+                job_id: self.job_id,
+                listing,
+            });
+            self.wake.notify();
+        }
+    }
+}
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(AsyncSupplyResult {
+                job_id: self.job_id,
+                listing: Err(CollectionError::Cancelled),
+            });
+            self.wake.notify();
+        }
+    }
+}
+
+struct InFlightSupply {
+    stream: UnixStream,
+    prepared: PreparedSupply,
+    dir_path: PathBuf,
+    cancel_token: Arc<CancelToken>,
+    deadline: Instant,
+}
+
+struct AsyncWorkerRuntime {
+    pool: WorkerPool,
+    wake: WakePipe,
+    tx: mpsc::Sender<AsyncSupplyResult>,
+    rx: mpsc::Receiver<AsyncSupplyResult>,
+    next_job_id: u64,
+    in_flight: HashMap<u64, InFlightSupply>,
+}
+
+impl AsyncWorkerRuntime {
+    fn new() -> io::Result<Self> {
+        let wake = WakePipe::new()?;
+        let pool = WorkerPool::try_default_pool()?;
+        let (tx, rx) = mpsc::channel();
+        Ok(Self {
+            pool,
+            wake,
+            tx,
+            rx,
+            next_job_id: 1,
+            in_flight: HashMap::new(),
+        })
+    }
+
+    /// Cancel and immediately wake the event loop for any in-flight offloaded
+    /// supply belonging to `session_id` (optionally bounded by `max_seq`).
+    fn cancel_session_jobs(&self, session_id: &str, max_seq: Option<u64>) {
+        let mut woke = false;
+        for (&job_id, job) in &self.in_flight {
+            if job.prepared.session_id == session_id
+                && max_seq.is_none_or(|limit| job.prepared.pending.seq <= limit)
+            {
+                job.cancel_token.cancel();
+                let _ = self.tx.send(AsyncSupplyResult {
+                    job_id,
+                    listing: Err(CollectionError::Cancelled),
+                });
+                woke = true;
+            }
+        }
+        if woke {
+            self.wake.notifier().notify();
+        }
+    }
+
+    fn shutdown(&mut self) {
+        for (_, job) in self.in_flight.drain() {
+            job.cancel_token.cancel();
+        }
+        self.pool.shutdown();
+    }
+}
+
+fn write_instruction_or_error(
+    mut writer: impl Write,
+    instruction: &EngineInstruction,
+    buffer: Option<&str>,
+) {
+    if let Err(err) = protocol::write_engine_instruction(&mut writer, instruction, buffer) {
+        warn!(error = %err, "failed to encode engine instruction");
+        let _ = writeln!(writer, "ERROR internal encoding error");
+        let _ = writer.flush();
+    }
 }
 
 struct DaemonServer {
     config: Config,
+    config_gen: u64,
     theme: Theme,
     key_bindings: KeyBindings,
     config_reloader: Option<ConfigReloader>,
     socket_path: PathBuf,
     fuzzy: Option<FuzzyMatcher>,
-    /// Candidate-set cache keyed by `context_key` supplied by the shell.
-    /// Each entry also records the prefix used to gather it so cache-only
-    /// reuse can reject lookups that would broaden a compsys-prefiltered set.
-    candidate_cache: HashMap<String, CandidateCacheEntry>,
-    /// Insertion-order tracking for LRU eviction.
-    candidate_cache_order: Vec<String>,
+    /// Pre-parsed `Arc<[Candidate]>` cache with explicit `ReuseScope`, byte
+    /// quotas, and session isolation.
+    candidate_cache: CandidateCache,
+    /// Query-independent directory listing cache with `DirStamp` validation.
+    directory_cache: DirectoryListingCache,
     /// Most recent auto-popup payload per shell session.
-    active_popups: HashMap<String, ActivePopupEntry>,
-    active_popup_order: Vec<String>,
+    active_popups: ActivePopupCache,
     abbreviation_sessions: HashMap<String, crate::abbreviation::EditingSession>,
+    /// Bounded per-session dialogue state (`PendingGather`, `SeqGuard`, `CancelToken`).
+    dialogues: DialogueManager,
+    /// Active async worker pool + self-pipe runtime while `serve()` is running.
+    async_runtime: Option<AsyncWorkerRuntime>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -893,16 +1092,18 @@ impl DaemonServer {
         let key_bindings = config.key_bindings();
         let mut server = Self {
             config,
+            config_gen: 1,
             theme,
             key_bindings,
             config_reloader: config_path().map(ConfigReloader::new),
             socket_path,
             fuzzy: Some(FuzzyMatcher::new()),
-            candidate_cache: HashMap::new(),
-            candidate_cache_order: Vec::new(),
-            active_popups: HashMap::new(),
-            active_popup_order: Vec::new(),
+            candidate_cache: CandidateCache::default(),
+            directory_cache: DirectoryListingCache::default(),
+            active_popups: ActivePopupCache::new(ACTIVE_POPUP_MAX_ENTRIES),
             abbreviation_sessions: HashMap::new(),
+            dialogues: DialogueManager::default(),
+            async_runtime: None,
             workers: Vec::new(),
         };
         server.maybe_reload_config();
@@ -937,16 +1138,18 @@ pub fn run_stdio_complete<R: BufRead, W: Write>(
     let key_bindings = config.key_bindings();
     let mut server = DaemonServer {
         config,
+        config_gen: 1,
         theme,
         key_bindings,
         config_reloader: None,
         socket_path: PathBuf::new(),
         fuzzy: Some(FuzzyMatcher::new()),
-        candidate_cache: HashMap::new(),
-        candidate_cache_order: Vec::new(),
-        active_popups: HashMap::new(),
-        active_popup_order: Vec::new(),
+        candidate_cache: CandidateCache::default(),
+        directory_cache: DirectoryListingCache::default(),
+        active_popups: ActivePopupCache::new(ACTIVE_POPUP_MAX_ENTRIES),
         abbreviation_sessions: HashMap::new(),
+        dialogues: DialogueManager::default(),
+        async_runtime: None,
         workers: Vec::new(),
     };
     let params = CompleteParams {
@@ -964,7 +1167,8 @@ pub fn run_stdio_complete<R: BufRead, W: Write>(
         reuse_popup: false,
         shift_tab_sequence,
     };
-    server.handle_complete(reader, writer, params, tsv);
+    let parsed: Arc<[Candidate]> = Arc::from(Candidate::parse_lines_dedup(tsv));
+    server.handle_complete_parsed(reader, writer, params, &parsed);
 }
 
 pub fn start() -> io::Result<()> {
@@ -1020,74 +1224,85 @@ impl DaemonServer {
     fn invalidate_snapshots(&mut self, context_key: Option<&str>, popup_key: Option<&str>) {
         if let Some(key) = context_key {
             self.candidate_cache.remove(key);
-            self.candidate_cache_order.retain(|k| k != key);
         }
         if let Some(key) = popup_key {
             self.active_popups.remove(key);
-            self.active_popup_order.retain(|k| k != key);
         }
     }
 
-    fn touch_cached_key(&mut self, context_key: &str) {
-        if self.candidate_cache.contains_key(context_key) {
-            self.candidate_cache_order.retain(|k| k != context_key);
-            self.candidate_cache_order.push(context_key.to_string());
-        }
-    }
-
-    fn touch_active_popup_key(&mut self, popup_key: &str) {
-        if self.active_popups.contains_key(popup_key) {
-            self.active_popup_order.retain(|k| k != popup_key);
-            self.active_popup_order.push(popup_key.to_string());
-        }
-    }
-
-    /// Look up a cached TSV payload by `context_key`.
-    /// Returns `Some(tsv)` only when `current_prefix` exactly matches the
-    /// cached `source_prefix`; otherwise the lookup is treated as a miss
-    /// because the cached set may already be narrowed by compsys.
-    fn get_cached_tsv(&mut self, context_key: &str, current_prefix: &str) -> Option<String> {
-        let entry = self.candidate_cache.get(context_key)?.clone();
-        if current_prefix != entry.source_prefix {
-            return None;
-        }
-        self.touch_cached_key(context_key);
-        Some(entry.tsv)
+    /// Look up a cached pre-parsed candidate entry by `context_key`.
+    fn get_cached_entry(
+        &mut self,
+        context_key: &str,
+        session_id: &str,
+        current_prefix: &str,
+    ) -> Option<CandidateCacheEntry> {
+        self.candidate_cache
+            .lookup(context_key, session_id, current_prefix, self.config_gen, 0)
     }
 
     /// Candidates for a fresh gather that returned nothing because the user
-    /// typed past a name (`README.mdx` for `README.md`). Compsys filters by the
-    /// current prefix, so the names exist only in the set cached for a shorter
-    /// prefix in the same context. Only names that the prefix extends are
-    /// returned. The fresh gather confirmed none of them, so callers must not
-    /// apply one without the user choosing it.
-    fn overshoot_rescue_tsv(&self, context_key: &str, current_prefix: &str) -> Option<String> {
-        let entry = self.candidate_cache.get(context_key)?;
-        if entry.source_prefix.len() >= current_prefix.len()
-            || !current_prefix.starts_with(&entry.source_prefix)
-        {
-            return None;
+    /// typed past a name (`README.mdx` for `README.md`). Rescues directly from
+    /// pre-parsed `Arc<[Candidate]>` without reparsing TSV.
+    fn overshoot_rescue_candidates(
+        &self,
+        context_key: &str,
+        session_id: &str,
+        current_prefix: &str,
+    ) -> Arc<[Candidate]> {
+        let rescued =
+            self.candidate_cache
+                .overshoot_rescue(context_key, session_id, current_prefix, 0);
+        if !rescued.is_empty() {
+            debug!(context_key, "overshoot rescue from cached candidates");
         }
-        let overshoot = OvershootQuery::new(current_prefix, false);
-        let tsv = entry
-            .tsv
-            .lines()
-            .filter(|line| {
-                let text = line.split('\t').next().unwrap_or_default();
-                overshoot.score(text).is_some()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if tsv.is_empty() {
-            return None;
-        }
-        debug!(context_key, "overshoot rescue from cached candidates");
-        Some(tsv)
+        Arc::from(rescued)
     }
 
-    /// Store `tsv` in the candidate cache under `context_key`.
-    /// Evicts the oldest entry when `CANDIDATE_CACHE_MAX_ENTRIES` is exceeded.
-    /// Re-inserting an existing key moves it to the most-recent position.
+    /// Store pre-parsed candidates in the candidate cache under `context_key`.
+    #[allow(clippy::too_many_arguments)]
+    fn store_cached_candidates(
+        &mut self,
+        context_key: &str,
+        session_id: String,
+        source_prefix: String,
+        candidates: Arc<[Candidate]>,
+        filesystem: Arc<[Candidate]>,
+        reuse_hash: u64,
+        reuse_scope: ReuseScope,
+    ) {
+        self.candidate_cache.store(
+            context_key,
+            session_id,
+            0,
+            source_prefix,
+            candidates,
+            filesystem,
+            reuse_hash,
+            reuse_scope,
+        );
+    }
+
+    #[cfg(test)]
+    fn get_cached_tsv(&mut self, context_key: &str, current_prefix: &str) -> Option<String> {
+        let entry = self.get_cached_entry(context_key, "", current_prefix)?;
+        let mut out = String::new();
+        for c in entry.candidates.iter() {
+            out.push_str(&c.text);
+            if !c.description.is_empty() || !c.kind.is_empty() {
+                out.push('\t');
+                out.push_str(&c.description);
+                if !c.kind.is_empty() {
+                    out.push('\t');
+                    out.push_str(&c.kind);
+                }
+            }
+            out.push('\n');
+        }
+        Some(out)
+    }
+
+    #[cfg(test)]
     fn store_cached_tsv(
         &mut self,
         context_key: &str,
@@ -1095,32 +1310,36 @@ impl DaemonServer {
         tsv: String,
         filesystem: Arc<[Candidate]>,
     ) {
-        let entry = CandidateCacheEntry {
+        let reuse_hash = stable_hash_text(&tsv);
+        let parsed: Arc<[Candidate]> = Arc::from(Candidate::parse_lines_dedup(&tsv));
+        self.store_cached_candidates(
+            context_key,
+            String::new(),
             source_prefix,
-            tsv,
+            parsed,
             filesystem,
-        };
-        if self.candidate_cache.contains_key(context_key) {
-            self.candidate_cache.insert(context_key.to_string(), entry);
-            self.touch_cached_key(context_key);
-            return;
-        }
-        if self.candidate_cache_order.len() >= CANDIDATE_CACHE_MAX_ENTRIES
-            && let Some(oldest) = self.candidate_cache_order.first().cloned()
-        {
-            self.candidate_cache.remove(&oldest);
-            self.candidate_cache_order.remove(0);
-        }
-        self.candidate_cache_order.push(context_key.to_string());
-        self.candidate_cache.insert(context_key.to_string(), entry);
+            reuse_hash,
+            ReuseScope::ExactSnapshotOnly { external_dir: None },
+        );
     }
 
     fn get_active_popup(&mut self, popup_key: &str) -> Option<ActivePopupEntry> {
-        let entry = self.active_popups.get(popup_key)?.clone();
-        self.touch_active_popup_key(popup_key);
-        Some(entry)
+        self.active_popups.get(popup_key)
     }
 
+    fn store_active_popup_parsed(
+        &mut self,
+        popup_key: &str,
+        prefix: String,
+        candidates: Arc<[Candidate]>,
+        filesystem: Arc<[Candidate]>,
+        reuse_hash: u64,
+    ) {
+        self.active_popups
+            .store(popup_key, prefix, candidates, filesystem, reuse_hash);
+    }
+
+    #[cfg(test)]
     fn store_active_popup(
         &mut self,
         popup_key: &str,
@@ -1128,24 +1347,9 @@ impl DaemonServer {
         tsv: String,
         filesystem: Arc<[Candidate]>,
     ) {
-        let entry = ActivePopupEntry {
-            prefix,
-            tsv,
-            filesystem,
-        };
-        if self.active_popups.contains_key(popup_key) {
-            self.active_popups.insert(popup_key.to_string(), entry);
-            self.touch_active_popup_key(popup_key);
-            return;
-        }
-        if self.active_popup_order.len() >= ACTIVE_POPUP_MAX_ENTRIES
-            && let Some(oldest) = self.active_popup_order.first().cloned()
-        {
-            self.active_popups.remove(&oldest);
-            self.active_popup_order.remove(0);
-        }
-        self.active_popup_order.push(popup_key.to_string());
-        self.active_popups.insert(popup_key.to_string(), entry);
+        let reuse_hash = stable_hash_text(&tsv);
+        let parsed: Arc<[Candidate]> = Arc::from(Candidate::parse_lines_dedup(&tsv));
+        self.store_active_popup_parsed(popup_key, prefix, parsed, filesystem, reuse_hash);
     }
 
     fn maybe_reload_config(&mut self) {
@@ -1157,7 +1361,8 @@ impl DaemonServer {
                 self.theme = config.theme();
                 self.key_bindings = config.key_bindings();
                 self.config = config;
-                info!("reloaded config");
+                self.config_gen = self.config_gen.saturating_add(1);
+                info!(config_gen = self.config_gen, "reloaded config");
             }
             Ok(None) => {}
             Err(error) => warn!(%error, "failed to reload config; keeping previous settings"),
@@ -1246,20 +1451,102 @@ impl DaemonServer {
         }
     }
 
+    fn drain_async_results(
+        &mut self,
+        now: Instant,
+        pending: &mut Vec<PendingConn>,
+        response_buf: &mut Vec<u8>,
+    ) {
+        let mut completed = Vec::new();
+        let mut expired_jobs = Vec::new();
+        if let Some(rt) = self.async_runtime.as_mut() {
+            rt.wake.drain();
+            while let Ok(done) = rt.rx.try_recv() {
+                if let Some(job) = rt.in_flight.remove(&done.job_id) {
+                    completed.push((job, done.listing));
+                }
+            }
+            let expired_ids: Vec<u64> = rt
+                .in_flight
+                .iter()
+                .filter_map(|(&id, job)| (now >= job.deadline).then_some(id))
+                .collect();
+            for id in expired_ids {
+                if let Some(job) = rt.in_flight.remove(&id) {
+                    job.cancel_token.cancel();
+                    expired_jobs.push(job);
+                }
+            }
+        }
+        for job in expired_jobs {
+            let reply: &[u8] = if job.cancel_token.is_cancelled()
+                || !self
+                    .dialogues
+                    .is_seq_current(&job.prepared.session_id, job.prepared.pending.seq)
+            {
+                b"NOTHING\n"
+            } else {
+                b"CLEAR\n"
+            };
+            if let Some(next) = start_write(job.stream, reply, now) {
+                pending.push(next);
+            }
+        }
+        for (job, listing_res) in completed {
+            response_buf.clear();
+            let buffer_for_edit = job.prepared.pending.lexical.buffer.clone();
+            let mut fuzzy = self.fuzzy.take().unwrap_or_default();
+            let instruction = {
+                let mut ctx = EngineContext {
+                    config: &self.config,
+                    config_gen: self.config_gen,
+                    theme: &self.theme,
+                    fuzzy: &mut fuzzy,
+                    cache: &mut self.candidate_cache,
+                    directory_cache: &mut self.directory_cache,
+                    dialogues: &mut self.dialogues,
+                };
+                finish_supply(&mut ctx, job.prepared, Some((job.dir_path, listing_res)))
+            };
+            self.fuzzy = Some(fuzzy);
+            write_instruction_or_error(&mut *response_buf, &instruction, Some(&buffer_for_edit));
+            if let Some(next) = start_write(job.stream, response_buf, now) {
+                pending.push(next);
+            }
+            shrink_reusable_buf(response_buf);
+        }
+    }
+
     fn serve(&mut self, listener: UnixListener) -> io::Result<()> {
         listener.set_nonblocking(true)?;
         let listener_fd = listener.as_raw_fd();
+        self.async_runtime = Some(AsyncWorkerRuntime::new()?);
+        let wake_fd = self
+            .async_runtime
+            .as_ref()
+            .expect("initialized")
+            .wake
+            .read_raw_fd();
 
         let mut read_scratch = vec![0u8; READ_SCRATCH_BYTES];
         let mut response_buf = Vec::with_capacity(REUSABLE_BUF_CAP);
-        let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(1 + MAX_PENDING_CONNS);
+        let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(2 + MAX_PENDING_CONNS);
         let mut pending: Vec<PendingConn> = Vec::new();
         let mut shutting_down = false;
         let mut exit_err: Option<io::Error> = None;
 
         while !shutting_down {
+            let in_flight_count = self
+                .async_runtime
+                .as_ref()
+                .map_or(0, |rt| rt.in_flight.len());
             poll_fds.clear();
-            let accept_enabled = pending.len() < MAX_PENDING_CONNS;
+            poll_fds.push(libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            let accept_enabled = pending.len() + in_flight_count < MAX_PENDING_CONNS;
             if accept_enabled {
                 poll_fds.push(libc::pollfd {
                     fd: listener_fd,
@@ -1267,6 +1554,7 @@ impl DaemonServer {
                     revents: 0,
                 });
             }
+            let polled_pending_len = pending.len();
             for conn in &pending {
                 poll_fds.push(libc::pollfd {
                     fd: conn.fd(),
@@ -1275,13 +1563,19 @@ impl DaemonServer {
                 });
             }
 
-            let timeout_ms = if pending.is_empty() {
+            let in_flight_deadline = self
+                .async_runtime
+                .as_ref()
+                .and_then(|rt| rt.in_flight.values().map(|j| j.deadline).min());
+            let timeout_ms = if pending.is_empty() && in_flight_deadline.is_none() {
                 -1
             } else {
                 let now = Instant::now();
                 let min_remaining = pending
                     .iter()
-                    .map(|c| c.deadline().saturating_duration_since(now))
+                    .map(|c| c.deadline())
+                    .chain(in_flight_deadline)
+                    .map(|d| d.saturating_duration_since(now))
                     .min()
                     .unwrap_or(Duration::ZERO);
                 if min_remaining.is_zero() {
@@ -1308,8 +1602,13 @@ impl DaemonServer {
             }
 
             let now = Instant::now();
-            let pending_fd_offset = usize::from(accept_enabled);
-            for i in (0..pending.len()).rev() {
+            self.dialogues.reap_expired(now);
+
+            // Step polled pending connections FIRST while `poll_fds` indices
+            // still match `pending[0..polled_pending_len]`, then drain async
+            // worker results (which may push new `Writing` entries into `pending`).
+            let pending_fd_offset = 1 + usize::from(accept_enabled);
+            for i in (0..polled_pending_len).rev() {
                 let revents = poll_fds[pending_fd_offset + i].revents;
                 if revents == 0 {
                     if now >= pending[i].deadline() {
@@ -1342,8 +1641,12 @@ impl DaemonServer {
                 break;
             }
 
+            if (poll_fds[0].revents & libc::POLLIN) != 0 || in_flight_deadline.is_some() {
+                self.drain_async_results(now, &mut pending, &mut response_buf);
+            }
+
             if accept_enabled {
-                let listener_revents = poll_fds[0].revents;
+                let listener_revents = poll_fds[1].revents;
                 if (listener_revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
                     warn!(
                         revents = listener_revents,
@@ -1354,7 +1657,14 @@ impl DaemonServer {
                 if (listener_revents & libc::POLLIN) != 0 {
                     let accept_now = Instant::now();
                     let mut accepted = 0;
-                    while accepted < MAX_ACCEPTS_PER_POLL && pending.len() < MAX_PENDING_CONNS {
+                    while accepted < MAX_ACCEPTS_PER_POLL
+                        && pending.len()
+                            + self
+                                .async_runtime
+                                .as_ref()
+                                .map_or(0, |rt| rt.in_flight.len())
+                            < MAX_PENDING_CONNS
+                    {
                         match accept_nonblocking(&listener) {
                             Ok(stream) => {
                                 accepted += 1;
@@ -1394,6 +1704,9 @@ impl DaemonServer {
         }
         drop(listener);
         drop(pending);
+        if let Some(mut rt) = self.async_runtime.take() {
+            rt.shutdown();
+        }
         // Release the listener for the replacement while existing popup sockets
         // finish on this process. Returning from main would terminate their threads.
         for worker in self.workers.drain(..) {
@@ -1929,8 +2242,12 @@ impl DaemonServer {
                     snapshot_cache_key(snapshot.as_ref(), context_key, &prefix, candidates_present);
 
                 let mut file_candidates: Arc<[Candidate]> =
-                    match crate::filesystem::FilesystemQuery::collect_optional(filesystem_query) {
-                        Ok(files) => Arc::from(files),
+                    match crate::filesystem::FilesystemQuery::collect_optional_cached(
+                        filesystem_query.as_ref(),
+                        &mut self.directory_cache,
+                        &|| false,
+                    ) {
+                        Ok(collection) => Arc::from(collection.candidates),
                         Err(_) => {
                             self.invalidate_snapshots(context_key.as_deref(), popup_key.as_deref());
                             let _ = writeln!(writer, "EMPTY");
@@ -1949,9 +2266,10 @@ impl DaemonServer {
                 if tsv_opt.is_none() && candidates_present {
                     let rescued = context_key
                         .as_deref()
-                        .and_then(|key| self.overshoot_rescue_tsv(key, &prefix))
+                        .map(|key| self.overshoot_rescue_candidates(key, "", &prefix))
                         .unwrap_or_default();
-                    let response = self.handle_render(
+                    let reuse_hash = stable_hash_text("");
+                    let response = self.handle_render_parsed(
                         RenderParams {
                             filesystem: file_candidates.clone(),
                             prefix: prefix.clone(),
@@ -1963,7 +2281,8 @@ impl DaemonServer {
                             command_position,
                             command_context: command_context.clone(),
                         },
-                        rescued.as_bytes(),
+                        &rescued,
+                        reuse_hash,
                     );
                     match response {
                         Response::Success {
@@ -1971,11 +2290,12 @@ impl DaemonServer {
                             metadata,
                         } => {
                             if let Some(ref key) = popup_key {
-                                self.store_active_popup(
+                                self.store_active_popup_parsed(
                                     key,
                                     prefix,
                                     rescued,
                                     file_candidates.clone(),
+                                    reuse_hash,
                                 );
                             }
                             let meta = metadata.unwrap_or_default();
@@ -1996,8 +2316,8 @@ impl DaemonServer {
                 // Cache-only request: TSV absent, context_key present.
                 if tsv_opt.is_none() {
                     if let Some(ref key) = context_key {
-                        if let Some(cached_tsv) = self.get_cached_tsv(key, &prefix) {
-                            file_candidates = self.candidate_cache[key].filesystem.clone();
+                        if let Some(entry) = self.get_cached_entry(key, "", &prefix) {
+                            file_candidates = entry.filesystem.clone();
                             let _span = info_span!(
                                 "render",
                                 protocol = "text",
@@ -2008,10 +2328,10 @@ impl DaemonServer {
                                 term_rows,
                                 ?selected,
                                 cache = "hit",
-                                payload_bytes = cached_tsv.len()
+                                candidate_count = entry.candidates.len()
                             )
                             .entered();
-                            let response = self.handle_render(
+                            let response = self.handle_render_parsed(
                                 RenderParams {
                                     filesystem: file_candidates.clone(),
                                     prefix: prefix.clone(),
@@ -2023,7 +2343,8 @@ impl DaemonServer {
                                     command_position,
                                     command_context: command_context.clone(),
                                 },
-                                cached_tsv.as_bytes(),
+                                &entry.candidates,
+                                entry.reuse_hash,
                             );
                             match response {
                                 Response::Success {
@@ -2031,11 +2352,12 @@ impl DaemonServer {
                                     metadata,
                                 } => {
                                     if let Some(ref key) = popup_key {
-                                        self.store_active_popup(
+                                        self.store_active_popup_parsed(
                                             key,
                                             prefix,
-                                            cached_tsv.clone(),
+                                            entry.candidates.clone(),
                                             file_candidates.clone(),
+                                            entry.reuse_hash,
                                         );
                                     }
                                     let meta = metadata.unwrap_or_default();
@@ -2064,13 +2386,19 @@ impl DaemonServer {
                 }
 
                 let tsv = tsv_opt.unwrap();
-                // Update cache when context_key is provided with fresh TSV.
+                let reuse_hash = stable_hash_text(&tsv);
+                let parsed_candidates: Arc<[Candidate]> =
+                    Arc::from(Candidate::parse_lines_dedup(&tsv));
+                // Update cache when context_key is provided with fresh candidates.
                 if let Some(ref key) = context_key {
-                    self.store_cached_tsv(
+                    self.store_cached_candidates(
                         key,
+                        String::new(),
                         prefix.clone(),
-                        tsv.clone(),
+                        parsed_candidates.clone(),
                         file_candidates.clone(),
+                        reuse_hash,
+                        ReuseScope::ExactSnapshotOnly { external_dir: None },
                     );
                 }
 
@@ -2087,7 +2415,7 @@ impl DaemonServer {
                     payload_bytes = tsv.len()
                 )
                 .entered();
-                let response = self.handle_render(
+                let response = self.handle_render_parsed(
                     RenderParams {
                         filesystem: file_candidates.clone(),
                         prefix: prefix.clone(),
@@ -2099,7 +2427,8 @@ impl DaemonServer {
                         command_position,
                         command_context,
                     },
-                    tsv.as_bytes(),
+                    &parsed_candidates,
+                    reuse_hash,
                 );
 
                 match response {
@@ -2108,7 +2437,13 @@ impl DaemonServer {
                         metadata,
                     } => {
                         if let Some(ref key) = popup_key {
-                            self.store_active_popup(key, prefix, tsv, file_candidates.clone());
+                            self.store_active_popup_parsed(
+                                key,
+                                prefix,
+                                parsed_candidates,
+                                file_candidates.clone(),
+                                reuse_hash,
+                            );
                         }
                         let meta = metadata.unwrap_or_default();
                         let _ = protocol::write_text_ok(writer, &meta, tty_bytes.len());
@@ -2168,8 +2503,12 @@ impl DaemonServer {
                     snapshot_cache_key(snapshot.as_ref(), context_key, &prefix, candidates_present);
 
                 let mut file_candidates: Arc<[Candidate]> =
-                    match crate::filesystem::FilesystemQuery::collect_optional(filesystem_query) {
-                        Ok(files) => Arc::from(files),
+                    match crate::filesystem::FilesystemQuery::collect_optional_cached(
+                        filesystem_query.as_ref(),
+                        &mut self.directory_cache,
+                        &|| false,
+                    ) {
+                        Ok(collection) => Arc::from(collection.candidates),
                         Err(_) => {
                             self.invalidate_snapshots(context_key.as_deref(), popup_key.as_deref());
                             let _ = TextCompleteResult::rejected_edit().write_to(&mut *writer);
@@ -2182,74 +2521,74 @@ impl DaemonServer {
                 if filesystem && tsv_opt.is_none() && !file_candidates.is_empty() {
                     tsv_opt = Some(String::new());
                 }
-                // Cache-only request: resolve TSV from cache or report miss.
-                let tsv = match tsv_opt {
+                // Cache-only request: resolve pre-parsed candidates from cache or report miss.
+                let parsed_candidates: Arc<[Candidate]> = match tsv_opt {
                     None => {
                         if candidates_present {
                             context_key
                                 .as_deref()
-                                .and_then(|key| self.overshoot_rescue_tsv(key, &prefix))
+                                .map(|key| self.overshoot_rescue_candidates(key, "", &prefix))
                                 .unwrap_or_default()
-                        } else {
-                            if context_key.is_none() {
-                                if let Some(ref key) = popup_key {
-                                    match self.get_active_popup(key) {
-                                        Some(active_popup) => {
-                                            debug!(
-                                                popup_key = key.as_str(),
-                                                "complete popup cache hit"
-                                            );
-                                            file_candidates = active_popup.filesystem;
-                                            prefix = active_popup.prefix;
-                                            active_popup.tsv
-                                        }
-                                        None => {
-                                            debug!(
-                                                popup_key = key.as_str(),
-                                                "complete popup cache miss"
-                                            );
-                                            let _ = writeln!(writer, "CACHE_MISS");
-                                            let _ = writer.flush();
-                                            return RequestOutcome::Respond;
-                                        }
-                                    }
-                                } else {
-                                    let _ = write_apply_result(
-                                        writer,
-                                        &ApplyResult::cancel(String::new()),
-                                    );
-                                    return RequestOutcome::Respond;
-                                }
-                            } else {
-                                // context_key is Some here (we checked is_none() above)
-                                let key = context_key.as_deref().unwrap();
-                                match self.get_cached_tsv(key, &prefix) {
-                                    Some(cached) => {
-                                        file_candidates =
-                                            self.candidate_cache[key].filesystem.clone();
-                                        debug!(context_key = key, "complete cache hit");
-                                        cached
+                        } else if context_key.is_none() {
+                            if let Some(ref key) = popup_key {
+                                match self.get_active_popup(key) {
+                                    Some(active_popup) => {
+                                        debug!(
+                                            popup_key = key.as_str(),
+                                            "complete popup cache hit"
+                                        );
+                                        file_candidates = active_popup.filesystem;
+                                        prefix = active_popup.prefix;
+                                        active_popup.candidates
                                     }
                                     None => {
-                                        debug!(context_key = key, "complete cache miss");
+                                        debug!(
+                                            popup_key = key.as_str(),
+                                            "complete popup cache miss"
+                                        );
                                         let _ = writeln!(writer, "CACHE_MISS");
                                         let _ = writer.flush();
                                         return RequestOutcome::Respond;
                                     }
                                 }
+                            } else {
+                                let _ =
+                                    write_apply_result(writer, &ApplyResult::cancel(String::new()));
+                                return RequestOutcome::Respond;
+                            }
+                        } else {
+                            let key = context_key.as_deref().unwrap();
+                            match self.get_cached_entry(key, "", &prefix) {
+                                Some(entry) => {
+                                    file_candidates = entry.filesystem;
+                                    debug!(context_key = key, "complete cache hit");
+                                    entry.candidates
+                                }
+                                None => {
+                                    debug!(context_key = key, "complete cache miss");
+                                    let _ = writeln!(writer, "CACHE_MISS");
+                                    let _ = writer.flush();
+                                    return RequestOutcome::Respond;
+                                }
                             }
                         }
                     }
                     Some(tsv) => {
+                        let reuse_hash = stable_hash_text(&tsv);
+                        let parsed: Arc<[Candidate]> =
+                            Arc::from(Candidate::parse_lines_dedup(&tsv));
                         if let Some(ref key) = context_key {
-                            self.store_cached_tsv(
+                            self.store_cached_candidates(
                                 key,
+                                String::new(),
                                 prefix.clone(),
-                                tsv.clone(),
+                                parsed.clone(),
                                 file_candidates.clone(),
+                                reuse_hash,
+                                ReuseScope::ExactSnapshotOnly { external_dir: None },
                             );
                         }
-                        tsv
+                        parsed
                     }
                 };
 
@@ -2269,7 +2608,7 @@ impl DaemonServer {
                     term_cols,
                     term_rows,
                     reuse_popup = reuse_token.is_some(),
-                    payload_bytes = tsv.len()
+                    candidate_count = parsed_candidates.len()
                 )
                 .entered();
 
@@ -2296,17 +2635,19 @@ impl DaemonServer {
                 let buffered = prefetched(reader);
                 let mut session = DaemonServer {
                     config: self.config.clone(),
+                    config_gen: self.config_gen,
                     theme: self.theme.clone(),
                     key_bindings: self.key_bindings.clone(),
                     // Interactive sessions retain the settings they started with.
                     config_reloader: None,
                     socket_path: self.socket_path.clone(),
                     fuzzy: None,
-                    candidate_cache: HashMap::new(),
-                    candidate_cache_order: Vec::new(),
-                    active_popups: HashMap::new(),
-                    active_popup_order: Vec::new(),
+                    candidate_cache: CandidateCache::default(),
+                    directory_cache: DirectoryListingCache::default(),
+                    active_popups: ActivePopupCache::default(),
                     abbreviation_sessions: HashMap::new(),
+                    dialogues: DialogueManager::default(),
+                    async_runtime: None,
                     workers: Vec::new(),
                 };
                 let params = CompleteParams {
@@ -2325,13 +2666,24 @@ impl DaemonServer {
                     shift_tab_sequence,
                 };
                 self.workers.retain(|worker| !worker.is_finished());
+                if self.workers.len() >= MAX_COMPLETE_WORKERS {
+                    let _ = stream.set_nonblocking(true);
+                    let _ = writeln!(writer, "ERROR busy");
+                    let _ = writer.flush();
+                    return RequestOutcome::Respond;
+                }
                 match std::thread::Builder::new()
                     .name("zacrs-complete".into())
                     .spawn(move || {
                         let mut reader =
                             BufReader::new(io::Cursor::new(buffered).chain(&session_stream));
                         let mut writer = &session_stream;
-                        session.handle_complete(&mut reader, &mut writer, params, &tsv);
+                        session.handle_complete_parsed(
+                            &mut reader,
+                            &mut writer,
+                            params,
+                            &parsed_candidates,
+                        );
                     }) {
                     Ok(worker) => {
                         self.workers.push(worker);
@@ -2376,10 +2728,245 @@ impl DaemonServer {
                 self.maybe_reload_config();
                 let _ = writeln!(
                     writer,
-                    "OK enter_expansion={} edit_context=2 filesystem=2 snapshot=1 space_expansion={}",
+                    "OK enter_expansion={} edit_context=2 filesystem=2 snapshot=1 dialogue=1 space_expansion={}",
                     u8::from(self.config.expand_abbreviation_on_enter),
                     u8::from(self.config.expand_abbreviation_on_space)
                 );
+                let _ = writer.flush();
+                RequestOutcome::Respond
+            }
+            TextRequest::Ask(TextAskRequest {
+                session_id,
+                seq,
+                session_epoch,
+                action,
+                encoding,
+                cursor_row,
+                cursor_col,
+                term_cols,
+                term_rows,
+                accept_single,
+                filesystem_options,
+            }) => {
+                self.maybe_reload_config();
+                let snapshot = match protocol::Snapshot::read_from(reader) {
+                    Ok(snap) => snap,
+                    Err(error) => {
+                        let _ = writeln!(writer, "ERROR {error}");
+                        let _ = writer.flush();
+                        return RequestOutcome::Respond;
+                    }
+                };
+                let lexical = match protocol::read_lexical_facts(reader, encoding) {
+                    Ok(lex) => lex,
+                    Err(error) => {
+                        let _ = writeln!(writer, "ERROR {error}");
+                        let _ = writer.flush();
+                        return RequestOutcome::Respond;
+                    }
+                };
+                let buffer_for_edit = lexical.buffer.clone();
+                let ask_session_id = session_id.clone();
+                let mut fuzzy = self.fuzzy.take().unwrap_or_default();
+                let instruction = {
+                    let mut ctx = EngineContext {
+                        config: &self.config,
+                        config_gen: self.config_gen,
+                        theme: &self.theme,
+                        fuzzy: &mut fuzzy,
+                        cache: &mut self.candidate_cache,
+                        directory_cache: &mut self.directory_cache,
+                        dialogues: &mut self.dialogues,
+                    };
+                    handle_ask(
+                        &mut ctx,
+                        AskInput {
+                            session_id,
+                            seq,
+                            session_epoch,
+                            action,
+                            snapshot,
+                            lexical,
+                            fs_options: filesystem_options,
+                            cursor_row,
+                            cursor_col,
+                            term_cols,
+                            term_rows,
+                            accept_single,
+                        },
+                        Instant::now(),
+                    )
+                };
+                self.fuzzy = Some(fuzzy);
+                if instruction != EngineInstruction::Nothing
+                    && let Some(rt) = self.async_runtime.as_ref()
+                {
+                    rt.cancel_session_jobs(&ask_session_id, Some(seq.saturating_sub(1)));
+                }
+                write_instruction_or_error(writer, &instruction, Some(&buffer_for_edit));
+                RequestOutcome::Respond
+            }
+            TextRequest::Supply(TextSupplyRequest {
+                session_id,
+                seq,
+                cand_count,
+                fallback_count,
+            }) => {
+                self.maybe_reload_config();
+                let post_snapshot = match protocol::Snapshot::read_from(reader) {
+                    Ok(snap) => snap,
+                    Err(error) => {
+                        let _ = writeln!(writer, "ERROR {error}");
+                        let _ = writer.flush();
+                        return RequestOutcome::Respond;
+                    }
+                };
+                let mut budget = protocol::MAX_DIALOGUE_BODY_BYTES;
+                let wire_candidates =
+                    match protocol::read_wire_candidates(reader, cand_count, &mut budget) {
+                        Ok(c) => c,
+                        Err(error) => {
+                            let _ = writeln!(writer, "ERROR {error}");
+                            let _ = writer.flush();
+                            return RequestOutcome::Respond;
+                        }
+                    };
+                let fallback_symbols =
+                    match protocol::read_fallback_symbols(reader, fallback_count, &mut budget) {
+                        Ok(s) => s,
+                        Err(error) => {
+                            let _ = writeln!(writer, "ERROR {error}");
+                            let _ = writer.flush();
+                            return RequestOutcome::Respond;
+                        }
+                    };
+                let pending_lexical = self.dialogues.pending_lexical(&session_id, seq);
+                let mut native_candidates = Vec::with_capacity(wire_candidates.len());
+                if let Some(ref lex) = pending_lexical {
+                    for wc in wire_candidates {
+                        match wc.into_candidate(lex) {
+                            Ok(c) => native_candidates.push(c),
+                            Err(span_err) => {
+                                let _ =
+                                    writeln!(writer, "ERROR invalid candidate span: {span_err}");
+                                let _ = writer.flush();
+                                return RequestOutcome::Respond;
+                            }
+                        }
+                    }
+                }
+                let supply_input = SupplyInput {
+                    session_id: session_id.clone(),
+                    seq,
+                    post_snapshot,
+                    native_candidates,
+                    fallback_symbols,
+                };
+                // Validate session, SeqGuard, TTL, CancelToken, and Rule 8.2
+                // BEFORE any worker offload or filesystem I/O.
+                let mut fuzzy = self.fuzzy.take().unwrap_or_default();
+                let prep = {
+                    let mut ctx = EngineContext {
+                        config: &self.config,
+                        config_gen: self.config_gen,
+                        theme: &self.theme,
+                        fuzzy: &mut fuzzy,
+                        cache: &mut self.candidate_cache,
+                        directory_cache: &mut self.directory_cache,
+                        dialogues: &mut self.dialogues,
+                    };
+                    prepare_supply(&mut ctx, supply_input, Instant::now())
+                };
+                let prepared = match prep {
+                    SupplyPrep::Immediate(instruction) => {
+                        self.fuzzy = Some(fuzzy);
+                        write_instruction_or_error(
+                            writer,
+                            &instruction,
+                            pending_lexical.as_ref().map(|l| l.buffer.as_str()),
+                        );
+                        return RequestOutcome::Respond;
+                    }
+                    SupplyPrep::Ready(prepared) => *prepared,
+                };
+                if let Some((dir_path, cancel_token)) = prepared.offload_dir_target()
+                    && !self.directory_cache.has_fresh(&dir_path)
+                    && let Some(rt) = self.async_runtime.as_mut()
+                    && let Ok(reply_stream) = stream.try_clone()
+                {
+                    let job_id = rt.next_job_id;
+                    rt.next_job_id = rt.next_job_id.wrapping_add(1).max(1);
+                    let guard = NotifyOnDrop {
+                        tx: Some(rt.tx.clone()),
+                        wake: rt.wake.notifier(),
+                        job_id,
+                    };
+                    let dir_for_worker = dir_path.clone();
+                    let submit_res =
+                        rt.pool
+                            .submit(session_id.clone(), Arc::clone(&cancel_token), move |tok| {
+                                let listing =
+                                    DirectoryListing::read_cancellable(&dir_for_worker, &|| {
+                                        tok.is_cancelled()
+                                    });
+                                guard.finish(listing);
+                            });
+                    match submit_res {
+                        Ok(()) => {
+                            self.fuzzy = Some(fuzzy);
+                            rt.in_flight.insert(
+                                job_id,
+                                InFlightSupply {
+                                    stream: reply_stream,
+                                    prepared,
+                                    dir_path,
+                                    cancel_token,
+                                    deadline: Instant::now() + IO_TIMEOUT,
+                                },
+                            );
+                            return RequestOutcome::HandedOff;
+                        }
+                        Err(SubmitError::QueueFull | SubmitError::ShuttingDown) => {
+                            self.fuzzy = Some(fuzzy);
+                            let _ = writeln!(writer, "ERROR busy");
+                            let _ = writer.flush();
+                            return RequestOutcome::Respond;
+                        }
+                    }
+                }
+                let buffer_for_edit = prepared.pending.lexical.buffer.clone();
+                let instruction = {
+                    let mut ctx = EngineContext {
+                        config: &self.config,
+                        config_gen: self.config_gen,
+                        theme: &self.theme,
+                        fuzzy: &mut fuzzy,
+                        cache: &mut self.candidate_cache,
+                        directory_cache: &mut self.directory_cache,
+                        dialogues: &mut self.dialogues,
+                    };
+                    finish_supply(&mut ctx, prepared, None)
+                };
+                self.fuzzy = Some(fuzzy);
+                write_instruction_or_error(writer, &instruction, Some(&buffer_for_edit));
+                RequestOutcome::Respond
+            }
+            TextRequest::Cancel { session_id, seq } => {
+                self.dialogues.cancel_request(&session_id, seq);
+                if let Some(rt) = self.async_runtime.as_ref() {
+                    rt.cancel_session_jobs(&session_id, Some(seq));
+                }
+                let _ = writeln!(writer, "OK");
+                let _ = writer.flush();
+                RequestOutcome::Respond
+            }
+            TextRequest::SessionClose { session_id } => {
+                self.dialogues
+                    .close_session(&session_id, &mut self.candidate_cache);
+                if let Some(rt) = self.async_runtime.as_ref() {
+                    rt.cancel_session_jobs(&session_id, None);
+                }
+                let _ = writeln!(writer, "OK");
                 let _ = writer.flush();
                 RequestOutcome::Respond
             }
@@ -2539,6 +3126,23 @@ impl DaemonServer {
     }
 
     fn handle_render(&mut self, params: RenderParams, candidates_tsv: &[u8]) -> Response {
+        let tsv_str = match std::str::from_utf8(candidates_tsv) {
+            Ok(s) => s,
+            Err(e) => {
+                error!(error = %e, "invalid UTF-8 render payload");
+                return Response::Error(format!("invalid UTF-8: {}", e));
+            }
+        };
+        let parsed = Candidate::parse_lines_dedup(tsv_str);
+        self.handle_render_parsed(params, &parsed, stable_hash_text(tsv_str))
+    }
+
+    fn handle_render_parsed(
+        &mut self,
+        params: RenderParams,
+        parsed_candidates: &[Candidate],
+        candidates_hash: u64,
+    ) -> Response {
         let RenderParams {
             filesystem,
             prefix,
@@ -2550,18 +3154,11 @@ impl DaemonServer {
             command_position,
             command_context,
         } = params;
-        let tsv_str = match std::str::from_utf8(candidates_tsv) {
-            Ok(s) => s,
-            Err(e) => {
-                error!(error = %e, "invalid UTF-8 render payload");
-                return Response::Error(format!("invalid UTF-8: {}", e));
-            }
-        };
 
-        let set = CompletionSet::with_files(
+        let set = CompletionSet::from_parsed(
             &self.config,
             filesystem.to_vec(),
-            tsv_str,
+            parsed_candidates,
             command_position,
             command_context.as_deref(),
         );
@@ -2587,51 +3184,22 @@ impl DaemonServer {
             return Response::Empty;
         }
 
-        let (scroll_bytes, _) = ui::render::scroll_for_popup(&mut app);
-
         if let Some(idx) = selected {
             app.set_selected(idx);
         }
 
-        // Read cursor_row before render to avoid borrowing app after render
-        let cursor_row_final = app.cursor_row;
-        let filtered_count = app.filtered_indices().len();
-        let selected_original_idx = app.selected_original_idx();
-        let result = ui::render::render_popup_to_bytes(&app, &self.theme);
+        let result = render_popup_frame(&mut app, &self.theme, candidates_hash);
+        self.fuzzy = Some(app.take_fuzzy());
 
         match result {
-            Ok((mut tty_bytes, popup)) => {
-                let reuse_token = compute_reuse_token(&app.prefix, tsv_str, &app, &popup);
-                self.fuzzy = Some(app.take_fuzzy());
-                if !scroll_bytes.is_empty() {
-                    let mut combined = scroll_bytes;
-                    combined.append(&mut tty_bytes);
-                    tty_bytes = combined;
-                }
-                debug!(
-                    popup_row = popup.row,
-                    popup_height = popup.height,
-                    cursor_row = cursor_row_final,
-                    reuse_token,
-                    tty_bytes = tty_bytes.len(),
-                    "render complete"
-                );
-                // Render metadata is for popup position only; auto-insert is handled
-                // exclusively via FRAME headers in the complete (interactive) path.
-                let metadata = popup.format_metadata(
-                    cursor_row_final,
-                    reuse_token,
-                    filtered_count,
-                    selected_original_idx,
-                    None,
-                );
+            Ok((tty_bytes, metadata)) => {
+                debug!(tty_bytes = tty_bytes.len(), "render complete");
                 Response::Success {
                     tty_bytes,
                     metadata: Some(metadata),
                 }
             }
             Err(e) => {
-                self.fuzzy = Some(app.take_fuzzy());
                 error!(error = %e, "render failed");
                 Response::Error(format!("render failed: {}", e))
             }
@@ -2640,11 +3208,11 @@ impl DaemonServer {
 
     /// Common session initialization for popup sessions.
     ///
-    /// Parses candidates, creates `App`, filters, caps viewport, and calls `select_first()`.
+    /// Uses pre-parsed candidates, creates `App`, filters, caps viewport, and calls `select_first()`.
     /// Returns `None` if an early exit was needed (empty candidates, no matches, etc.),
     /// in which case a terminal `DONE` response has already been sent.
     #[allow(clippy::too_many_arguments)]
-    fn setup_session<W: Write>(
+    fn setup_session_parsed<W: Write>(
         &mut self,
         writer: &mut W,
         prefix: String,
@@ -2652,17 +3220,16 @@ impl DaemonServer {
         cursor_col: u16,
         term_cols: u16,
         term_rows: u16,
-        tsv: &str,
+        parsed_candidates: &[Candidate],
         command_position: bool,
         command_context: Option<&str>,
         filesystem: Arc<[Candidate]>,
     ) -> Option<App> {
-        let native_candidates_present =
-            !filesystem.is_empty() || tsv.lines().any(|line| !line.is_empty());
-        let set = CompletionSet::with_files(
+        let native_candidates_present = !filesystem.is_empty() || !parsed_candidates.is_empty();
+        let set = CompletionSet::from_parsed(
             &self.config,
             filesystem.to_vec(),
-            tsv,
+            parsed_candidates,
             command_position,
             command_context,
         );
@@ -2694,12 +3261,54 @@ impl DaemonServer {
         Some(app)
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn setup_session<W: Write>(
+        &mut self,
+        writer: &mut W,
+        prefix: String,
+        cursor_row: u16,
+        cursor_col: u16,
+        term_cols: u16,
+        term_rows: u16,
+        tsv: &str,
+        command_position: bool,
+        command_context: Option<&str>,
+        filesystem: Arc<[Candidate]>,
+    ) -> Option<App> {
+        let parsed = Candidate::parse_lines_dedup(tsv);
+        self.setup_session_parsed(
+            writer,
+            prefix,
+            cursor_row,
+            cursor_col,
+            term_cols,
+            term_rows,
+            &parsed,
+            command_position,
+            command_context,
+            filesystem,
+        )
+    }
+
+    #[cfg(test)]
     fn handle_complete<R: BufRead, W: Write>(
         &mut self,
         reader: &mut R,
         writer: &mut W,
         params: CompleteParams,
         tsv: &str,
+    ) {
+        let parsed = Candidate::parse_lines_dedup(tsv);
+        self.handle_complete_parsed(reader, writer, params, &parsed);
+    }
+
+    fn handle_complete_parsed<R: BufRead, W: Write>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+        params: CompleteParams,
+        parsed_candidates: &[Candidate],
     ) {
         let CompleteParams {
             filesystem,
@@ -2717,14 +3326,14 @@ impl DaemonServer {
             shift_tab_sequence,
         } = params;
 
-        let mut app = match self.setup_session(
+        let mut app = match self.setup_session_parsed(
             writer,
             prefix,
             cursor_row,
             cursor_col,
             term_cols,
             term_rows,
-            tsv,
+            parsed_candidates,
             command_position,
             command_context.as_deref(),
             filesystem,
@@ -3654,7 +4263,7 @@ mod tests {
                 String::from_utf8_lossy(&output)
             );
             assert_eq!(
-                server.candidate_cache[key].filesystem[0]
+                server.candidate_cache.get_raw(key).unwrap().filesystem[0]
                     .literal_path
                     .as_deref(),
                 Some(std::path::Path::new(expected))
@@ -3715,8 +4324,8 @@ mod tests {
         assert!(!server.active_popups.contains_key("retry"));
         server.store_cached_tsv("retry", "fo".into(), String::new(), Arc::default());
         server.store_active_popup("retry", "fo".into(), String::new(), Arc::default());
-        assert_eq!(server.candidate_cache_order, ["other", "retry"]);
-        assert_eq!(server.active_popup_order, ["other", "retry"]);
+        assert_eq!(server.candidate_cache.order(), ["other", "retry"]);
+        assert_eq!(server.active_popups.order(), ["other", "retry"]);
     }
 
     #[test]
@@ -3915,16 +4524,18 @@ mod tests {
         let key_bindings = config.key_bindings();
         DaemonServer {
             config,
+            config_gen: 1,
             theme,
             key_bindings,
             config_reloader: None,
             socket_path: PathBuf::from("/tmp/zacrs-test.sock"),
             fuzzy: Some(FuzzyMatcher::new()),
-            candidate_cache: HashMap::new(),
-            candidate_cache_order: Vec::new(),
-            active_popups: HashMap::new(),
-            active_popup_order: Vec::new(),
+            candidate_cache: super::CandidateCache::default(),
+            directory_cache: super::DirectoryListingCache::default(),
+            active_popups: super::ActivePopupCache::new(super::ACTIVE_POPUP_MAX_ENTRIES),
             abbreviation_sessions: HashMap::new(),
+            dialogues: super::DialogueManager::default(),
+            async_runtime: None,
             workers: Vec::new(),
         }
     }
@@ -6366,10 +6977,10 @@ mod tests {
         // The fresh gather did not confirm these, so the cache must not revive them.
         assert!(!tty.contains("README.mdx.bak"), "tty was: {tty:?}");
         assert!(!tty.contains("Rakefile"), "tty was: {tty:?}");
-        assert_eq!(
-            server.get_active_popup("popup-1").unwrap().tsv,
-            "README.md\t\tfile"
-        );
+        let active = server.get_active_popup("popup-1").unwrap();
+        assert_eq!(active.candidates.len(), 1);
+        assert_eq!(active.candidates[0].text, "README.md");
+        assert_eq!(active.candidates[0].kind, "file");
     }
 
     #[test]
@@ -6811,7 +7422,10 @@ mod tests {
         let entry = server.get_active_popup("popup-1").unwrap();
 
         assert_eq!(entry.prefix, "git");
-        assert_eq!(entry.tsv, "git\tcommand\tcommand\n");
+        assert_eq!(entry.candidates.len(), 1);
+        assert_eq!(entry.candidates[0].text, "git");
+        assert_eq!(entry.candidates[0].description, "command");
+        assert_eq!(entry.candidates[0].kind, "command");
     }
 
     #[test]

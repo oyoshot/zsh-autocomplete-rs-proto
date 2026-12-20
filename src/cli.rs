@@ -1,3 +1,7 @@
+use crate::domain::{
+    CommandPosition, ContextSupport, DialogueAction, OffsetEncoding, PayloadSpelling, QuoteState,
+    TokenTopology,
+};
 use crate::filesystem::{FilesystemOptions, FilesystemQuery};
 use clap::{Args, Parser, Subcommand};
 
@@ -107,6 +111,117 @@ pub enum Command {
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,
+    },
+    /// Shell-neutral staged dialogue client (for adapters without built-in socket I/O)
+    Dialogue {
+        #[command(subcommand)]
+        action: DialogueCliAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum DialogueCliAction {
+    /// Stage 1: send snapshot + normalized LexicalFacts and print Engine instruction
+    Ask {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long, default_value_t = 0)]
+        epoch: u64,
+        #[arg(long, default_value = "popup")]
+        action: DialogueAction,
+        #[arg(long, default_value = "scalar")]
+        encoding: OffsetEncoding,
+        #[arg(long, default_value_t = 0)]
+        cursor_row: u16,
+        #[arg(long, default_value_t = 0)]
+        cursor_col: u16,
+        #[arg(long, default_value_t = 80)]
+        cols: u16,
+        #[arg(long, default_value_t = 24)]
+        rows: u16,
+        #[arg(long, default_value_t = false)]
+        accept_single: bool,
+        /// Do not write popup ANSI frames directly to `/dev/tty` (for adapters
+        /// without an interactive picker loop that fall back on `OK`)
+        #[arg(long, default_value_t = false)]
+        no_tty_draw: bool,
+        #[arg(long, default_value = "shell")]
+        shell: String,
+        #[arg(long)]
+        cwd: String,
+        #[arg(long, default_value = "")]
+        home: String,
+        #[arg(long, default_value = "")]
+        options: String,
+        #[arg(long, allow_hyphen_values = true)]
+        buffer: String,
+        #[arg(long)]
+        cursor: usize,
+        #[arg(long)]
+        word_start: usize,
+        #[arg(long)]
+        word_end: usize,
+        #[arg(long, default_value = "unknown")]
+        command_position: CommandPosition,
+        #[arg(long)]
+        command_context: Option<String>,
+        #[arg(long, default_value = "unquoted")]
+        quote_state: QuoteState,
+        #[arg(long, default_value = "bare")]
+        token_topology: TokenTopology,
+        #[arg(long, default_value = "verified")]
+        context_support: ContextSupport,
+        #[arg(long, default_value_t = false)]
+        filesystem_ignore_case: bool,
+        #[arg(long, default_value_t = false)]
+        filesystem_ignore_parent_case: bool,
+        #[arg(long, default_value_t = false)]
+        filesystem_include_hidden: bool,
+    },
+    /// Stage 2: send post_snapshot + gathered candidates (stdin) and print Engine instruction
+    Supply {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long, default_value = "shell")]
+        shell: String,
+        #[arg(long)]
+        cwd: String,
+        #[arg(long, default_value = "")]
+        home: String,
+        #[arg(long, default_value = "")]
+        options: String,
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        before_cursor: String,
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        after_cursor: String,
+        /// Treat stdin lines as raw `name\tkind` fallback symbols instead of native candidates
+        #[arg(long, default_value_t = false)]
+        fallback_symbols: bool,
+        /// Mark supplied native candidates as prematched for this query
+        #[arg(long, default_value_t = false)]
+        prematched: bool,
+        /// Payload spelling mode for stdin candidates (`prequoted`, `unquoted`, `literal`)
+        #[arg(long, default_value = "prequoted")]
+        payload_kind: PayloadSpelling,
+        /// Do not write popup ANSI frames directly to `/dev/tty`
+        #[arg(long, default_value_t = false)]
+        no_tty_draw: bool,
+    },
+    /// Cancel an in-flight dialogue request
+    Cancel {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        seq: u64,
+    },
+    /// Close a shell session and release its daemon state and cache entries
+    Close {
+        #[arg(long)]
+        session_id: String,
     },
 }
 

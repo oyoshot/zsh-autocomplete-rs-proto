@@ -13,5 +13,7 @@ pub mod handoff;
 pub mod input;
 pub mod lifecycle;
 pub mod protocol;
+pub mod resolve;
 pub mod tty;
 pub mod ui;
+pub mod worker;

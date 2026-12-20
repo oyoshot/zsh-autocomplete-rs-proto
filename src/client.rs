@@ -11,9 +11,10 @@ use signal_hook::SigId;
 use signal_hook::consts::SIGWINCH;
 
 use crate::protocol::{
-    self, Request, Response, TextCompleteRequest, TextCompleteResult, TextFrameHeader,
-    TextSessionRequest,
+    self, Request, Response, TextAskRequest, TextCompleteRequest, TextCompleteResult,
+    TextFrameHeader, TextSessionRequest, TextSupplyRequest, WireCandidate, WireDialogueReply,
 };
+use crate::resolve::FallbackSymbol;
 use crate::tty;
 use crate::ui;
 
@@ -87,6 +88,98 @@ pub fn try_daemon_clear(
         Response::Empty => Ok(Vec::new()),
         Response::Error(msg) => Err(DaemonUnavailable::DaemonError(msg)),
     }
+}
+
+pub fn try_daemon_ask(
+    header: &TextAskRequest,
+    snapshot: &protocol::Snapshot,
+    lexical: &crate::domain::LexicalFacts,
+) -> Result<WireDialogueReply, DaemonUnavailable> {
+    if !protocol::is_valid_session_id(&header.session_id) {
+        return Ok(WireDialogueReply::Error("invalid session_id".into()));
+    }
+    let stream = connect_stream()?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    let mut reader = BufReader::new(stream);
+    writeln!(writer, "{}", header.header_line()).map_err(|_| DaemonUnavailable::NotRunning)?;
+    snapshot
+        .write_to(&mut writer)
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    protocol::write_lexical_facts(&mut writer, lexical)
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    writer.flush().map_err(|_| DaemonUnavailable::NotRunning)?;
+    protocol::read_dialogue_reply(&mut reader).map_err(|_| DaemonUnavailable::NotRunning)
+}
+
+pub fn try_daemon_supply(
+    session_id: &str,
+    seq: u64,
+    post_snapshot: &protocol::Snapshot,
+    candidates: &[WireCandidate],
+    fallback_symbols: &[FallbackSymbol],
+) -> Result<WireDialogueReply, DaemonUnavailable> {
+    if !protocol::is_valid_session_id(session_id) {
+        return Ok(WireDialogueReply::Error("invalid session_id".into()));
+    }
+    let stream = connect_stream()?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    let mut reader = BufReader::new(stream);
+    let header = TextSupplyRequest {
+        session_id: session_id.to_string(),
+        seq,
+        cand_count: candidates.len(),
+        fallback_count: fallback_symbols.len(),
+    };
+    writeln!(writer, "{}", header.header_line()).map_err(|_| DaemonUnavailable::NotRunning)?;
+    post_snapshot
+        .write_to(&mut writer)
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    protocol::write_wire_candidates(&mut writer, candidates)
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    protocol::write_fallback_symbols(&mut writer, fallback_symbols)
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    writer.flush().map_err(|_| DaemonUnavailable::NotRunning)?;
+    protocol::read_dialogue_reply(&mut reader).map_err(|_| DaemonUnavailable::NotRunning)
+}
+
+pub fn try_daemon_cancel(session_id: &str, seq: u64) -> Result<(), DaemonUnavailable> {
+    if !protocol::is_valid_session_id(session_id) {
+        return Err(DaemonUnavailable::NotRunning);
+    }
+    let stream = connect_stream()?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    let mut reader = BufReader::new(stream);
+    writeln!(writer, "cancel {session_id} {seq}").map_err(|_| DaemonUnavailable::NotRunning)?;
+    writer.flush().map_err(|_| DaemonUnavailable::NotRunning)?;
+    let mut reply = String::new();
+    reader
+        .read_line(&mut reply)
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    Ok(())
+}
+
+pub fn try_daemon_session_close(session_id: &str) -> Result<(), DaemonUnavailable> {
+    if !protocol::is_valid_session_id(session_id) {
+        return Err(DaemonUnavailable::NotRunning);
+    }
+    let stream = connect_stream()?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    let mut reader = BufReader::new(stream);
+    writeln!(writer, "session-close {session_id}").map_err(|_| DaemonUnavailable::NotRunning)?;
+    writer.flush().map_err(|_| DaemonUnavailable::NotRunning)?;
+    let mut reply = String::new();
+    reader
+        .read_line(&mut reply)
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

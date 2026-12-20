@@ -1,7 +1,11 @@
 use zsh_autocomplete_rs::app::CompletionSet;
-use zsh_autocomplete_rs::cli::{Cli, Command, DaemonAction};
+use zsh_autocomplete_rs::cli::{Cli, Command, DaemonAction, DialogueCliAction};
+use zsh_autocomplete_rs::domain::{FallbackSymbol, LexicalFacts};
+use zsh_autocomplete_rs::filesystem::FilesystemOptions;
 use zsh_autocomplete_rs::handoff::compute_reuse_token;
-use zsh_autocomplete_rs::protocol::TextCompleteResult;
+use zsh_autocomplete_rs::protocol::{
+    Snapshot, TextAskRequest, TextCompleteResult, WireCandidate, WireDialogueReply,
+};
 use zsh_autocomplete_rs::{client, config, daemon, protocol, tty, ui};
 
 use clap::Parser;
@@ -307,6 +311,173 @@ fn run_clear(popup_row: u16, popup_height: u16, cursor_row: u16) -> io::Result<i
     Ok(0)
 }
 
+fn emit_dialogue_reply(reply: WireDialogueReply, no_tty_draw: bool) -> io::Result<()> {
+    if !no_tty_draw
+        && let WireDialogueReply::Draw { ref tty_bytes, .. } = reply
+        && let Ok(mut tty) = tty::open_tty_write()
+    {
+        let _ = tty.write_all(tty_bytes);
+        let _ = tty.flush();
+    }
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{}", reply.format_header_line())?;
+    stdout.flush()
+}
+
+fn run_dialogue(action: DialogueCliAction) -> io::Result<()> {
+    match action {
+        DialogueCliAction::Ask {
+            session_id,
+            seq,
+            epoch,
+            action,
+            encoding,
+            cursor_row,
+            cursor_col,
+            cols,
+            rows,
+            accept_single,
+            no_tty_draw,
+            shell,
+            cwd,
+            home,
+            options,
+            buffer,
+            cursor,
+            word_start,
+            word_end,
+            command_position,
+            command_context,
+            quote_state,
+            token_topology,
+            context_support,
+            filesystem_ignore_case,
+            filesystem_ignore_parent_case,
+            filesystem_include_hidden,
+        } => {
+            let lexical = LexicalFacts::from_encoded(
+                buffer,
+                cursor,
+                encoding,
+                word_start,
+                word_end,
+                command_position,
+                command_context.filter(|s| !s.is_empty()),
+                quote_state,
+                token_topology,
+                context_support,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let before = lexical.buffer.as_bytes()[..lexical.cursor_byte].to_vec();
+            let after = lexical.buffer.as_bytes()[lexical.cursor_byte..].to_vec();
+            let snapshot = Snapshot::from_fields([
+                shell.into_bytes(),
+                session_id.as_bytes().to_vec(),
+                cwd.into_bytes(),
+                home.into_bytes(),
+                options.into_bytes(),
+                before,
+                after,
+            ]);
+            let header = TextAskRequest {
+                session_id,
+                seq,
+                session_epoch: epoch,
+                action,
+                encoding,
+                cursor_row,
+                cursor_col,
+                term_cols: cols,
+                term_rows: rows,
+                accept_single,
+                filesystem_options: FilesystemOptions {
+                    ignore_case: filesystem_ignore_case,
+                    ignore_parent_case: filesystem_ignore_parent_case,
+                    include_hidden: filesystem_include_hidden,
+                    absolute_insertion: false,
+                },
+            };
+            let reply = client::try_daemon_ask(&header, &snapshot, &lexical)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            emit_dialogue_reply(reply, no_tty_draw)
+        }
+        DialogueCliAction::Supply {
+            session_id,
+            seq,
+            shell,
+            cwd,
+            home,
+            options,
+            before_cursor,
+            after_cursor,
+            fallback_symbols,
+            prematched,
+            payload_kind,
+            no_tty_draw,
+        } => {
+            let mut stdin_buf = String::new();
+            io::stdin().read_to_string(&mut stdin_buf)?;
+            let mut candidates = Vec::new();
+            let mut symbols = Vec::new();
+            for line in stdin_buf.lines().filter(|l| !l.is_empty()) {
+                if fallback_symbols {
+                    let mut parts = line.splitn(2, '\t');
+                    let name = parts.next().unwrap_or("").to_string();
+                    let kind = parts.next().unwrap_or("command").to_string();
+                    if !name.is_empty() {
+                        symbols.push(FallbackSymbol { name, kind });
+                    }
+                } else {
+                    let mut parts = line.splitn(5, '\t');
+                    let text = parts.next().unwrap_or("").to_string();
+                    let description = parts.next().unwrap_or("").to_string();
+                    let kind = parts.next().unwrap_or("").to_string();
+                    let group_index = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let group_order = parts.next().unwrap_or("").to_string();
+                    if !text.is_empty() {
+                        candidates.push(WireCandidate {
+                            text,
+                            description,
+                            kind,
+                            group_index,
+                            group_order,
+                            raw_replace_span: None,
+                            prematched,
+                            payload_kind: Some(payload_kind),
+                            suffix: String::new(),
+                        });
+                    }
+                }
+            }
+            let post_snapshot = Snapshot::from_fields([
+                shell.into_bytes(),
+                session_id.as_bytes().to_vec(),
+                cwd.into_bytes(),
+                home.into_bytes(),
+                options.into_bytes(),
+                before_cursor.into_bytes(),
+                after_cursor.into_bytes(),
+            ]);
+            let reply =
+                client::try_daemon_supply(&session_id, seq, &post_snapshot, &candidates, &symbols)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            emit_dialogue_reply(reply, no_tty_draw)
+        }
+        DialogueCliAction::Cancel { session_id, seq } => {
+            client::try_daemon_cancel(&session_id, seq)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            println!("OK");
+            Ok(())
+        }
+        DialogueCliAction::Close { session_id } => {
+            client::try_daemon_session_close(&session_id)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            println!("OK");
+            Ok(())
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
@@ -448,6 +619,13 @@ fn main() {
                     println!("stopped");
                     process::exit(1);
                 }
+            }
+        },
+        Command::Dialogue { action } => match run_dialogue(action) {
+            Ok(()) => process::exit(0),
+            Err(e) => {
+                eprintln!("dialogue error: {e}");
+                process::exit(1);
             }
         },
     }
