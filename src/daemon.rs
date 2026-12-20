@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::app::{App, CompletionSet};
 use crate::cache::{
-    ActivePopupCache, ActivePopupEntry, CandidateCache, CandidateCacheEntry, ReuseScope,
+    ActivePopupCache, CacheStoreEntry, CandidateCache, CandidateCacheEntry, ReuseScope,
 };
 use crate::candidate::Candidate;
 use crate::config::{Config, ConfigReloader, KeyBindings, SuffixConfig, Theme, config_path};
@@ -28,7 +28,7 @@ use crate::resolve::{
     SupplyPrep, finish_supply, handle_ask, prepare_supply, render_popup_frame,
 };
 use crate::ui;
-use crate::worker::{CancelToken, SubmitError, WakeNotifier, WakePipe, WorkerPool};
+use crate::worker::{SubmitError, WakeNotifier, WakePipe, WorkerPool};
 use tracing::{debug, error, info, info_span, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -485,28 +485,18 @@ impl RequestFramer {
                                 }
                                 let line_bytes = &buf[*pos..*pos + rel];
                                 let len_line_end = *pos + line_len;
+                                let len_line_with_nl = &buf[*pos..len_line_end];
                                 let size = match *kind {
                                     FieldKind::Snapshot { .. }
                                     | FieldKind::DialogueSnapshot { .. } => {
-                                        let valid = !line_bytes.is_empty()
-                                            && line_bytes.iter().all(u8::is_ascii_digit)
-                                            && (line_bytes.len() == 1 || line_bytes[0] != b'0');
-                                        valid
-                                            .then(|| std::str::from_utf8(line_bytes).ok())
-                                            .flatten()
-                                            .and_then(|s| s.parse::<usize>().ok())
+                                        protocol::parse_canonical_len(len_line_with_nl)
                                             .filter(|&n| n <= MAX_SNAPSHOT_FIELD_BYTES)
                                     }
                                     FieldKind::DialogueUtf8 {
                                         ref mut total_bytes,
                                     } => {
-                                        let valid = !line_bytes.is_empty()
-                                            && line_bytes.iter().all(u8::is_ascii_digit)
-                                            && (line_bytes.len() == 1 || line_bytes[0] != b'0');
-                                        let Some(size) = valid
-                                            .then(|| std::str::from_utf8(line_bytes).ok())
-                                            .flatten()
-                                            .and_then(|s| s.parse::<usize>().ok())
+                                        let Some(size) =
+                                            protocol::parse_canonical_len(len_line_with_nl)
                                         else {
                                             return FrameStatus::Malformed(MalformedKind::Body);
                                         };
@@ -966,7 +956,7 @@ struct NotifyOnDrop {
 }
 
 impl NotifyOnDrop {
-    fn finish(mut self, listing: Result<Option<DirectoryListing>, CollectionError>) {
+    fn send(&mut self, listing: Result<Option<DirectoryListing>, CollectionError>) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(AsyncSupplyResult {
                 job_id: self.job_id,
@@ -975,17 +965,15 @@ impl NotifyOnDrop {
             self.wake.notify();
         }
     }
+
+    fn finish(mut self, listing: Result<Option<DirectoryListing>, CollectionError>) {
+        self.send(listing);
+    }
 }
 
 impl Drop for NotifyOnDrop {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(AsyncSupplyResult {
-                job_id: self.job_id,
-                listing: Err(CollectionError::Cancelled),
-            });
-            self.wake.notify();
-        }
+        self.send(Err(CollectionError::Cancelled));
     }
 }
 
@@ -993,7 +981,6 @@ struct InFlightSupply {
     stream: UnixStream,
     prepared: PreparedSupply,
     dir_path: PathBuf,
-    cancel_token: Arc<CancelToken>,
     deadline: Instant,
 }
 
@@ -1026,10 +1013,10 @@ impl AsyncWorkerRuntime {
     fn cancel_session_jobs(&self, session_id: &str, max_seq: Option<u64>) {
         let mut woke = false;
         for (&job_id, job) in &self.in_flight {
-            if job.prepared.session_id == session_id
-                && max_seq.is_none_or(|limit| job.prepared.pending.seq <= limit)
+            if job.prepared.session_id() == session_id
+                && max_seq.is_none_or(|limit| job.prepared.seq() <= limit)
             {
-                job.cancel_token.cancel();
+                job.prepared.pending.cancel_token.cancel();
                 let _ = self.tx.send(AsyncSupplyResult {
                     job_id,
                     listing: Err(CollectionError::Cancelled),
@@ -1044,10 +1031,15 @@ impl AsyncWorkerRuntime {
 
     fn shutdown(&mut self) {
         for (_, job) in self.in_flight.drain() {
-            job.cancel_token.cancel();
+            job.prepared.pending.cancel_token.cancel();
         }
         self.pool.shutdown();
     }
+}
+
+fn reply_error(mut writer: impl Write, msg: impl std::fmt::Display) {
+    let _ = writeln!(writer, "ERROR {msg}");
+    let _ = writer.flush();
 }
 
 fn write_instruction_or_error(
@@ -1057,8 +1049,7 @@ fn write_instruction_or_error(
 ) {
     if let Err(err) = protocol::write_engine_instruction(&mut writer, instruction, buffer) {
         warn!(error = %err, "failed to encode engine instruction");
-        let _ = writeln!(writer, "ERROR internal encoding error");
-        let _ = writer.flush();
+        reply_error(writer, "internal encoding error");
     }
 }
 
@@ -1070,17 +1061,11 @@ struct DaemonServer {
     config_reloader: Option<ConfigReloader>,
     socket_path: PathBuf,
     fuzzy: Option<FuzzyMatcher>,
-    /// Pre-parsed `Arc<[Candidate]>` cache with explicit `ReuseScope`, byte
-    /// quotas, and session isolation.
     candidate_cache: CandidateCache,
-    /// Query-independent directory listing cache with `DirStamp` validation.
     directory_cache: DirectoryListingCache,
-    /// Most recent auto-popup payload per shell session.
     active_popups: ActivePopupCache,
     abbreviation_sessions: HashMap<String, crate::abbreviation::EditingSession>,
-    /// Bounded per-session dialogue state (`PendingGather`, `SeqGuard`, `CancelToken`).
     dialogues: DialogueManager,
-    /// Active async worker pool + self-pipe runtime while `serve()` is running.
     async_runtime: Option<AsyncWorkerRuntime>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
@@ -1230,7 +1215,23 @@ impl DaemonServer {
         }
     }
 
-    /// Look up a cached pre-parsed candidate entry by `context_key`.
+    fn with_engine_ctx<R>(&mut self, f: impl FnOnce(&mut EngineContext<'_>) -> R) -> R {
+        let mut fuzzy = self.fuzzy.take().unwrap_or_default();
+        let result = {
+            let mut ctx = EngineContext {
+                config: &self.config,
+                theme: &self.theme,
+                fuzzy: &mut fuzzy,
+                cache: &mut self.candidate_cache,
+                directory_cache: &mut self.directory_cache,
+                dialogues: &mut self.dialogues,
+            };
+            f(&mut ctx)
+        };
+        self.fuzzy = Some(fuzzy);
+        result
+    }
+
     fn get_cached_entry(
         &mut self,
         context_key: &str,
@@ -1238,12 +1239,10 @@ impl DaemonServer {
         current_prefix: &str,
     ) -> Option<CandidateCacheEntry> {
         self.candidate_cache
-            .lookup(context_key, session_id, current_prefix, self.config_gen, 0)
+            .lookup(context_key, session_id, current_prefix, 0)
     }
 
-    /// Candidates for a fresh gather that returned nothing because the user
-    /// typed past a name (`README.mdx` for `README.md`). Rescues directly from
-    /// pre-parsed `Arc<[Candidate]>` without reparsing TSV.
+    /// Rescues candidates when the user typed past a name (`README.mdx` for `README.md`).
     fn overshoot_rescue_candidates(
         &self,
         context_key: &str,
@@ -1257,30 +1256,6 @@ impl DaemonServer {
             debug!(context_key, "overshoot rescue from cached candidates");
         }
         Arc::from(rescued)
-    }
-
-    /// Store pre-parsed candidates in the candidate cache under `context_key`.
-    #[allow(clippy::too_many_arguments)]
-    fn store_cached_candidates(
-        &mut self,
-        context_key: &str,
-        session_id: String,
-        source_prefix: String,
-        candidates: Arc<[Candidate]>,
-        filesystem: Arc<[Candidate]>,
-        reuse_hash: u64,
-        reuse_scope: ReuseScope,
-    ) {
-        self.candidate_cache.store(
-            context_key,
-            session_id,
-            0,
-            source_prefix,
-            candidates,
-            filesystem,
-            reuse_hash,
-            reuse_scope,
-        );
     }
 
     #[cfg(test)]
@@ -1312,31 +1287,18 @@ impl DaemonServer {
     ) {
         let reuse_hash = stable_hash_text(&tsv);
         let parsed: Arc<[Candidate]> = Arc::from(Candidate::parse_lines_dedup(&tsv));
-        self.store_cached_candidates(
+        self.candidate_cache.store(
             context_key,
-            String::new(),
-            source_prefix,
-            parsed,
-            filesystem,
-            reuse_hash,
-            ReuseScope::ExactSnapshotOnly { external_dir: None },
+            CacheStoreEntry {
+                session_id: String::new(),
+                session_epoch: 0,
+                source_prefix,
+                candidates: parsed,
+                filesystem,
+                reuse_hash,
+                reuse_scope: ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
         );
-    }
-
-    fn get_active_popup(&mut self, popup_key: &str) -> Option<ActivePopupEntry> {
-        self.active_popups.get(popup_key)
-    }
-
-    fn store_active_popup_parsed(
-        &mut self,
-        popup_key: &str,
-        prefix: String,
-        candidates: Arc<[Candidate]>,
-        filesystem: Arc<[Candidate]>,
-        reuse_hash: u64,
-    ) {
-        self.active_popups
-            .store(popup_key, prefix, candidates, filesystem, reuse_hash);
     }
 
     #[cfg(test)]
@@ -1347,9 +1309,9 @@ impl DaemonServer {
         tsv: String,
         filesystem: Arc<[Candidate]>,
     ) {
-        let reuse_hash = stable_hash_text(&tsv);
         let parsed: Arc<[Candidate]> = Arc::from(Candidate::parse_lines_dedup(&tsv));
-        self.store_active_popup_parsed(popup_key, prefix, parsed, filesystem, reuse_hash);
+        self.active_popups
+            .store(popup_key, prefix, parsed, filesystem);
     }
 
     fn maybe_reload_config(&mut self) {
@@ -1463,7 +1425,13 @@ impl DaemonServer {
             rt.wake.drain();
             while let Ok(done) = rt.rx.try_recv() {
                 if let Some(job) = rt.in_flight.remove(&done.job_id) {
-                    completed.push((job, done.listing));
+                    if now >= job.deadline {
+                        let was_cancelled = job.prepared.pending.cancel_token.is_cancelled();
+                        job.prepared.pending.cancel_token.cancel();
+                        expired_jobs.push((job, was_cancelled));
+                    } else {
+                        completed.push((job, done.listing));
+                    }
                 }
             }
             let expired_ids: Vec<u64> = rt
@@ -1473,16 +1441,17 @@ impl DaemonServer {
                 .collect();
             for id in expired_ids {
                 if let Some(job) = rt.in_flight.remove(&id) {
-                    job.cancel_token.cancel();
-                    expired_jobs.push(job);
+                    let was_cancelled = job.prepared.pending.cancel_token.is_cancelled();
+                    job.prepared.pending.cancel_token.cancel();
+                    expired_jobs.push((job, was_cancelled));
                 }
             }
         }
-        for job in expired_jobs {
-            let reply: &[u8] = if job.cancel_token.is_cancelled()
+        for (job, was_cancelled) in expired_jobs {
+            let reply: &[u8] = if was_cancelled
                 || !self
                     .dialogues
-                    .is_seq_current(&job.prepared.session_id, job.prepared.pending.seq)
+                    .is_seq_current(job.prepared.session_id(), job.prepared.seq())
             {
                 b"NOTHING\n"
             } else {
@@ -1494,27 +1463,50 @@ impl DaemonServer {
         }
         for (job, listing_res) in completed {
             response_buf.clear();
-            let buffer_for_edit = job.prepared.pending.lexical.buffer.clone();
-            let mut fuzzy = self.fuzzy.take().unwrap_or_default();
-            let instruction = {
-                let mut ctx = EngineContext {
-                    config: &self.config,
-                    config_gen: self.config_gen,
-                    theme: &self.theme,
-                    fuzzy: &mut fuzzy,
-                    cache: &mut self.candidate_cache,
-                    directory_cache: &mut self.directory_cache,
-                    dialogues: &mut self.dialogues,
-                };
-                finish_supply(&mut ctx, job.prepared, Some((job.dir_path, listing_res)))
-            };
-            self.fuzzy = Some(fuzzy);
+            let buffer_for_edit = job.prepared.pending.ask.lexical.buffer.clone();
+            let dir_path = job.dir_path;
+            let prepared = job.prepared;
+            let instruction = self
+                .with_engine_ctx(|ctx| finish_supply(ctx, prepared, Some((dir_path, listing_res))));
             write_instruction_or_error(&mut *response_buf, &instruction, Some(&buffer_for_edit));
             if let Some(next) = start_write(job.stream, response_buf, now) {
                 pending.push(next);
             }
             shrink_reusable_buf(response_buf);
         }
+    }
+
+    fn step_polled_connections(
+        &mut self,
+        polled_fds: &[libc::pollfd],
+        pending: &mut Vec<PendingConn>,
+        now: Instant,
+        read_scratch: &mut [u8],
+        response_buf: &mut Vec<u8>,
+    ) -> bool {
+        for i in (0..polled_fds.len()).rev() {
+            let revents = polled_fds[i].revents;
+            if revents == 0 {
+                if now >= pending[i].deadline() {
+                    let expired = pending.swap_remove(i);
+                    self.drop_pending_conn(expired);
+                }
+                continue;
+            }
+
+            let conn = pending.swap_remove(i);
+            let (next_conn, shutdown) =
+                self.step_pending_conn(conn, revents, now, read_scratch, response_buf);
+            if let Some(conn) = next_conn {
+                pending.push(conn);
+            }
+            shrink_reusable_buf(response_buf);
+            if shutdown {
+                info!("shutdown requested");
+                return true;
+            }
+        }
+        false
     }
 
     fn serve(&mut self, listener: UnixListener) -> io::Result<()> {
@@ -1567,7 +1559,11 @@ impl DaemonServer {
                 .async_runtime
                 .as_ref()
                 .and_then(|rt| rt.in_flight.values().map(|j| j.deadline).min());
-            let timeout_ms = if pending.is_empty() && in_flight_deadline.is_none() {
+            let dialogue_expiry = self.dialogues.nearest_pending_expiry();
+            let timeout_ms = if pending.is_empty()
+                && in_flight_deadline.is_none()
+                && dialogue_expiry.is_none()
+            {
                 -1
             } else {
                 let now = Instant::now();
@@ -1575,6 +1571,7 @@ impl DaemonServer {
                     .iter()
                     .map(|c| c.deadline())
                     .chain(in_flight_deadline)
+                    .chain(dialogue_expiry)
                     .map(|d| d.saturating_duration_since(now))
                     .min()
                     .unwrap_or(Duration::ZERO);
@@ -1604,40 +1601,14 @@ impl DaemonServer {
             let now = Instant::now();
             self.dialogues.reap_expired(now);
 
-            // Step polled pending connections FIRST while `poll_fds` indices
-            // still match `pending[0..polled_pending_len]`, then drain async
-            // worker results (which may push new `Writing` entries into `pending`).
             let pending_fd_offset = 1 + usize::from(accept_enabled);
-            for i in (0..polled_pending_len).rev() {
-                let revents = poll_fds[pending_fd_offset + i].revents;
-                if revents == 0 {
-                    if now >= pending[i].deadline() {
-                        let expired = pending.swap_remove(i);
-                        self.drop_pending_conn(expired);
-                    }
-                    continue;
-                }
-
-                let conn = pending.swap_remove(i);
-                let (next_conn, shutdown) = self.step_pending_conn(
-                    conn,
-                    revents,
-                    now,
-                    &mut read_scratch,
-                    &mut response_buf,
-                );
-                if let Some(conn) = next_conn {
-                    pending.push(conn);
-                }
-                shrink_reusable_buf(&mut response_buf);
-                if shutdown {
-                    info!("shutdown requested");
-                    shutting_down = true;
-                    break;
-                }
-            }
-
-            if shutting_down {
+            if self.step_polled_connections(
+                &poll_fds[pending_fd_offset..pending_fd_offset + polled_pending_len],
+                &mut pending,
+                now,
+                &mut read_scratch,
+                &mut response_buf,
+            ) {
                 break;
             }
 
@@ -2290,12 +2261,11 @@ impl DaemonServer {
                             metadata,
                         } => {
                             if let Some(ref key) = popup_key {
-                                self.store_active_popup_parsed(
+                                self.active_popups.store(
                                     key,
                                     prefix,
                                     rescued,
                                     file_candidates.clone(),
-                                    reuse_hash,
                                 );
                             }
                             let meta = metadata.unwrap_or_default();
@@ -2352,12 +2322,11 @@ impl DaemonServer {
                                     metadata,
                                 } => {
                                     if let Some(ref key) = popup_key {
-                                        self.store_active_popup_parsed(
+                                        self.active_popups.store(
                                             key,
                                             prefix,
                                             entry.candidates.clone(),
                                             file_candidates.clone(),
-                                            entry.reuse_hash,
                                         );
                                     }
                                     let meta = metadata.unwrap_or_default();
@@ -2391,14 +2360,17 @@ impl DaemonServer {
                     Arc::from(Candidate::parse_lines_dedup(&tsv));
                 // Update cache when context_key is provided with fresh candidates.
                 if let Some(ref key) = context_key {
-                    self.store_cached_candidates(
+                    self.candidate_cache.store(
                         key,
-                        String::new(),
-                        prefix.clone(),
-                        parsed_candidates.clone(),
-                        file_candidates.clone(),
-                        reuse_hash,
-                        ReuseScope::ExactSnapshotOnly { external_dir: None },
+                        CacheStoreEntry {
+                            session_id: String::new(),
+                            session_epoch: 0,
+                            source_prefix: prefix.clone(),
+                            candidates: parsed_candidates.clone(),
+                            filesystem: file_candidates.clone(),
+                            reuse_hash,
+                            reuse_scope: ReuseScope::ExactSnapshotOnly { external_dir: None },
+                        },
                     );
                 }
 
@@ -2437,12 +2409,11 @@ impl DaemonServer {
                         metadata,
                     } => {
                         if let Some(ref key) = popup_key {
-                            self.store_active_popup_parsed(
+                            self.active_popups.store(
                                 key,
                                 prefix,
                                 parsed_candidates,
                                 file_candidates.clone(),
-                                reuse_hash,
                             );
                         }
                         let meta = metadata.unwrap_or_default();
@@ -2531,7 +2502,7 @@ impl DaemonServer {
                                 .unwrap_or_default()
                         } else if context_key.is_none() {
                             if let Some(ref key) = popup_key {
-                                match self.get_active_popup(key) {
+                                match self.active_popups.get(key) {
                                     Some(active_popup) => {
                                         debug!(
                                             popup_key = key.as_str(),
@@ -2578,14 +2549,19 @@ impl DaemonServer {
                         let parsed: Arc<[Candidate]> =
                             Arc::from(Candidate::parse_lines_dedup(&tsv));
                         if let Some(ref key) = context_key {
-                            self.store_cached_candidates(
+                            self.candidate_cache.store(
                                 key,
-                                String::new(),
-                                prefix.clone(),
-                                parsed.clone(),
-                                file_candidates.clone(),
-                                reuse_hash,
-                                ReuseScope::ExactSnapshotOnly { external_dir: None },
+                                CacheStoreEntry {
+                                    session_id: String::new(),
+                                    session_epoch: 0,
+                                    source_prefix: prefix.clone(),
+                                    candidates: parsed.clone(),
+                                    filesystem: file_candidates.clone(),
+                                    reuse_hash,
+                                    reuse_scope: ReuseScope::ExactSnapshotOnly {
+                                        external_dir: None,
+                                    },
+                                },
                             );
                         }
                         parsed
@@ -2752,34 +2728,29 @@ impl DaemonServer {
                 let snapshot = match protocol::Snapshot::read_from(reader) {
                     Ok(snap) => snap,
                     Err(error) => {
-                        let _ = writeln!(writer, "ERROR {error}");
-                        let _ = writer.flush();
+                        reply_error(writer, error);
                         return RequestOutcome::Respond;
                     }
                 };
                 let lexical = match protocol::read_lexical_facts(reader, encoding) {
                     Ok(lex) => lex,
                     Err(error) => {
-                        let _ = writeln!(writer, "ERROR {error}");
-                        let _ = writer.flush();
+                        reply_error(writer, error);
                         return RequestOutcome::Respond;
                     }
                 };
+                if snapshot.session != session_id.as_bytes()
+                    || snapshot.before_cursor != lexical.buffer.as_bytes()[..lexical.cursor_byte]
+                    || snapshot.after_cursor != lexical.buffer.as_bytes()[lexical.cursor_byte..]
+                {
+                    reply_error(writer, "mismatched ask snapshot");
+                    return RequestOutcome::Respond;
+                }
                 let buffer_for_edit = lexical.buffer.clone();
                 let ask_session_id = session_id.clone();
-                let mut fuzzy = self.fuzzy.take().unwrap_or_default();
-                let instruction = {
-                    let mut ctx = EngineContext {
-                        config: &self.config,
-                        config_gen: self.config_gen,
-                        theme: &self.theme,
-                        fuzzy: &mut fuzzy,
-                        cache: &mut self.candidate_cache,
-                        directory_cache: &mut self.directory_cache,
-                        dialogues: &mut self.dialogues,
-                    };
+                let (instruction, evicted_sessions) = self.with_engine_ctx(|ctx| {
                     handle_ask(
-                        &mut ctx,
+                        ctx,
                         AskInput {
                             session_id,
                             seq,
@@ -2796,12 +2767,14 @@ impl DaemonServer {
                         },
                         Instant::now(),
                     )
-                };
-                self.fuzzy = Some(fuzzy);
-                if instruction != EngineInstruction::Nothing
-                    && let Some(rt) = self.async_runtime.as_ref()
-                {
-                    rt.cancel_session_jobs(&ask_session_id, Some(seq.saturating_sub(1)));
+                });
+                if let Some(rt) = self.async_runtime.as_ref() {
+                    for evicted in &evicted_sessions {
+                        rt.cancel_session_jobs(evicted, None);
+                    }
+                    if instruction != EngineInstruction::Nothing {
+                        rt.cancel_session_jobs(&ask_session_id, Some(seq.saturating_sub(1)));
+                    }
                 }
                 write_instruction_or_error(writer, &instruction, Some(&buffer_for_edit));
                 RequestOutcome::Respond
@@ -2816,8 +2789,7 @@ impl DaemonServer {
                 let post_snapshot = match protocol::Snapshot::read_from(reader) {
                     Ok(snap) => snap,
                     Err(error) => {
-                        let _ = writeln!(writer, "ERROR {error}");
-                        let _ = writer.flush();
+                        reply_error(writer, error);
                         return RequestOutcome::Respond;
                     }
                 };
@@ -2826,8 +2798,7 @@ impl DaemonServer {
                     match protocol::read_wire_candidates(reader, cand_count, &mut budget) {
                         Ok(c) => c,
                         Err(error) => {
-                            let _ = writeln!(writer, "ERROR {error}");
-                            let _ = writer.flush();
+                            reply_error(writer, error);
                             return RequestOutcome::Respond;
                         }
                     };
@@ -2835,21 +2806,22 @@ impl DaemonServer {
                     match protocol::read_fallback_symbols(reader, fallback_count, &mut budget) {
                         Ok(s) => s,
                         Err(error) => {
-                            let _ = writeln!(writer, "ERROR {error}");
-                            let _ = writer.flush();
+                            reply_error(writer, error);
                             return RequestOutcome::Respond;
                         }
                     };
                 let pending_lexical = self.dialogues.pending_lexical(&session_id, seq);
                 let mut native_candidates = Vec::with_capacity(wire_candidates.len());
                 if let Some(ref lex) = pending_lexical {
+                    let shared_query: Arc<str> = Arc::from(lex.prefix_to_cursor.as_str());
                     for wc in wire_candidates {
-                        match wc.into_candidate(lex) {
+                        match wc.into_candidate(lex, &shared_query) {
                             Ok(c) => native_candidates.push(c),
                             Err(span_err) => {
-                                let _ =
-                                    writeln!(writer, "ERROR invalid candidate span: {span_err}");
-                                let _ = writer.flush();
+                                reply_error(
+                                    writer,
+                                    format_args!("invalid candidate span: {span_err}"),
+                                );
                                 return RequestOutcome::Respond;
                             }
                         }
@@ -2862,24 +2834,10 @@ impl DaemonServer {
                     native_candidates,
                     fallback_symbols,
                 };
-                // Validate session, SeqGuard, TTL, CancelToken, and Rule 8.2
-                // BEFORE any worker offload or filesystem I/O.
-                let mut fuzzy = self.fuzzy.take().unwrap_or_default();
-                let prep = {
-                    let mut ctx = EngineContext {
-                        config: &self.config,
-                        config_gen: self.config_gen,
-                        theme: &self.theme,
-                        fuzzy: &mut fuzzy,
-                        cache: &mut self.candidate_cache,
-                        directory_cache: &mut self.directory_cache,
-                        dialogues: &mut self.dialogues,
-                    };
-                    prepare_supply(&mut ctx, supply_input, Instant::now())
-                };
+                let prep =
+                    self.with_engine_ctx(|ctx| prepare_supply(ctx, supply_input, Instant::now()));
                 let prepared = match prep {
                     SupplyPrep::Immediate(instruction) => {
-                        self.fuzzy = Some(fuzzy);
                         write_instruction_or_error(
                             writer,
                             &instruction,
@@ -2895,65 +2853,54 @@ impl DaemonServer {
                     && let Ok(reply_stream) = stream.try_clone()
                 {
                     let job_id = rt.next_job_id;
-                    rt.next_job_id = rt.next_job_id.wrapping_add(1).max(1);
+                    rt.next_job_id += 1;
                     let guard = NotifyOnDrop {
                         tx: Some(rt.tx.clone()),
                         wake: rt.wake.notifier(),
                         job_id,
                     };
                     let dir_for_worker = dir_path.clone();
-                    let submit_res =
-                        rt.pool
-                            .submit(session_id.clone(), Arc::clone(&cancel_token), move |tok| {
-                                let listing =
-                                    DirectoryListing::read_cancellable(&dir_for_worker, &|| {
-                                        tok.is_cancelled()
-                                    });
-                                guard.finish(listing);
-                            });
+                    let submit_res = rt
+                        .pool
+                        .submit(session_id.clone(), cancel_token, move |tok| {
+                            let listing =
+                                DirectoryListing::read_cancellable(&dir_for_worker, &|| {
+                                    tok.is_cancelled()
+                                });
+                            guard.finish(listing);
+                        });
                     match submit_res {
                         Ok(()) => {
-                            self.fuzzy = Some(fuzzy);
                             rt.in_flight.insert(
                                 job_id,
                                 InFlightSupply {
                                     stream: reply_stream,
                                     prepared,
                                     dir_path,
-                                    cancel_token,
                                     deadline: Instant::now() + IO_TIMEOUT,
                                 },
                             );
                             return RequestOutcome::HandedOff;
                         }
                         Err(SubmitError::QueueFull | SubmitError::ShuttingDown) => {
-                            self.fuzzy = Some(fuzzy);
-                            let _ = writeln!(writer, "ERROR busy");
-                            let _ = writer.flush();
+                            reply_error(writer, "busy");
                             return RequestOutcome::Respond;
                         }
                     }
                 }
-                let buffer_for_edit = prepared.pending.lexical.buffer.clone();
-                let instruction = {
-                    let mut ctx = EngineContext {
-                        config: &self.config,
-                        config_gen: self.config_gen,
-                        theme: &self.theme,
-                        fuzzy: &mut fuzzy,
-                        cache: &mut self.candidate_cache,
-                        directory_cache: &mut self.directory_cache,
-                        dialogues: &mut self.dialogues,
-                    };
-                    finish_supply(&mut ctx, prepared, None)
-                };
-                self.fuzzy = Some(fuzzy);
+                let buffer_for_edit = prepared.pending.ask.lexical.buffer.clone();
+                let instruction = self.with_engine_ctx(|ctx| finish_supply(ctx, prepared, None));
                 write_instruction_or_error(writer, &instruction, Some(&buffer_for_edit));
                 RequestOutcome::Respond
             }
             TextRequest::Cancel { session_id, seq } => {
-                self.dialogues.cancel_request(&session_id, seq);
+                let evicted =
+                    self.dialogues
+                        .cancel_request(&session_id, seq, &mut self.candidate_cache);
                 if let Some(rt) = self.async_runtime.as_ref() {
+                    for evicted_sid in &evicted {
+                        rt.cancel_session_jobs(evicted_sid, None);
+                    }
                     rt.cancel_session_jobs(&session_id, Some(seq));
                 }
                 let _ = writeln!(writer, "OK");
@@ -6977,7 +6924,7 @@ mod tests {
         // The fresh gather did not confirm these, so the cache must not revive them.
         assert!(!tty.contains("README.mdx.bak"), "tty was: {tty:?}");
         assert!(!tty.contains("Rakefile"), "tty was: {tty:?}");
-        let active = server.get_active_popup("popup-1").unwrap();
+        let active = server.active_popups.get("popup-1").unwrap();
         assert_eq!(active.candidates.len(), 1);
         assert_eq!(active.candidates[0].text, "README.md");
         assert_eq!(active.candidates[0].kind, "file");
@@ -7419,7 +7366,7 @@ mod tests {
             Arc::default(),
         );
 
-        let entry = server.get_active_popup("popup-1").unwrap();
+        let entry = server.active_popups.get("popup-1").unwrap();
 
         assert_eq!(entry.prefix, "git");
         assert_eq!(entry.candidates.len(), 1);

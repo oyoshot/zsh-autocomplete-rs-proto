@@ -302,9 +302,6 @@ impl FuzzyMatcher {
             .collect()
     }
 
-    /// Retain candidates explicitly prematched by their source for this exact
-    /// `query` (such as PowerShell path normalization or case-folded directory
-    /// filtering). Any change to `query` automatically invalidates the bypass.
     fn include_prematched_for_query(
         &self,
         candidates: &[Candidate],
@@ -312,13 +309,16 @@ impl FuzzyMatcher {
         fuzzy_scope: Option<&[usize]>,
         matches: &mut Vec<ScoredMatch>,
     ) {
+        if matches.len() == candidates.len() {
+            return;
+        }
         let has_prematched = match fuzzy_scope {
             Some(scope) => scope
                 .iter()
                 .any(|&idx| candidates[idx].is_prematched_for(query)),
             None => candidates.iter().any(|c| c.is_prematched_for(query)),
         };
-        if !has_prematched || matches.len() == candidates.len() {
+        if !has_prematched {
             return;
         }
         let mut matched = vec![false; candidates.len()];
@@ -326,27 +326,17 @@ impl FuzzyMatcher {
             matched[row.candidate_idx] = true;
         }
         let previous_len = matches.len();
+        let mut push_if_prematched = |idx: usize| {
+            if !matched[idx] && candidates[idx].is_prematched_for(query) {
+                matches.push(ScoredMatch {
+                    candidate_idx: idx,
+                    score: 0,
+                });
+            }
+        };
         match fuzzy_scope {
-            Some(scope) => {
-                for &idx in scope {
-                    if !matched[idx] && candidates[idx].is_prematched_for(query) {
-                        matches.push(ScoredMatch {
-                            candidate_idx: idx,
-                            score: 0,
-                        });
-                    }
-                }
-            }
-            None => {
-                for (idx, candidate) in candidates.iter().enumerate() {
-                    if !matched[idx] && candidate.is_prematched_for(query) {
-                        matches.push(ScoredMatch {
-                            candidate_idx: idx,
-                            score: 0,
-                        });
-                    }
-                }
-            }
+            Some(scope) => scope.iter().copied().for_each(&mut push_if_prematched),
+            None => (0..candidates.len()).for_each(&mut push_if_prematched),
         }
         if matches.len() != previous_len {
             sort_scored_matches(matches, candidates, &self.kind_order);
@@ -1875,19 +1865,13 @@ mod tests {
     #[test]
     fn query_bound_prematched_candidate_survives_only_for_its_exact_query() {
         let mut m = FuzzyMatcher::new();
-        let mut c = Candidate::parse_line("'./sub/hello world.txt'\tfile\tfile");
-        c.set_prematched_for_query(Some("sub/hel".into()));
-        // Query does not match the quoted/normalized text directly under strict
-        // subsequence if characters diverge (e.g. Windows backslash vs slash):
         let mut norm = Candidate::parse_line("'./sub/hello world.txt'\tfile\tfile");
-        norm.set_prematched_for_query(Some("sub\\hel".into()));
-        let candidates = vec![norm, c];
+        norm.set_prematched_for_query(Some(std::sync::Arc::from("sub\\hel")));
+        let candidates = vec![norm];
 
-        // Exact bound query keeps the normalized candidate.
         let exact = m.filter_matches(&candidates, "sub\\hel", None);
         assert!(exact.iter().any(|r| r.candidate_idx == 0));
 
-        // Changing the query invalidates the prematched bypass immediately.
         let drifted = m.filter_matches(&candidates, "sub\\xyz", None);
         assert!(!drifted.iter().any(|r| r.candidate_idx == 0));
     }

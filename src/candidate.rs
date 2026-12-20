@@ -2,10 +2,11 @@ use crate::config::{Abbreviation, SuffixConfig};
 use crate::domain::{EditSpan, InsertionPayload, PayloadSpelling};
 use std::collections::HashMap;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf, is_separator};
+use std::sync::Arc;
 
 /// Optional per-candidate dialogue metadata boxed behind a single pointer so
-/// common native candidates pay only 8 bytes and zero extra allocations.
-#[derive(Clone, Debug, Default)]
+/// common native candidates incur no extra heap allocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CandidateExtras {
     /// Optional per-candidate replacement span (validated UTF-8 byte offsets)
     /// when a candidate replaces a different range than the token's default
@@ -18,9 +19,9 @@ pub struct CandidateExtras {
     /// Optional adapter-supplied suffix override for a native candidate.
     pub explicit_suffix: Option<String>,
     /// Query-bound prematched marker: this candidate was already verified by
-    /// its source (e.g., native completer path normalization or filesystem
-    /// case-folded prefix check) ONLY for this exact query string.
-    pub prematched_for_query: Option<String>,
+    /// its source ONLY for this exact query string. Shared via `Arc<str>` across
+    /// candidates from the same query to prevent per-candidate prefix amplification.
+    pub prematched_for_query: Option<Arc<str>>,
 }
 
 impl CandidateExtras {
@@ -32,12 +33,7 @@ impl CandidateExtras {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.explicit_suffix.as_ref().map_or(0, String::capacity)
-            + self
-                .prematched_for_query
-                .as_ref()
-                .map_or(0, String::capacity)
+        size_of::<Self>() + self.explicit_suffix.as_ref().map_or(0, String::capacity)
     }
 }
 
@@ -71,7 +67,7 @@ pub struct SourceGroup {
 impl SourceGroup {
     /// Parses a group number and a comma-separated order: `keep`, or any of
     /// `numeric` and `reverse`. Unknown orders are ignored.
-    fn parse(index: Option<&str>, order: Option<&str>) -> Self {
+    pub(crate) fn parse(index: Option<&str>, order: Option<&str>) -> Self {
         let mut group = Self {
             index: index.and_then(|i| i.parse().ok()).unwrap_or(0),
             ..Self::default()
@@ -142,7 +138,7 @@ impl Candidate {
             .and_then(|e| e.prematched_for_query.as_deref())
     }
 
-    pub fn set_prematched_for_query(&mut self, query: Option<String>) {
+    pub fn set_prematched_for_query(&mut self, query: Option<Arc<str>>) {
         if let Some(query) = query {
             self.extras
                 .get_or_insert_with(|| Box::new(CandidateExtras::default()))
@@ -155,13 +151,70 @@ impl Candidate {
         }
     }
 
-    /// True only when this candidate was prematched by its source for this exact `query`.
     pub fn is_prematched_for(&self, query: &str) -> bool {
         self.prematched_for_query()
             .is_some_and(|bound| bound == query)
     }
 
-    /// Resolve the explicit `InsertionPayload` for this candidate given suffix policy.
+    fn split_base_and_suffix(
+        &self,
+        suffixes: &SuffixConfig,
+        is_command_position: bool,
+        dismiss: bool,
+    ) -> (&str, String) {
+        if let Some(sfx) = self
+            .extras
+            .as_deref()
+            .and_then(|e| e.explicit_suffix.as_deref())
+        {
+            let mut suffix = sfx.to_string();
+            if dismiss && !suffix.ends_with(|c| c == ' ' || is_separator(c)) {
+                suffix.push(' ');
+            }
+            return (self.text.as_str(), suffix);
+        }
+
+        if is_command_position
+            && self.kind.is_empty()
+            && !self.text.ends_with(is_separator)
+            && !self.text.contains(is_separator)
+        {
+            let command_suffix = suffixes.suffix_for_kind("command").unwrap_or(" ");
+            let mut suffix = if command_suffix.is_empty() || self.text.ends_with(command_suffix) {
+                String::new()
+            } else {
+                command_suffix.to_string()
+            };
+            if dismiss
+                && !suffix.ends_with(|c| c == ' ' || is_separator(c))
+                && !(suffix.is_empty() && self.text.ends_with(|c| c == ' ' || is_separator(c)))
+            {
+                suffix.push(' ');
+            }
+            return (self.text.as_str(), suffix);
+        }
+
+        let base_text = self
+            .kind
+            .eq("directory")
+            .then(|| self.text.strip_suffix(is_separator))
+            .flatten()
+            .filter(|base| !base.is_empty())
+            .unwrap_or(&self.text);
+
+        let mut suffix = match suffixes.suffix_for_kind(self.base_kind()) {
+            Some(sfx) if !sfx.is_empty() && !base_text.ends_with(sfx) => sfx.to_string(),
+            _ => String::new(),
+        };
+        if dismiss
+            && !suffix.ends_with(|c| c == ' ' || is_separator(c))
+            && !(suffix.is_empty() && base_text.ends_with(|c| c == ' ' || is_separator(c)))
+        {
+            suffix.push(' ');
+        }
+        (base_text, suffix)
+    }
+
     pub fn resolve_insertion_payload(
         &self,
         suffixes: &SuffixConfig,
@@ -193,43 +246,8 @@ impl Candidate {
             .as_deref()
             .and_then(|e| e.spelling)
             .unwrap_or(PayloadSpelling::PreQuoted);
-        let explicit_suffix = self
-            .extras
-            .as_deref()
-            .and_then(|e| e.explicit_suffix.as_deref());
-        let (base_text, suffix) = match explicit_suffix {
-            Some(sfx) => {
-                let mut suffix = sfx.to_string();
-                if dismiss && !suffix.ends_with(|c| c == ' ' || is_separator(c)) {
-                    suffix.push(' ');
-                }
-                (self.text.as_str(), suffix)
-            }
-            None => {
-                let full = if dismiss {
-                    self.text_for_dismiss_with_space(suffixes, is_command_position)
-                } else {
-                    self.text_with_suffix_for_command_position(suffixes, is_command_position)
-                };
-                if let Some(sfx) = full.strip_prefix(self.text.as_str()) {
-                    (self.text.as_str(), sfx.to_string())
-                } else {
-                    return match spelling {
-                        PayloadSpelling::Unquoted => InsertionPayload::UnquotedLiteral {
-                            text: full,
-                            suffix: String::new(),
-                        },
-                        PayloadSpelling::Literal => InsertionPayload::LiteralWithCursor {
-                            text: full,
-                            cursor_offset: self.cursor_offset,
-                        },
-                        PayloadSpelling::PreQuoted => {
-                            InsertionPayload::PreQuotedNative { text: full }
-                        }
-                    };
-                }
-            }
-        };
+        let (base_text, suffix) =
+            self.split_base_and_suffix(suffixes, is_command_position, dismiss);
         match spelling {
             PayloadSpelling::Unquoted => InsertionPayload::UnquotedLiteral {
                 text: base_text.to_string(),
@@ -374,11 +392,30 @@ impl Candidate {
     }
 
     pub fn dedup_in_place(candidates: &mut Vec<Self>) {
+        #[derive(Hash, PartialEq, Eq)]
+        struct DedupKey {
+            text: String,
+            kind: String,
+            replace_span: Option<EditSpan>,
+            spelling: Option<PayloadSpelling>,
+            explicit_suffix: Option<String>,
+        }
+
         let mut deduped: Vec<Self> = Vec::with_capacity(candidates.len());
-        let mut indices_by_identity: HashMap<(String, String), usize> =
+        let mut indices_by_identity: HashMap<DedupKey, usize> =
             HashMap::with_capacity(candidates.len());
         for candidate in candidates.drain(..) {
-            let identity = (candidate.text.clone(), candidate.kind.clone());
+            let (replace_span, spelling, explicit_suffix) =
+                candidate.extras.as_deref().map_or((None, None, None), |e| {
+                    (e.replace_span, e.spelling, e.explicit_suffix.clone())
+                });
+            let identity = DedupKey {
+                text: candidate.text.clone(),
+                kind: candidate.kind.clone(),
+                replace_span,
+                spelling,
+                explicit_suffix,
+            };
             if let Some(&index) = indices_by_identity.get(&identity) {
                 let existing = &mut deduped[index];
                 if existing.description.is_empty() {
@@ -393,12 +430,21 @@ impl Candidate {
     }
 
     pub fn parse_lines_dedup(input: &str) -> Vec<Self> {
-        let mut candidates: Vec<Self> = input
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(Self::parse_line)
-            .collect();
-        Self::dedup_in_place(&mut candidates);
+        let mut candidates: Vec<Self> = Vec::new();
+        let mut indices_by_identity: HashMap<(String, String), usize> = HashMap::new();
+        for line in input.lines().filter(|line| !line.is_empty()) {
+            let candidate = Self::parse_line(line);
+            let identity = (candidate.text.clone(), candidate.kind.clone());
+            if let Some(&index) = indices_by_identity.get(&identity) {
+                let existing = &mut candidates[index];
+                if existing.description.is_empty() {
+                    existing.description = candidate.description;
+                }
+            } else {
+                indices_by_identity.insert(identity, candidates.len());
+                candidates.push(candidate);
+            }
+        }
         candidates
     }
 

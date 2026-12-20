@@ -878,6 +878,25 @@ impl TextSessionRequest {
     }
 }
 
+fn push_filesystem_option_tokens(line: &mut String, options: FilesystemOptions) {
+    for (enabled, flag) in [
+        (options.ignore_case, " filesystem_ignore_case=1"),
+        (
+            options.ignore_parent_case,
+            " filesystem_ignore_parent_case=1",
+        ),
+        (options.include_hidden, " filesystem_include_hidden=1"),
+        (
+            options.absolute_insertion,
+            " filesystem_absolute_insertion=1",
+        ),
+    ] {
+        if enabled {
+            line.push_str(flag);
+        }
+    }
+}
+
 impl TextCompleteRequest {
     pub fn header_line(&self) -> String {
         let mut line = format!(
@@ -898,28 +917,7 @@ impl TextCompleteRequest {
             self.term_rows
         );
         if self.filesystem {
-            for (enabled, flag) in [
-                (
-                    self.filesystem_options.ignore_case,
-                    " filesystem_ignore_case=1",
-                ),
-                (
-                    self.filesystem_options.ignore_parent_case,
-                    " filesystem_ignore_parent_case=1",
-                ),
-                (
-                    self.filesystem_options.include_hidden,
-                    " filesystem_include_hidden=1",
-                ),
-                (
-                    self.filesystem_options.absolute_insertion,
-                    " filesystem_absolute_insertion=1",
-                ),
-            ] {
-                if enabled {
-                    line.push_str(flag);
-                }
-            }
+            push_filesystem_option_tokens(&mut line, self.filesystem_options);
         }
         if self.literal_paths {
             line.push_str(" literal_paths=1");
@@ -1356,14 +1354,7 @@ impl Snapshot {
         for field in &mut fields {
             let mut length = String::new();
             reader.read_line(&mut length)?;
-            // Exactly what `write_to` writes: a frame has one spelling.
-            let canonical = length.strip_suffix('\n').filter(|digits| {
-                !digits.is_empty()
-                    && digits.bytes().all(|byte| byte.is_ascii_digit())
-                    && (digits.len() == 1 || !digits.starts_with('0'))
-            });
-            let length: usize = canonical
-                .and_then(|digits| digits.parse().ok())
+            let length = parse_canonical_len(length.as_bytes())
                 .ok_or_else(|| invalid("invalid snapshot field length"))?;
             if length > Self::MAX_FIELD_BYTES {
                 return Err(invalid("snapshot field too long"));
@@ -1480,6 +1471,18 @@ pub fn encode_length_prefixed_key(fields: &[&[u8]]) -> Option<String> {
     Some(key)
 }
 
+/// Parse a canonical decimal length line (`0\n` or `[1-9][0-9]*\n`, no sign/CR/padding).
+pub(crate) fn parse_canonical_len(line: &[u8]) -> Option<usize> {
+    let digits = line.strip_suffix(b"\n")?;
+    if digits.is_empty()
+        || !digits.iter().all(u8::is_ascii_digit)
+        || (digits.len() > 1 && digits[0] == b'0')
+    {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
 fn write_length_field(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     writeln!(writer, "{}", bytes.len())?;
     writer.write_all(bytes)?;
@@ -1493,13 +1496,7 @@ fn read_length_utf8_field(
     let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
     let mut length = String::new();
     reader.read_line(&mut length)?;
-    let canonical = length.strip_suffix('\n').filter(|digits| {
-        !digits.is_empty()
-            && digits.bytes().all(|byte| byte.is_ascii_digit())
-            && (digits.len() == 1 || !digits.starts_with('0'))
-    });
-    let len: usize = canonical
-        .and_then(|digits| digits.parse().ok())
+    let len = parse_canonical_len(length.as_bytes())
         .ok_or_else(|| invalid("invalid framed field length"))?;
     *remaining_bytes = remaining_bytes
         .checked_sub(len)
@@ -1531,28 +1528,7 @@ impl TextAskRequest {
         if self.accept_single {
             line.push_str(" accept_single=1");
         }
-        for (enabled, flag) in [
-            (
-                self.filesystem_options.ignore_case,
-                " filesystem_ignore_case=1",
-            ),
-            (
-                self.filesystem_options.ignore_parent_case,
-                " filesystem_ignore_parent_case=1",
-            ),
-            (
-                self.filesystem_options.include_hidden,
-                " filesystem_include_hidden=1",
-            ),
-            (
-                self.filesystem_options.absolute_insertion,
-                " filesystem_absolute_insertion=1",
-            ),
-        ] {
-            if enabled {
-                line.push_str(flag);
-            }
-        }
+        push_filesystem_option_tokens(&mut line, self.filesystem_options);
         line
     }
 }
@@ -1660,6 +1636,7 @@ impl WireCandidate {
     pub fn into_candidate(
         self,
         lexical: &LexicalFacts,
+        shared_query: &std::sync::Arc<str>,
     ) -> Result<Candidate, crate::domain::SpanError> {
         let replace_span = match self.raw_replace_span {
             Some((s, e)) => Some(
@@ -1669,23 +1646,13 @@ impl WireCandidate {
             ),
             None => None,
         };
-        let mut group = SourceGroup {
-            index: self.group_index,
-            ..SourceGroup::default()
-        };
-        for ord in self.group_order.split(',') {
-            match ord {
-                "keep" => group.keep_order = true,
-                "numeric" => group.numeric = true,
-                "reverse" => group.reverse = true,
-                _ => {}
-            }
-        }
+        let group_idx = self.group_index.to_string();
+        let group = SourceGroup::parse(Some(group_idx.as_str()), Some(self.group_order.as_str()));
         let extras = crate::candidate::CandidateExtras {
             replace_span,
             spelling: self.payload_kind,
             explicit_suffix: (!self.suffix.is_empty()).then_some(self.suffix),
-            prematched_for_query: self.prematched.then(|| lexical.prefix_to_cursor.clone()),
+            prematched_for_query: self.prematched.then(|| std::sync::Arc::clone(shared_query)),
         };
         Ok(Candidate {
             text: self.text,
@@ -1830,34 +1797,32 @@ pub fn read_fallback_symbols(
     Ok(out)
 }
 
+fn format_gather_line(seq: u64, fallback_cmd_prefix: Option<&str>) -> String {
+    match fallback_cmd_prefix {
+        Some(prefix) => format!(
+            "GATHER seq={seq} fallback_cmd_hex={}",
+            encode_hex_bytes(prefix.as_bytes())
+        ),
+        None => format!("GATHER seq={seq}"),
+    }
+}
+
 fn format_edit_line(
     start: usize,
     end: usize,
     encoding: OffsetEncoding,
     payload: &InsertionPayload,
+    encoded_cursor_offset: Option<usize>,
     chain: bool,
     execute: bool,
-    convert_cursor_offset: bool,
 ) -> String {
     use std::fmt::Write as _;
-    let (kind, text, suffix, cursor_offset) = match payload {
+    let (kind, text, suffix) = match payload {
         InsertionPayload::UnquotedLiteral { text, suffix } => {
-            ("unquoted", text.as_str(), suffix.as_str(), None)
+            ("unquoted", text.as_str(), suffix.as_str())
         }
-        InsertionPayload::PreQuotedNative { text } => ("prequoted", text.as_str(), "", None),
-        InsertionPayload::LiteralWithCursor {
-            text,
-            cursor_offset,
-        } => {
-            let encoded = cursor_offset.and_then(|scalar| {
-                if convert_cursor_offset {
-                    encoding.from_scalar_offset(text, scalar)
-                } else {
-                    Some(scalar)
-                }
-            });
-            ("literal", text.as_str(), "", encoded)
-        }
+        InsertionPayload::PreQuotedNative { text } => ("prequoted", text.as_str(), ""),
+        InsertionPayload::LiteralWithCursor { text, .. } => ("literal", text.as_str(), ""),
     };
     let mut line = format!(
         "EDIT start={start} end={end} encoding={} payload={kind} chain={} execute={}",
@@ -1865,7 +1830,7 @@ fn format_edit_line(
         u8::from(chain),
         u8::from(execute),
     );
-    if let Some(offset) = cursor_offset {
+    if let Some(offset) = encoded_cursor_offset {
         let _ = write!(&mut line, " cursor_offset={offset}");
     }
     let _ = write!(
@@ -1878,7 +1843,7 @@ fn format_edit_line(
 }
 
 /// Encode one of the finite six `EngineInstruction` responses on the wire.
-/// For `Edit`, `buffer` is used to convert the validated UTF-8 byte `EditSpan`
+/// For `Edit`, `buffer` is required to convert the validated UTF-8 byte `EditSpan`
 /// back into the adapter's `OffsetEncoding`, and any scalar `cursor_offset` is
 /// converted into the same `OffsetEncoding`.
 pub fn write_engine_instruction(
@@ -1911,11 +1876,11 @@ pub fn write_engine_instruction(
             seq,
             fallback_cmd_prefix,
         } => {
-            let reply = WireDialogueReply::Gather {
-                seq: *seq,
-                fallback_cmd_prefix: fallback_cmd_prefix.clone(),
-            };
-            writeln!(writer, "{}", reply.format_header_line())?;
+            writeln!(
+                writer,
+                "{}",
+                format_gather_line(*seq, fallback_cmd_prefix.as_deref())
+            )?;
             writer.flush()
         }
         EngineInstruction::Edit {
@@ -1925,16 +1890,36 @@ pub fn write_engine_instruction(
             chain,
             execute,
         } => {
-            let (start, end) = match buffer {
-                Some(buf) => encoding
-                    .denormalize_span(buf, *span)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-                None => (span.start, span.end),
+            let buf = buffer.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "missing buffer for EDIT span denormalization",
+                )
+            })?;
+            let (start, end) = encoding
+                .denormalize_span(buf, *span)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let encoded_cursor_offset = match payload {
+                InsertionPayload::LiteralWithCursor {
+                    text,
+                    cursor_offset: Some(scalar),
+                } => Some(encoding.from_scalar_offset(text, *scalar).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid EDIT cursor_offset")
+                })?),
+                _ => None,
             };
             writeln!(
                 writer,
                 "{}",
-                format_edit_line(start, end, *encoding, payload, *chain, *execute, true)
+                format_edit_line(
+                    start,
+                    end,
+                    *encoding,
+                    payload,
+                    encoded_cursor_offset,
+                    *chain,
+                    *execute,
+                )
             )?;
             writer.flush()
         }
@@ -1973,20 +1958,20 @@ impl WireDialogueReply {
             Self::Draw {
                 metadata,
                 tty_bytes,
-            } => format!("OK {metadata} tty_len={}", tty_bytes.len()),
+            } => {
+                if metadata.is_empty() {
+                    format!("OK tty_len={}", tty_bytes.len())
+                } else {
+                    format!("OK {metadata} tty_len={}", tty_bytes.len())
+                }
+            }
             Self::Clear => "CLEAR".to_string(),
             Self::Nothing => "NOTHING".to_string(),
             Self::UseNative => "USE_NATIVE".to_string(),
             Self::Gather {
                 seq,
                 fallback_cmd_prefix,
-            } => match fallback_cmd_prefix {
-                Some(prefix) => format!(
-                    "GATHER seq={seq} fallback_cmd_hex={}",
-                    encode_hex_bytes(prefix.as_bytes())
-                ),
-                None => format!("GATHER seq={seq}"),
-            },
+            } => format_gather_line(*seq, fallback_cmd_prefix.as_deref()),
             Self::Edit {
                 start,
                 end,
@@ -1994,7 +1979,21 @@ impl WireDialogueReply {
                 payload,
                 chain,
                 execute,
-            } => format_edit_line(*start, *end, *encoding, payload, *chain, *execute, false),
+            } => {
+                let encoded_cursor = match payload {
+                    InsertionPayload::LiteralWithCursor { cursor_offset, .. } => *cursor_offset,
+                    _ => None,
+                };
+                format_edit_line(
+                    *start,
+                    *end,
+                    *encoding,
+                    payload,
+                    encoded_cursor,
+                    *chain,
+                    *execute,
+                )
+            }
             Self::Error(msg) => format!("ERROR {msg}"),
         }
     }
@@ -2006,6 +2005,12 @@ pub fn read_dialogue_reply(reader: &mut impl BufRead) -> io::Result<WireDialogue
     let n = reader.read_line(&mut line)?;
     if n == 0 {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty reply"));
+    }
+    if !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated reply line",
+        ));
     }
     let header = trim_line_end(&line);
     if header == "CLEAR" {
@@ -2059,7 +2064,7 @@ pub fn read_dialogue_reply(reader: &mut impl BufRead) -> io::Result<WireDialogue
     if let Some(rest) = header.strip_prefix("EDIT ") {
         let mut start = None;
         let mut end = None;
-        let mut encoding = OffsetEncoding::Utf8Bytes;
+        let mut encoding = None;
         let mut payload_kind = None;
         let mut chain = false;
         let mut execute = false;
@@ -2072,8 +2077,10 @@ pub fn read_dialogue_reply(reader: &mut impl BufRead) -> io::Result<WireDialogue
             } else if let Some(v) = tok.strip_prefix("end=") {
                 end = v.parse().ok();
             } else if let Some(v) = tok.strip_prefix("encoding=") {
-                encoding = OffsetEncoding::parse_wire(v)
-                    .ok_or_else(|| invalid("invalid EDIT encoding"))?;
+                encoding = Some(
+                    OffsetEncoding::parse_wire(v)
+                        .ok_or_else(|| invalid("invalid EDIT encoding"))?,
+                );
             } else if let Some(v) = tok.strip_prefix("payload=") {
                 payload_kind = Some(v);
             } else if let Some(v) = tok.strip_prefix("chain=") {
@@ -2089,6 +2096,7 @@ pub fn read_dialogue_reply(reader: &mut impl BufRead) -> io::Result<WireDialogue
             }
         }
         let text = text.ok_or_else(|| invalid("missing text_hex in EDIT"))?;
+        let encoding = encoding.ok_or_else(|| invalid("missing encoding in EDIT"))?;
         let payload = match payload_kind {
             Some("unquoted") => InsertionPayload::UnquotedLiteral { text, suffix },
             Some("prequoted") => InsertionPayload::PreQuotedNative { text },

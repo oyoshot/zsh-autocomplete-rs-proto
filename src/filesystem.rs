@@ -90,22 +90,26 @@ impl DirStamp {
     }
 }
 
-/// Query-independent entry obtained from a single directory enumeration.
-///
-/// `file_type_dir` records `Some(true)` for regular directories, `Some(false)`
-/// for non-directory non-symlinks, and `None` for symlinks (or unknown types)
-/// so symlink targets are only `stat(2)`-ed if the entry actually matches a
-/// query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Directory,
+    NonDirectory,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryEntry {
     pub name: String,
-    pub file_type_dir: Option<bool>,
+    pub kind: EntryKind,
 }
 
 impl DirectoryEntry {
     fn is_directory(&self, abs_dir: &Path) -> bool {
-        self.file_type_dir
-            .unwrap_or_else(|| abs_dir.join(&self.name).is_dir())
+        match self.kind {
+            EntryKind::Directory => true,
+            EntryKind::NonDirectory => false,
+            EntryKind::Unknown => abs_dir.join(&self.name).is_dir(),
+        }
     }
 }
 
@@ -162,24 +166,20 @@ impl DirectoryListing {
             let Some(name_text) = name.to_str() else {
                 continue;
             };
-            let file_type_dir = match entry.file_type() {
-                Ok(kind) if kind.is_dir() => Some(true),
-                Ok(kind) if kind.is_symlink() => None,
-                Ok(_) => Some(false),
-                Err(_) => Some(false),
+            let kind = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => EntryKind::Directory,
+                Ok(ft) if ft.is_symlink() => EntryKind::Unknown,
+                Ok(_) => EntryKind::NonDirectory,
+                Err(_) => EntryKind::Unknown,
             };
             let owned = name_text.to_owned();
             retained_bytes =
                 retained_bytes.saturating_add(size_of::<DirectoryEntry>() + owned.capacity());
-            entries.push(DirectoryEntry {
-                name: owned,
-                file_type_dir,
-            });
+            entries.push(DirectoryEntry { name: owned, kind });
         }
         if is_cancelled() {
             return Err(CollectionError::Cancelled);
         }
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
         let stamp_after = DirStamp::capture(directory);
         let stamp = match (stamp_before, stamp_after) {
             (Some(a), Some(b)) if a == b => Some(b),
@@ -235,32 +235,15 @@ impl DirectoryListingCache {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.total_bytes = 0;
-    }
-
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn total_bytes(&self) -> usize {
-        self.total_bytes
     }
 
     pub fn has_fresh(&self, directory: &Path) -> bool {
         self.entries
             .get(directory)
             .is_some_and(DirectoryListing::is_fresh)
-    }
-
-    pub fn insert_listing(&mut self, listing: DirectoryListing) {
-        self.insert(listing);
     }
 
     #[cfg(test)]
@@ -379,7 +362,7 @@ impl FilesystemQuery {
         match lexical.token_topology {
             TokenTopology::ShellVirtualNamespace => return None,
             TokenTopology::BareWord => {
-                if lexical.command_position.is_command_word() {
+                if lexical.command_position != crate::domain::CommandPosition::Argument {
                     return None;
                 }
             }
@@ -451,9 +434,9 @@ impl FilesystemQuery {
         self.collect_cached_with_precomputed(cache, None, is_cancelled)
     }
 
-    /// Like `collect_cached`, but consumes a precomputed worker result for
-    /// `target_dir` (including errors, `Ok(None)`, or uncacheable oversized
-    /// listings) so the daemon event loop never re-reads the same directory.
+    /// Like `collect_cached`, but consumes a `precomputed` worker result
+    /// (including errors, `Ok(None)`, or uncacheable oversized listings) so the
+    /// daemon event loop never re-reads the same directory.
     pub fn collect_cached_with_precomputed(
         &self,
         cache: &mut DirectoryListingCache,
@@ -473,7 +456,7 @@ impl FilesystemQuery {
                     if listing.scanned_entries > max_entries {
                         return Err(CollectionError::LimitExceeded);
                     }
-                    cache.insert_listing(listing.clone());
+                    cache.insert(listing.clone());
                     return Ok(Some(listing));
                 }
                 cache.get_or_read_with_limit(abs_dir, max_entries, is_cancelled)
@@ -611,6 +594,7 @@ impl FilesystemQuery {
     ) -> Result<(), CollectionError> {
         let mut display_directory = String::with_capacity(insertion_directory.len());
         push_display(&mut display_directory, insertion_directory);
+        let shared_query: Arc<str> = Arc::from(self.insertion_prefix.as_str());
         for entry in listing.entries.iter() {
             let name_text = entry.name.as_str();
             if !self.options.include_hidden
@@ -655,7 +639,7 @@ impl FilesystemQuery {
                 }),
                 source_group: Default::default(),
                 extras: Some(Box::new(crate::candidate::CandidateExtras {
-                    prematched_for_query: Some(self.insertion_prefix.clone()),
+                    prematched_for_query: Some(Arc::clone(&shared_query)),
                     ..Default::default()
                 })),
             };

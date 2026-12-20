@@ -312,12 +312,10 @@ fn run_clear(popup_row: u16, popup_height: u16, cursor_row: u16) -> io::Result<i
 }
 
 fn emit_dialogue_reply(reply: WireDialogueReply, no_tty_draw: bool) -> io::Result<()> {
-    if !no_tty_draw
-        && let WireDialogueReply::Draw { ref tty_bytes, .. } = reply
-        && let Ok(mut tty) = tty::open_tty_write()
-    {
-        let _ = tty.write_all(tty_bytes);
-        let _ = tty.flush();
+    if !no_tty_draw && let WireDialogueReply::Draw { ref tty_bytes, .. } = reply {
+        let mut tty = tty::open_tty_write()?;
+        tty.write_all(tty_bytes)?;
+        tty.flush()?;
     }
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", reply.format_header_line())?;
@@ -415,8 +413,17 @@ fn run_dialogue(action: DialogueCliAction) -> io::Result<()> {
             payload_kind,
             no_tty_draw,
         } => {
+            let max_stdin = protocol::MAX_DIALOGUE_BODY_BYTES * 2;
             let mut stdin_buf = String::new();
-            io::stdin().read_to_string(&mut stdin_buf)?;
+            io::stdin()
+                .take((max_stdin + 1) as u64)
+                .read_to_string(&mut stdin_buf)?;
+            if stdin_buf.len() > max_stdin {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "dialogue supply stdin exceeds maximum size",
+                ));
+            }
             let mut candidates = Vec::new();
             let mut symbols = Vec::new();
             for line in stdin_buf.lines().filter(|l| !l.is_empty()) {

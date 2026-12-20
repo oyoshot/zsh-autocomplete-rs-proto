@@ -1,12 +1,7 @@
-//! Cooperative cancellation primitive and bounded worker pool.
-//!
-//! Explicitly separates:
-//! - Stale-result discard (`SeqGuard` in `resolve.rs`, which makes late answers
-//!   from uninterruptible in-shell native completion harmless), from
-//! - True computation cancellation (`CancelToken`, which aborts Engine-owned
-//!   filesystem enumeration cooperatively and drops superseded queued jobs).
+//! Cooperative cancellation token and bounded round-robin worker pool.
 
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -39,6 +34,8 @@ impl WakePipe {
         let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+            // SAFETY: fd is a valid owned pipe descriptor; F_GETFL/F_SETFL and
+            // F_GETFD/F_SETFD take integer flag arguments.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
             {
@@ -73,9 +70,13 @@ impl WakePipe {
             // SAFETY: non-blocking read into stack buffer from owned fd.
             let n =
                 unsafe { libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
+            if n > 0 {
+                continue;
             }
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
         }
     }
 }
@@ -92,10 +93,14 @@ pub struct WakeNotifier {
 impl WakeNotifier {
     pub fn notify(&self) {
         let byte = [1u8];
-        // SAFETY: non-blocking 1-byte write to owned pipe write end;
-        // EAGAIN/EPIPE are harmless.
-        unsafe {
-            libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1);
+        loop {
+            // SAFETY: non-blocking 1-byte write to owned pipe write end;
+            // EAGAIN/EPIPE are harmless (Rust std ignores SIGPIPE on Unix).
+            let n = unsafe { libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
         }
     }
 }
@@ -134,7 +139,6 @@ struct QueuedJob {
 }
 
 struct PoolQueue {
-    /// Round-robin session queue so one busy session cannot starve others.
     session_order: VecDeque<String>,
     per_session: std::collections::HashMap<String, VecDeque<QueuedJob>>,
     total_queued: usize,
@@ -159,15 +163,16 @@ impl PoolQueue {
         if self.shutting_down {
             return Err(SubmitError::ShuttingDown);
         }
-        // Per-session superseding: if this session already hit its queue cap,
-        // cancel and drop its oldest queued job instead of starving other
-        // sessions or consuming global capacity.
         if let Some(q) = self.per_session.get_mut(&job.session_id) {
             while q.len() >= self.max_per_session {
                 if let Some(old) = q.pop_front() {
                     old.token.cancel();
                     self.total_queued = self.total_queued.saturating_sub(1);
                 }
+            }
+            if q.is_empty() {
+                self.per_session.remove(&job.session_id);
+                self.session_order.retain(|s| s != &job.session_id);
             }
         }
         if self.total_queued >= self.max_queued {
@@ -177,11 +182,17 @@ impl PoolQueue {
             }
         }
         let sid = job.session_id.clone();
-        let entry = self.per_session.entry(sid.clone()).or_default();
-        if entry.is_empty() {
-            self.session_order.push_back(sid);
+        match self.per_session.entry(sid.clone()) {
+            Entry::Vacant(slot) => {
+                let mut q = VecDeque::new();
+                q.push_back(job);
+                slot.insert(q);
+                self.session_order.push_back(sid);
+            }
+            Entry::Occupied(mut slot) => {
+                slot.get_mut().push_back(job);
+            }
         }
-        entry.push_back(job);
         self.total_queued += 1;
         Ok(())
     }
@@ -216,8 +227,6 @@ impl PoolQueue {
                 if q.is_empty() {
                     self.per_session.remove(&sid);
                 } else {
-                    // Round-robin: move this session to the back so another
-                    // session gets the next worker slot.
                     self.session_order.push_back(sid);
                 }
                 return Some(job);
@@ -350,18 +359,20 @@ fn worker_loop(state: Arc<(Mutex<PoolQueue>, Condvar)>) {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     #[test]
     fn worker_pool_enforces_backpressure_and_round_robin_session_fairness() {
-        // 1 worker thread, max 4 queued total, max 2 per session.
         let mut pool = WorkerPool::try_new(1, 4, 2).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let order = Arc::new(Mutex::new(Vec::<String>::new()));
 
         let g = Arc::clone(&gate);
         let o = Arc::clone(&order);
         pool.submit("blocker", CancelToken::new(), move |_| {
+            let _ = started_tx.send(());
             let (m, cv) = &*g;
             let mut open = m.lock().unwrap();
             while !*open {
@@ -371,9 +382,10 @@ mod tests {
         })
         .unwrap();
 
-        thread::sleep(Duration::from_millis(20));
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker started");
 
-        // Submit 3 jobs for session A (per-session cap 2 cancels A1) and 2 for session B.
         let tok_a1 = CancelToken::new();
         let tok_a2 = CancelToken::new();
         let tok_a3 = CancelToken::new();
@@ -387,10 +399,7 @@ mod tests {
             })
             .unwrap();
         }
-        assert!(
-            tok_a1.is_cancelled(),
-            "oldest queued job of flooded session must be cancelled"
-        );
+        assert!(tok_a1.is_cancelled());
 
         for label in ["B1", "B2"] {
             let o = Arc::clone(&order);
@@ -400,7 +409,6 @@ mod tests {
             .unwrap();
         }
 
-        // Queue is now at global cap 4 (A2, A3, B1, B2): session C sees QueueFull.
         let err = pool.submit("sessC", CancelToken::new(), |_| {});
         assert_eq!(err, Err(SubmitError::QueueFull));
 
@@ -420,13 +428,27 @@ mod tests {
         assert_eq!(executed.load(Ordering::SeqCst), 2);
     }
 
+    #[test]
+    fn pool_queue_with_max_per_session_one_does_not_duplicate_session_order() {
+        let mut q = PoolQueue::new(4, 1);
+        for _ in 0..5 {
+            q.push(QueuedJob {
+                session_id: "s1".into(),
+                token: CancelToken::new(),
+                task: Box::new(|_| {}),
+            })
+            .unwrap();
+        }
+        assert_eq!(q.session_order.len(), 1);
+        assert_eq!(q.total_queued, 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn wake_notifier_remains_safe_even_after_wake_pipe_drops() {
         let pipe = WakePipe::new().unwrap();
         let notifier = pipe.notifier();
         drop(pipe);
-        // Must not write to a closed/reused FD or abort; EPIPE is ignored safely.
         notifier.notify();
     }
 }

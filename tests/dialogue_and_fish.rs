@@ -630,73 +630,111 @@ complete -c zacrs_no_comp_cmd -f
 complete -c zacrs_native_demo -f -a 'alpha' -d 'first option'
 complete -c zacrs_multi_demo -f -a 'alpha alpine'
 
+function _cap
+    set -l v (commandline -b | _zacrs_fish_chomp | string collect -N)
+    string escape -- "$v"
+end
+
 # 1) Engine-owned abbreviation (defined in config.toml, zero fish-specific Engine code)
-commandline -r 'zabbr'
+commandline -r -- 'zabbr'
 commandline -C 5
 _zacrs_fish_complete
-set -l r1 (commandline -b)
+set -l r1 (_cap)
 
 # 2) Engine-owned filesystem fallback with space quoting owned by fish adapter
-commandline -r 'zacrs_no_comp_cmd hel'
+commandline -r -- 'zacrs_no_comp_cmd hel'
 commandline -C 21
 _zacrs_fish_complete
-set -l r2 (commandline -b)
+set -l r2 (_cap)
 
 # 3) Unicode emoji + CJK OffsetEncoding::UnicodeScalars replacement
-commandline -r 'zacrs_no_comp_cmd 🦀日'
+commandline -r -- 'zacrs_no_comp_cmd 🦀日'
 commandline -C 20
 _zacrs_fish_complete
-set -l r3 (commandline -b)
+set -l r3 (_cap)
 
 # 4) Engine-owned typo rescue via minimal `fallback_cmd_hex`
-#    Use a synthetic command name that does not subsequence-match built-in fish functions.
 set -l fake_bin '{work}/fake_bin'
 mkdir -p "$fake_bin"
 printf '#!/bin/sh\n' > "$fake_bin/qxztool"
 chmod +x "$fake_bin/qxztool"
 set -l saved_path $PATH
 set -gx PATH "$fake_bin"
-commandline -r 'qzxtool'
+commandline -r -- 'qzxtool'
 commandline -C 7
 _zacrs_fish_complete
-set -l r4 (commandline -b)
+set -l r4 (_cap)
 set -gx PATH $saved_path
 
 # 5) Fish native completion via Stage 1 Ask -> GATHER -> Stage 2 Supply -> EDIT
-commandline -r 'zacrs_native_demo al'
+commandline -r -- 'zacrs_native_demo al'
 commandline -C 20
 _zacrs_fish_complete
-set -l r5 (commandline -b)
+set -l r5 (_cap)
 
 # 6) Compound command (`;`) must pass Rule 8.2 (pre_snapshot == post_snapshot)
-commandline -r 'echo hi; zacrs_no_comp_cmd hel'
+commandline -r -- 'echo hi; zacrs_no_comp_cmd hel'
 commandline -C 30
 _zacrs_fish_complete
-set -l r6 (commandline -b)
+set -l r6 (_cap)
 
 # 7) Mid-word cursor replaces the full token instead of leaving trailing garbage
-commandline -r 'zacrs_native_demo alxx'
+commandline -r -- 'zacrs_native_demo alxx'
 commandline -C 20
 _zacrs_fish_complete
-set -l r7 (commandline -b)
+set -l r7 (_cap)
 
 # 8) Rule 8.3 rejects applying a stale edit onto an empty buffer
-commandline -r ''
+commandline -r -- ''
 commandline -C 0
 set -l r8 ""
 if _zacrs_fish_apply_edit 'EDIT start=0 end=3 encoding=scalar payload=prequoted chain=0 execute=0 text_hex=666f6f suffix_hex=' 'old' '3' "$PWD" 'unquoted'
     set r8 "UNSAFE_APPLIED"
 else
-    set r8 "GUARDED:"(commandline -b)
+    set -l cur (commandline -b | _zacrs_fish_chomp | string collect -N)
+    set r8 "GUARDED:$cur"
 end
 
 # 9) Multi-candidate completion falls back cleanly without drawing a stale static frame
-commandline -r 'zacrs_multi_demo al'
+commandline -r -- 'zacrs_multi_demo al'
 commandline -C 19
 _zacrs_fish_complete
-set -l r9 (commandline -b)
+set -l r9 (_cap)
 
-printf 'R1=%s\nR2=%s\nR3=%s\nR4=%s\nR5=%s\nR6=%s\nR7=%s\nR8=%s\nR9=%s\n' "$r1" "$r2" "$r3" "$r4" "$r5" "$r6" "$r7" "$r8" "$r9" > '{out}'
+# 10) Trailing text after cursor must not get a stray newline injected before suffix
+commandline -r -- 'zacrs_no_comp_cmd hel && echo after'
+commandline -C 21
+_zacrs_fish_complete
+set -l r10 (_cap)
+
+# 11) Multiline buffer preserves the newline before the edited token
+commandline -r -- (printf 'echo line1\nzacrs_no_comp_cmd hel' | string collect -N)
+commandline -C 32
+_zacrs_fish_complete
+set -l r11 (_cap)
+
+# 12) Quoted and variable-expansion tokens delegate to native_only without corruption
+commandline -r -- 'zacrs_no_comp_cmd "hel'
+commandline -C 22
+_zacrs_fish_complete
+set -l r12 (_cap)
+
+# 13) Re-sourcing zacrs.fish must not reset _zacrs_fish_seq and break Tab
+source '{adapter}'
+commandline -r -- 'zacrs_native_demo al'
+commandline -C 20
+_zacrs_fish_complete
+set -l r13 (_cap)
+
+# 14) Hyphenated command context (`--help`) must not be misparsed by CLI flags
+complete -c '--help' -f
+commandline -r -- '--help hel'
+commandline -C 10
+_zacrs_fish_complete
+set -l r14 (_cap)
+
+printf 'R1=%s\nR2=%s\nR3=%s\nR4=%s\nR5=%s\nR6=%s\nR7=%s\nR8=%s\nR9=%s\nR10=%s\nR11=%s\nR12=%s\nR13=%s\nR14=%s\n' \
+    "$r1" "$r2" "$r3" "$r4" "$r5" "$r6" "$r7" "$r8" "$r9" "$r10" "$r11" "$r12" "$r13" "$r14" > '{out}'
 exit 0
 "#,
         bin = bin,
@@ -757,42 +795,39 @@ exit 0
     );
 
     let results = fs::read_to_string(&result_file).expect("fish results written");
-    assert!(
-        results.contains("R1=git status"),
-        "expected Engine abbreviation expansion in fish, got:\n{results}"
+    let lines: std::collections::HashMap<&str, &str> = results
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    let check = |key: &str, expected: &str| {
+        assert_eq!(
+            lines.get(key).copied(),
+            Some(expected),
+            "mismatch for {key}; full results:\n{results}"
+        );
+    };
+    // `string escape -- "$v"` escapes backslashes as `\\` inside `'...'` and
+    // newlines as `\n`, so any stray LF would fail exact equality.
+    check("R1", "'git status'");
+    check("R2", "'zacrs_no_comp_cmd hello\\\\ world.txt '");
+    check("R3", "'zacrs_no_comp_cmd 🦀日本語.txt '");
+    check("R4", "'qxztool '");
+    check("R5", "'zacrs_native_demo alpha'");
+    check("R6", "'echo hi; zacrs_no_comp_cmd hello\\\\ world.txt '");
+    check("R7", "'zacrs_native_demo alpha'");
+    check("R8", "GUARDED:");
+    check("R9", "'zacrs_multi_demo al'");
+    check(
+        "R10",
+        "'zacrs_no_comp_cmd hello\\\\ world.txt  && echo after'",
     );
-    assert!(
-        results.contains("R2=zacrs_no_comp_cmd hello\\ world.txt "),
-        "expected Engine FS + fish space quoting, got:\n{results}"
+    check(
+        "R11",
+        r"echo\ line1\nzacrs_no_comp_cmd\ hello\\\ world.txt\ ",
     );
-    assert!(
-        results.contains("R3=zacrs_no_comp_cmd 🦀日本語.txt "),
-        "expected Unicode emoji scalar EditSpan in fish, got:\n{results}"
-    );
-    assert!(
-        results.contains("R4=qxztool "),
-        "expected Engine typo rescue via fallback_cmd in fish, got:\n{results}"
-    );
-    assert!(
-        results.contains("R5=zacrs_native_demo alpha"),
-        "expected fish native completion handoff, got:\n{results}"
-    );
-    assert!(
-        results.contains("R6=echo hi; zacrs_no_comp_cmd hello\\ world.txt "),
-        "expected compound command to pass Rule 8.2, got:\n{results}"
-    );
-    assert!(
-        results.contains("R7=zacrs_native_demo alpha"),
-        "expected mid-word cursor to replace full token cleanly, got:\n{results}"
-    );
-    assert!(
-        results.contains("R8=GUARDED:"),
-        "expected Rule 8.3 to reject stale edit on empty buffer, got:\n{results}"
-    );
-    assert!(
-        results.contains("R9=zacrs_multi_demo al"),
-        "expected multi-candidate fallback to preserve valid buffer, got:\n{results}"
-    );
+    check("R12", "'zacrs_no_comp_cmd \"hel'");
+    check("R13", "'zacrs_native_demo alpha'");
+    check("R14", "'--help hello\\\\ world.txt '");
     assert!(
         !String::from_utf8_lossy(&pty_bytes).contains("alpine"),
         "multi-candidate fish fallback must not draw a static unselectable popup frame"
@@ -923,6 +958,103 @@ fn daemon_dialogue_enforces_cancel_virtual_namespace_and_query_bound_prematched(
             encoding: OffsetEncoding::Utf16CodeUnits,
             payload: InsertionPayload::PreQuotedNative {
                 text: "'./sub/hello world.txt' ".into(),
+            },
+            chain: true,
+            execute: false,
+        }
+    );
+}
+
+#[test]
+fn daemon_dialogue_validates_ask_snapshot_cancel_before_ask_and_directory_suffix() {
+    let config_toml = r#"
+[suffix]
+directory = " "
+"#;
+    let daemon = RunningDaemon::start(Some(config_toml));
+    let work = tempfile::tempdir().unwrap();
+    fs::create_dir(work.path().join("my dir")).unwrap();
+    let cwd = work.path().to_str().unwrap();
+
+    let buf = "cd my";
+    let lex = LexicalFacts::from_encoded(
+        buf.into(),
+        5,
+        OffsetEncoding::Utf8Bytes,
+        3,
+        5,
+        CommandPosition::Argument,
+        Some("cd".into()),
+        QuoteState::Unquoted,
+        TokenTopology::BareWord,
+        ContextSupport::Verified,
+    )
+    .unwrap();
+    let ask = TextAskRequest {
+        session_id: "val-s".into(),
+        seq: 1,
+        session_epoch: 1,
+        action: DialogueAction::Tab,
+        encoding: OffsetEncoding::Utf8Bytes,
+        cursor_row: 2,
+        cursor_col: 5,
+        term_cols: 80,
+        term_rows: 24,
+        accept_single: true,
+        filesystem_options: FilesystemOptions::default(),
+    };
+
+    // 1. Mismatched session or buffer slices in `ask` snapshot are rejected at the boundary.
+    let bad_session_snap = make_snapshot("other-s", cwd, buf, "");
+    assert!(matches!(
+        daemon.ask(&ask, &bad_session_snap, &lex),
+        WireDialogueReply::Error(ref msg) if msg.contains("mismatched ask snapshot")
+    ));
+    let bad_buf_snap = make_snapshot("val-s", cwd, "cd other", "");
+    assert!(matches!(
+        daemon.ask(&ask, &bad_buf_snap, &lex),
+        WireDialogueReply::Error(ref msg) if msg.contains("mismatched ask snapshot")
+    ));
+
+    // 2. `cancel` arriving before the first `ask` records the high-water mark and blocks delayed `ask(1)`.
+    assert_eq!(daemon.raw_request(b"cancel pre-cancel-s 5\n").trim(), "OK");
+    let pre_snap = make_snapshot("pre-cancel-s", cwd, buf, "");
+    let pre_ask = TextAskRequest {
+        session_id: "pre-cancel-s".into(),
+        seq: 3,
+        ..ask.clone()
+    };
+    assert_eq!(
+        daemon.ask(&pre_ask, &pre_snap, &lex),
+        WireDialogueReply::Nothing
+    );
+
+    // 3. Configured `directory = " "` suffix stays in `suffix`, never leaked into `UnquotedLiteral.text`.
+    let good_snap = make_snapshot("val-s", cwd, buf, "");
+    assert!(matches!(
+        daemon.ask(&ask, &good_snap, &lex),
+        WireDialogueReply::Gather { seq: 1, .. }
+    ));
+    let dir_cand = WireCandidate {
+        text: "my dir".into(),
+        description: "directory".into(),
+        kind: "directory".into(),
+        group_index: 0,
+        group_order: String::new(),
+        raw_replace_span: None,
+        prematched: true,
+        payload_kind: Some(PayloadSpelling::Unquoted),
+        suffix: String::new(),
+    };
+    assert_eq!(
+        daemon.supply("val-s", 1, &good_snap, &[dir_cand], &[]),
+        WireDialogueReply::Edit {
+            start: 3,
+            end: 5,
+            encoding: OffsetEncoding::Utf8Bytes,
+            payload: InsertionPayload::UnquotedLiteral {
+                text: "my dir".into(),
+                suffix: " ".into(),
             },
             chain: true,
             execute: false,

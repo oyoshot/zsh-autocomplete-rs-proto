@@ -149,11 +149,11 @@ pub enum DialogueCliAction {
         no_tty_draw: bool,
         #[arg(long, default_value = "shell")]
         shell: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         cwd: String,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         home: String,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         options: String,
         #[arg(long, allow_hyphen_values = true)]
         buffer: String,
@@ -165,7 +165,7 @@ pub enum DialogueCliAction {
         word_end: usize,
         #[arg(long, default_value = "unknown")]
         command_position: CommandPosition,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         command_context: Option<String>,
         #[arg(long, default_value = "unquoted")]
         quote_state: QuoteState,
@@ -188,11 +188,11 @@ pub enum DialogueCliAction {
         seq: u64,
         #[arg(long, default_value = "shell")]
         shell: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         cwd: String,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         home: String,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         options: String,
         #[arg(long, default_value = "", allow_hyphen_values = true)]
         before_cursor: String,

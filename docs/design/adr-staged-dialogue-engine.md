@@ -58,13 +58,13 @@ length-framed extension of the PR #196 protocol.
   case, hidden, and display filtering.
 - **Pre-parsed `Arc<[Candidate]>` cache with sound `ReuseScope` (`src/cache.rs`)**:
   Bounded by entry count, total bytes, and per-session quota. `ReuseScope`
-  (`Never`, `ExactSnapshotOnly`, `DirectoryPrefix`, `DeclaredPrefixIndependent`)
-  intersects conservatively across merged sources and verifies session epoch,
-  config generation, and live external directory stamps rather than treating
-  exact snapshot equality alone as sufficient.
+  (`Never`, `ExactSnapshotOnly`) verifies session epoch and live external
+  directory stamps rather than treating exact snapshot equality alone as
+  sufficient. Broader scopes (`DirectoryPrefix`, `DeclaredPrefixIndependent`)
+  remain deferred until a provider needs them.
 - **Engine-led dialogue and `PendingGather` (`src/resolve.rs`)**: Ordinary Rust
-  control flow (`decide_ask`, `handle_ask`, `handle_supply`) with bounded
-  `DialogueManager`, TTL expiration, monotonic `SeqGuard`, Rule 8.2
+  control flow (`handle_ask`, `prepare_supply`, `finish_supply`) with bounded
+  `DialogueManager`, TTL expiration, monotonic sequence guard, Rule 8.2
   `pre_snapshot == post_snapshot` verification, and finite six instructions
   (`Draw`, `Clear`, `Nothing`, `UseNative`, `Gather { seq, fallback_cmd_prefix }`,
   `Edit`). `fallback_cmd_prefix` is a bounded single-string batch parameter,

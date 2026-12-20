@@ -1,16 +1,13 @@
 //! Shell-independent completion domain types.
 //!
 //! Wire framing (`protocol.rs`) decodes into and encodes from these types;
-//! internal engine logic (`resolve.rs`, `provider.rs`, `cache.rs`, `fuzzy.rs`)
-//! operates exclusively on normalized UTF-8 byte spans and domain facts.
+//! internal engine logic (`resolve.rs`, `cache.rs`, `fuzzy.rs`) operates
+//! exclusively on normalized UTF-8 byte spans and domain facts.
 
 use std::fmt;
 
 /// Coordinate system used by a shell adapter when reporting buffer offsets and
-/// receiving edit spans.
-///
-/// This is a mathematical encoding choice (many-to-one across shells), never a
-/// proxy for shell identity:
+/// receiving edit spans:
 /// - `Utf8Bytes`: Nushell, raw byte editors
 /// - `UnicodeScalars`: Zsh (`$#LBUFFER`), fish (`commandline -C`), Bash
 /// - `Utf16CodeUnits`: PowerShell (`PSConsoleReadLine`)
@@ -67,8 +64,6 @@ impl OffsetEncoding {
         }
     }
 
-    /// Convert an offset in this encoding into a validated UTF-8 byte offset
-    /// into `text`.
     pub fn to_utf8_byte_offset(self, text: &str, offset: usize) -> Result<usize, SpanError> {
         match self {
             Self::Utf8Bytes => {
@@ -83,44 +78,28 @@ impl OffsetEncoding {
                 }
                 Ok(offset)
             }
-            Self::UnicodeScalars => {
-                if offset == 0 {
-                    return Ok(0);
-                }
-                let mut count = 0usize;
-                for (byte_idx, ch) in text.char_indices() {
-                    if count == offset {
-                        return Ok(byte_idx);
-                    }
-                    count += 1;
-                    let next_byte = byte_idx + ch.len_utf8();
-                    if count == offset {
-                        return Ok(next_byte);
-                    }
-                }
-                Err(SpanError::OutOfBounds {
+            Self::UnicodeScalars => text
+                .char_indices()
+                .map(|(byte_idx, _)| byte_idx)
+                .chain(std::iter::once(text.len()))
+                .nth(offset)
+                .ok_or_else(|| SpanError::OutOfBounds {
                     offset,
-                    limit: count,
-                })
-            }
+                    limit: text.chars().count(),
+                }),
             Self::Utf16CodeUnits => {
                 if offset == 0 {
                     return Ok(0);
                 }
                 let mut units = 0usize;
                 for (byte_idx, ch) in text.char_indices() {
-                    if units == offset {
-                        return Ok(byte_idx);
-                    }
-                    let ch_units = ch.len_utf16();
-                    let next_units = units + ch_units;
+                    let next_units = units + ch.len_utf16();
                     if offset < next_units {
                         return Err(SpanError::SurrogateBoundary { offset });
                     }
                     units = next_units;
-                    let next_byte = byte_idx + ch.len_utf8();
                     if units == offset {
-                        return Ok(next_byte);
+                        return Ok(byte_idx + ch.len_utf8());
                     }
                 }
                 Err(SpanError::OutOfBounds {
@@ -223,6 +202,7 @@ impl EditSpan {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn slice(self, buffer: &str) -> Option<&str> {
         self.validate_in(buffer).ok()?;
         Some(&buffer[self.start..self.end])
@@ -246,16 +226,6 @@ pub enum InsertionPayload {
         text: String,
         cursor_offset: Option<usize>,
     },
-}
-
-impl InsertionPayload {
-    pub fn retained_bytes(&self) -> usize {
-        match self {
-            Self::UnquotedLiteral { text, suffix } => text.capacity() + suffix.capacity(),
-            Self::PreQuotedNative { text } => text.capacity(),
-            Self::LiteralWithCursor { text, .. } => text.capacity(),
-        }
-    }
 }
 
 /// Normalized syntactic position of the word being completed.
@@ -524,7 +494,7 @@ pub struct FallbackSymbol {
     pub kind: String,
 }
 
-/// Finite six Engine instructions (Structure III / PR #196).
+/// Engine instructions returned to an adapter from a dialogue request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineInstruction {
     Draw {

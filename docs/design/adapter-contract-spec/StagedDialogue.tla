@@ -26,8 +26,8 @@ VARIABLES
     latestSeq,    \* Engine latest accepted seq for this session
     sessionKnown, \* Whether Engine currently holds session state (FALSE after restart)
     pending,      \* Engine PendingGather: [active, seq, preEnv]
-    inFlight,     \* Set of adapter native gathers: [seq, preEnv, genv, postEnv, changed, done]
-    cache,        \* Set of cached entries: [env, scope, stamp, genv]
+    inFlight,     \* Set of adapter native gathers: [seq, preEnv, genv, gext, postEnv, changed, done]
+    cache,        \* Set of cached entries: [env, scope, stamp, genv, gext]
     popup,        \* Screen popup state: [shown, env, genv]
     bad           \* Safety violation marker ("none" when safe)
 
@@ -90,7 +90,8 @@ AskCacheHit ==
         /\ sessionKnown' = TRUE
         /\ pending' = NoPending
         /\ popup' = [shown |-> TRUE, env |-> env, genv |-> e.genv]
-        /\ bad' = Flag(e.genv = env, "S1: stale environment served from cache")
+        /\ bad' = Flag(e.genv = env /\ e.gext = extDir,
+                       "S1: stale environment or external directory served from cache")
     /\ UNCHANGED <<env, extDir, inFlight, cache>>
 
 AskGather ==
@@ -101,16 +102,16 @@ AskGather ==
     /\ sessionKnown' = TRUE
     /\ pending' = [active |-> TRUE, seq |-> seq + 1, preEnv |-> env]
     /\ inFlight' = inFlight \cup
-                   {[seq |-> seq + 1, preEnv |-> env, genv |-> env,
+                   {[seq |-> seq + 1, preEnv |-> env, genv |-> env, gext |-> extDir,
                      postEnv |-> env, changed |-> FALSE, done |-> FALSE]}
     /\ UNCHANGED <<env, extDir, cache, popup, bad>>
 
-\* Uninterruptible native gather completes and observes post_snapshot = env.
+\* Uninterruptible native gather completes and observes post_snapshot = env and DirStamp = extDir.
 NativeGatherFinish ==
     /\ \E g \in inFlight :
         /\ ~g.done
         /\ inFlight' = (inFlight \ {g}) \cup
-                       {[g EXCEPT !.done = TRUE, !.genv = env, !.postEnv = env]}
+                       {[g EXCEPT !.done = TRUE, !.genv = env, !.gext = extDir, !.postEnv = env]}
     /\ UNCHANGED <<env, extDir, seq, latestSeq, sessionKnown, pending, cache, popup, bad>>
 
 \* Explicit cancel or PendingGather TTL expiry clears pending.
@@ -156,7 +157,7 @@ SupplyDeliver ==
                              \* and replies; Adapter applies to screen only if Rule 8.3 holds.
                              /\ pending' = NoPending
                              /\ cache' = {[env |-> g.postEnv, scope |-> "exact",
-                                           stamp |-> extDir, genv |-> g.genv]}
+                                           stamp |-> g.gext, genv |-> g.genv, gext |-> g.gext]}
                              /\ IF rule83Ok
                                 THEN /\ popup' = [shown |-> TRUE, env |-> env, genv |-> g.genv]
                                      /\ bad' = Flag(g.genv = env /\ g.preEnv = env,

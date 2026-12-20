@@ -1,15 +1,9 @@
 # zsh-autocomplete-rs: fish adapter (Engine-led staged dialogue)
-#
-# Exercises the shared Rust Engine across shells without adding any
-# fish-specific branches to the Engine. The adapter observes fish facts,
-# runs native completion when instructed, applies single-candidate edits in
-# fish syntax, and falls back cleanly to fish native completion when an
-# interactive multi-candidate picker is needed.
 
 set -q ZACRS_BIN; or set -gx ZACRS_BIN zsh-autocomplete-rs
-set -g _zacrs_fish_session "fish-$fish_pid"
-set -g _zacrs_fish_seq 0
-set -g _zacrs_fish_epoch 1
+set -q _zacrs_fish_session; or set -g _zacrs_fish_session "fish-$fish_pid-"(random)
+set -q _zacrs_fish_seq; or set -g _zacrs_fish_seq 0
+set -q _zacrs_fish_epoch; or set -g _zacrs_fish_epoch 1
 
 function _zacrs_fish_bump_epoch --on-event fish_preexec
     set -g _zacrs_fish_epoch (math $_zacrs_fish_epoch + 1)
@@ -17,6 +11,20 @@ end
 
 function _zacrs_fish_close_session --on-event fish_exit
     $ZACRS_BIN dialogue close --session-id "$_zacrs_fish_session" >/dev/null 2>&1
+end
+
+function _zacrs_fish_chomp
+    read -z -l raw
+    set -l parts (string split \n -- "$raw")
+    set -l n (count $parts)
+    if test "$n" -gt 1 -a -z "$parts[-1]"
+        printf '%s' "$parts[1]"
+        if test "$n" -gt 2
+            printf '\n%s' $parts[2..-2]
+        end
+    else
+        printf '%s' "$raw"
+    end
 end
 
 function _zacrs_fish_decode_hex --argument-names hex
@@ -30,17 +38,16 @@ function _zacrs_fish_decode_hex --argument-names hex
 end
 
 function _zacrs_fish_collect_symbols --argument-names prefix
-    # Raw shell symbol names matching literal `prefix`; no glob interpretation,
-    # no length threshold, no slicing, no `_rescue` tagging — Engine owns all
-    # fallback and typo-rescue policy.
     set -l plen (string length -- "$prefix")
     for fn in (functions -n)
-        if test "$plen" -eq 0; or test (string sub -l "$plen" -- "$fn") = "$prefix"
+        set -l head (string sub -l "$plen" -- "$fn" | string collect)
+        if test "$plen" -eq 0; or test "$head" = "$prefix"
             printf '%s\tfunction\n' "$fn"
         end
     end
     for bi in (builtin -n)
-        if test "$plen" -eq 0; or test (string sub -l "$plen" -- "$bi") = "$prefix"
+        set -l head (string sub -l "$plen" -- "$bi" | string collect)
+        if test "$plen" -eq 0; or test "$head" = "$prefix"
             printf '%s\tbuiltin\n' "$bi"
         end
     end
@@ -48,7 +55,8 @@ function _zacrs_fish_collect_symbols --argument-names prefix
         if test -d "$dir"
             for entry in "$dir"/*
                 set -l base (string replace -r '^.*/' '' -- "$entry")
-                if test "$plen" -eq 0; or test (string sub -l "$plen" -- "$base") = "$prefix"
+                set -l head (string sub -l "$plen" -- "$base" | string collect)
+                if test "$plen" -eq 0; or test "$head" = "$prefix"
                     if test -x "$entry" -a ! -d "$entry"
                         printf '%s\tcommand\n' "$base"
                     end
@@ -63,23 +71,18 @@ function _zacrs_fish_escape_unquoted --argument-names raw_text quote_state
         printf '%s' "$raw_text"
         return 0
     end
-    # Preserve leading `~/` home expansion and `$VAR` variable syntax instead
-    # of escaping the sigil.
     if string match -qr '^~/' -- "$raw_text"
-        set -l rest (string sub -s 3 -- "$raw_text")
-        printf '~/%s' (string escape --no-quoted -- "$rest")
+        set -l rest (string sub -s 3 -- "$raw_text" | _zacrs_fish_chomp | string collect -N)
+        set -l esc_rest (string escape --no-quoted -- "$rest" | _zacrs_fish_chomp | string collect -N)
+        printf '~/%s' "$esc_rest"
         return 0
     end
-    if string match -qr '^\$[A-Za-z_][A-Za-z0-9_]*$' -- "$raw_text"
-        printf '%s' "$raw_text"
-        return 0
-    end
-    string escape --no-quoted -- "$raw_text"
+    string escape --no-quoted -- "$raw_text" | _zacrs_fish_chomp
 end
 
 function _zacrs_fish_apply_edit --argument-names reply expected_buf expected_cursor expected_cwd quote_state
-    # Rule 8.3: apply edit only if the buffer, cursor, and cwd match the snapshot.
-    set -l cur_buf (commandline -b | string collect)
+    # Rule 8.3: apply edit only if the live buffer, cursor, and cwd still match the snapshot.
+    set -l cur_buf (commandline -b | _zacrs_fish_chomp | string collect -N)
     set -l cur_cursor (commandline -C)
     if test "$cur_buf" != "$expected_buf"; or test "$cur_cursor" != "$expected_cursor"; or test "$PWD" != "$expected_cwd"
         return 1
@@ -115,21 +118,19 @@ function _zacrs_fish_apply_edit --argument-names reply expected_buf expected_cur
     set -l raw_suffix (_zacrs_fish_decode_hex "$suffix_hex" | string collect -N)
     set -l insert_text "$raw_text"
     if test "$payload_kind" = "unquoted"
-        # Adapter owns shell-native quoting; suffix stays unquoted.
         set -l escaped_text (_zacrs_fish_escape_unquoted "$raw_text" "$quote_state" | string collect -N)
         set insert_text "$escaped_text$raw_suffix"
     end
 
-    # Unicode scalar slicing using 1-based fish `string sub`.
     set -l before ""
     if test "$edit_start" -gt 0
-        set before (string sub -s 1 -l "$edit_start" -- "$expected_buf" | string collect)
+        set before (string sub -s 1 -l "$edit_start" -- "$expected_buf" | _zacrs_fish_chomp | string collect -N)
     end
     set -l total_len (string length -- "$expected_buf")
     set -l after ""
     if test "$edit_end" -lt "$total_len"
         set -l after_start (math "$edit_end + 1")
-        set after (string sub -s "$after_start" -- "$expected_buf" | string collect)
+        set after (string sub -s "$after_start" -- "$expected_buf" | _zacrs_fish_chomp | string collect -N)
     end
 
     set -l new_buf "$before$insert_text$after"
@@ -152,11 +153,11 @@ function _zacrs_fish_complete
     set -g _zacrs_fish_seq (math $_zacrs_fish_seq + 1)
     set -l seq $_zacrs_fish_seq
 
-    set -l buf (commandline -b | string collect)
+    set -l buf (commandline -b | _zacrs_fish_chomp | string collect -N)
     set -l cursor (commandline -C)
     set -l buf_len (string length -- "$buf")
-    set -l current_tok (commandline -ct | string collect)
-    set -l full_tok (commandline -t | string collect)
+    set -l current_tok (commandline -ct | _zacrs_fish_chomp | string collect -N)
+    set -l full_tok (commandline -t | _zacrs_fish_chomp | string collect -N)
     set -l tok_len (string length -- "$current_tok")
     set -l full_len (string length -- "$full_tok")
     set -l word_start (math "$cursor - $tok_len")
@@ -168,8 +169,6 @@ function _zacrs_fish_complete
         end
     end
 
-    # Observe normalized facts from fish's native tokenizer (`-xpc` yields
-    # completed tokens strictly before the current token in this command).
     set -l tokens (commandline -xpc)
     set -l cmd_pos "argument"
     set -l cmd_ctx ""
@@ -189,6 +188,12 @@ function _zacrs_fish_complete
     set -l topology "bare"
     if string match -q '*/*' -- "$current_tok"
         set topology "os_path"
+    end
+
+    # Delegate quoted, escaped, expansion, glob, and substitution tokens to fish native completion.
+    set -l context_support "verified"
+    if string match -qr '[\x27"\\\\${}*?()]' -- "$full_tok"
+        set context_support "native_only"
     end
 
     set -l cols "$COLUMNS"
@@ -214,18 +219,18 @@ function _zacrs_fish_complete
         --accept-single \
         --no-tty-draw \
         --shell fish \
-        --cwd "$pre_cwd" \
-        --home "$HOME" \
-        --options "" \
-        --buffer "$buf" \
+        --cwd="$pre_cwd" \
+        --home="$HOME" \
+        --options="" \
+        --buffer="$buf" \
         --cursor "$cursor" \
         --word-start "$word_start" \
         --word-end "$word_end" \
         --command-position "$cmd_pos" \
-        --command-context "$cmd_ctx" \
+        --command-context="$cmd_ctx" \
         --quote-state "$quote_state" \
         --token-topology "$topology" \
-        --context-support verified 2>/dev/null)
+        --context-support "$context_support" 2>/dev/null)
 
     if test -z "$ask_reply"
         commandline -f complete
@@ -242,68 +247,44 @@ function _zacrs_fish_complete
             end
         end
 
-        # Run fish native completion for the current process command line,
-        # while capturing the FULL edit buffer for post_snapshot (Rule 8.2)
-        # so compound commands (`;`, `|`, `&&`) match pre_snapshot.
-        set -l native_cmd (commandline -cp | string collect)
+        set -l native_cmd (commandline -cp | _zacrs_fish_chomp | string collect -N)
         set -l native_lines (complete --do-complete="$native_cmd" 2>/dev/null)
         set -l post_cwd "$PWD"
-        set -l post_buf (commandline -b | string collect)
+        set -l post_buf (commandline -b | _zacrs_fish_chomp | string collect -N)
         set -l post_cursor (commandline -C)
         set -l post_len (string length -- "$post_buf")
         set -l post_before ""
         if test "$post_cursor" -gt 0
-            set post_before (string sub -s 1 -l "$post_cursor" -- "$post_buf" | string collect)
+            set post_before (string sub -s 1 -l "$post_cursor" -- "$post_buf" | _zacrs_fish_chomp | string collect -N)
         end
         set -l post_after ""
         if test "$post_cursor" -lt "$post_len"
-            set post_after (string sub -s (math "$post_cursor + 1") -- "$post_buf" | string collect)
+            set post_after (string sub -s (math "$post_cursor + 1") -- "$post_buf" | _zacrs_fish_chomp | string collect -N)
         end
 
+        set -l supply_args \
+            --session-id "$_zacrs_fish_session" \
+            --seq "$seq" \
+            --shell fish \
+            --cwd="$post_cwd" \
+            --home="$HOME" \
+            --options="" \
+            --before-cursor="$post_before" \
+            --after-cursor="$post_after" \
+            --no-tty-draw
+
         if test (count $native_lines) -gt 0
-            set final_reply (printf '%s\n' $native_lines | $ZACRS_BIN dialogue supply \
-                --session-id "$_zacrs_fish_session" \
-                --seq "$seq" \
-                --shell fish \
-                --cwd "$post_cwd" \
-                --home "$HOME" \
-                --options "" \
-                --before-cursor "$post_before" \
-                --after-cursor "$post_after" \
-                --payload-kind unquoted \
-                --no-tty-draw 2>/dev/null)
+            set final_reply (printf '%s\n' $native_lines | $ZACRS_BIN dialogue supply $supply_args --payload-kind unquoted 2>/dev/null)
         else if test -n "$fallback_prefix"
-            set final_reply (_zacrs_fish_collect_symbols "$fallback_prefix" | $ZACRS_BIN dialogue supply \
-                --session-id "$_zacrs_fish_session" \
-                --seq "$seq" \
-                --shell fish \
-                --cwd "$post_cwd" \
-                --home "$HOME" \
-                --options "" \
-                --before-cursor "$post_before" \
-                --after-cursor "$post_after" \
-                --fallback-symbols \
-                --no-tty-draw 2>/dev/null)
+            set final_reply (_zacrs_fish_collect_symbols "$fallback_prefix" | $ZACRS_BIN dialogue supply $supply_args --fallback-symbols 2>/dev/null)
         else
-            set final_reply (printf '' | $ZACRS_BIN dialogue supply \
-                --session-id "$_zacrs_fish_session" \
-                --seq "$seq" \
-                --shell fish \
-                --cwd "$post_cwd" \
-                --home "$HOME" \
-                --options "" \
-                --before-cursor "$post_before" \
-                --after-cursor "$post_after" \
-                --no-tty-draw 2>/dev/null)
+            set final_reply (printf '' | $ZACRS_BIN dialogue supply $supply_args 2>/dev/null)
         end
     end
 
     if string match -q 'EDIT *' -- "$final_reply"
         _zacrs_fish_apply_edit "$final_reply" "$buf" "$cursor" "$pre_cwd" "$quote_state"
-    else if test "$final_reply" = "USE_NATIVE"; or string match -q 'OK *' -- "$final_reply"; or string match -q 'ERROR *' -- "$final_reply"; or test -z "$final_reply"
-        # Interactive multi-candidate picker is not yet wired for fish;
-        # fall back cleanly to fish native completion without drawing a stale
-        # static frame onto the terminal.
+    else
         commandline -f complete
     end
 end

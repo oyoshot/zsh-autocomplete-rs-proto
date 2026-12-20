@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -90,6 +90,38 @@ pub fn try_daemon_clear(
     }
 }
 
+fn dialogue_roundtrip<T>(
+    write_req: impl FnOnce(&mut BufWriter<&UnixStream>) -> io::Result<()>,
+    read_resp: impl FnOnce(&mut BufReader<&UnixStream>) -> Result<T, DaemonUnavailable>,
+) -> Result<T, DaemonUnavailable> {
+    let stream = connect_stream()?;
+    let mut writer = BufWriter::new(&stream);
+    write_req(&mut writer).map_err(|_| DaemonUnavailable::NotRunning)?;
+    writer.flush().map_err(|_| DaemonUnavailable::NotRunning)?;
+    let mut reader = BufReader::new(&stream);
+    read_resp(&mut reader)
+}
+
+fn expect_ok_line(reader: &mut BufReader<&UnixStream>) -> Result<(), DaemonUnavailable> {
+    let mut reply = String::new();
+    let n = reader
+        .read_line(&mut reply)
+        .map_err(|_| DaemonUnavailable::NotRunning)?;
+    if n == 0 || !reply.ends_with('\n') {
+        return Err(DaemonUnavailable::NotRunning);
+    }
+    let line = trim_line_end(&reply);
+    if line == "OK" {
+        Ok(())
+    } else if let Some(msg) = line.strip_prefix("ERROR ") {
+        Err(DaemonUnavailable::DaemonError(msg.to_string()))
+    } else {
+        Err(DaemonUnavailable::DaemonError(format!(
+            "unexpected daemon reply: {line}"
+        )))
+    }
+}
+
 pub fn try_daemon_ask(
     header: &TextAskRequest,
     snapshot: &protocol::Snapshot,
@@ -98,19 +130,14 @@ pub fn try_daemon_ask(
     if !protocol::is_valid_session_id(&header.session_id) {
         return Ok(WireDialogueReply::Error("invalid session_id".into()));
     }
-    let stream = connect_stream()?;
-    let mut writer = stream
-        .try_clone()
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    let mut reader = BufReader::new(stream);
-    writeln!(writer, "{}", header.header_line()).map_err(|_| DaemonUnavailable::NotRunning)?;
-    snapshot
-        .write_to(&mut writer)
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    protocol::write_lexical_facts(&mut writer, lexical)
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    writer.flush().map_err(|_| DaemonUnavailable::NotRunning)?;
-    protocol::read_dialogue_reply(&mut reader).map_err(|_| DaemonUnavailable::NotRunning)
+    dialogue_roundtrip(
+        |writer| {
+            writeln!(writer, "{}", header.header_line())?;
+            snapshot.write_to(&mut *writer)?;
+            protocol::write_lexical_facts(&mut *writer, lexical)
+        },
+        |reader| protocol::read_dialogue_reply(reader).map_err(|_| DaemonUnavailable::NotRunning),
+    )
 }
 
 pub fn try_daemon_supply(
@@ -123,63 +150,41 @@ pub fn try_daemon_supply(
     if !protocol::is_valid_session_id(session_id) {
         return Ok(WireDialogueReply::Error("invalid session_id".into()));
     }
-    let stream = connect_stream()?;
-    let mut writer = stream
-        .try_clone()
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    let mut reader = BufReader::new(stream);
     let header = TextSupplyRequest {
         session_id: session_id.to_string(),
         seq,
         cand_count: candidates.len(),
         fallback_count: fallback_symbols.len(),
     };
-    writeln!(writer, "{}", header.header_line()).map_err(|_| DaemonUnavailable::NotRunning)?;
-    post_snapshot
-        .write_to(&mut writer)
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    protocol::write_wire_candidates(&mut writer, candidates)
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    protocol::write_fallback_symbols(&mut writer, fallback_symbols)
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    writer.flush().map_err(|_| DaemonUnavailable::NotRunning)?;
-    protocol::read_dialogue_reply(&mut reader).map_err(|_| DaemonUnavailable::NotRunning)
+    dialogue_roundtrip(
+        |writer| {
+            writeln!(writer, "{}", header.header_line())?;
+            post_snapshot.write_to(&mut *writer)?;
+            protocol::write_wire_candidates(&mut *writer, candidates)?;
+            protocol::write_fallback_symbols(&mut *writer, fallback_symbols)
+        },
+        |reader| protocol::read_dialogue_reply(reader).map_err(|_| DaemonUnavailable::NotRunning),
+    )
 }
 
 pub fn try_daemon_cancel(session_id: &str, seq: u64) -> Result<(), DaemonUnavailable> {
     if !protocol::is_valid_session_id(session_id) {
-        return Err(DaemonUnavailable::NotRunning);
+        return Err(DaemonUnavailable::DaemonError("invalid session_id".into()));
     }
-    let stream = connect_stream()?;
-    let mut writer = stream
-        .try_clone()
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    let mut reader = BufReader::new(stream);
-    writeln!(writer, "cancel {session_id} {seq}").map_err(|_| DaemonUnavailable::NotRunning)?;
-    writer.flush().map_err(|_| DaemonUnavailable::NotRunning)?;
-    let mut reply = String::new();
-    reader
-        .read_line(&mut reply)
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    Ok(())
+    dialogue_roundtrip(
+        |writer| writeln!(writer, "cancel {session_id} {seq}"),
+        expect_ok_line,
+    )
 }
 
 pub fn try_daemon_session_close(session_id: &str) -> Result<(), DaemonUnavailable> {
     if !protocol::is_valid_session_id(session_id) {
-        return Err(DaemonUnavailable::NotRunning);
+        return Err(DaemonUnavailable::DaemonError("invalid session_id".into()));
     }
-    let stream = connect_stream()?;
-    let mut writer = stream
-        .try_clone()
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    let mut reader = BufReader::new(stream);
-    writeln!(writer, "session-close {session_id}").map_err(|_| DaemonUnavailable::NotRunning)?;
-    writer.flush().map_err(|_| DaemonUnavailable::NotRunning)?;
-    let mut reply = String::new();
-    reader
-        .read_line(&mut reply)
-        .map_err(|_| DaemonUnavailable::NotRunning)?;
-    Ok(())
+    dialogue_roundtrip(
+        |writer| writeln!(writer, "session-close {session_id}"),
+        expect_ok_line,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

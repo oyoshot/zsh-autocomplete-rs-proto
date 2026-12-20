@@ -1,10 +1,4 @@
-//! Engine-led completion orchestration using ordinary Rust control flow and
-//! typed dialogue state (`PendingGather`).
-//!
-//! No separate `ResolutionPlan` AST, DAG executor, or compound `GatherDirective`
-//! is used. The Engine owns source selection, priority, fallback policy,
-//! `ReuseScope` soundness, Rule 8.2 verification, and candidate processing, and
-//! replies with one of the finite six PR #196 instructions.
+//! Engine-led completion orchestration with typed dialogue state (`PendingGather`).
 
 use std::collections::HashMap;
 use std::io;
@@ -13,18 +7,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::app::{App, CompletionSet};
-use crate::cache::{CandidateCache, ReuseScope};
-use crate::candidate::Candidate;
+use crate::cache::{CacheStoreEntry, CandidateCache, ReuseScope};
+use crate::candidate::{Candidate, CandidateExtras};
 use crate::config::{Config, Theme};
 use crate::domain::{
-    CommandPosition, ContextSupport, InsertionPayload, LexicalFacts, QuoteState, TokenTopology,
+    CommandPosition, ContextSupport, InsertionPayload, LexicalFacts, PayloadSpelling, QuoteState,
+    TokenTopology,
 };
 pub use crate::domain::{DialogueAction, EngineInstruction, FallbackSymbol};
 use crate::filesystem::{
     CollectionError, DirectoryListing, DirectoryListingCache, FilesystemOptions, FilesystemQuery,
 };
 use crate::fuzzy::FuzzyMatcher;
-use crate::handoff::{compute_reuse_token_with_hash, stable_hash_text};
+use crate::handoff::{Fnv1aHasher, compute_reuse_token_with_hash};
 use crate::protocol::{Snapshot, encode_length_prefixed_key};
 use crate::ui;
 use crate::worker::CancelToken;
@@ -60,12 +55,11 @@ pub struct SupplyInput {
     pub fallback_symbols: Vec<FallbackSymbol>,
 }
 
-/// Validated Stage 2 supply that passed session, `SeqGuard`, TTL, `CancelToken`,
+/// Validated Stage 2 supply that passed session, sequence, TTL, cancellation,
 /// and Rule 8.2 (`pre_snapshot == post_snapshot`) checks and consumed its
 /// `PendingGather` once.
 #[derive(Debug)]
 pub struct PreparedSupply {
-    pub session_id: String,
     pub pending: PendingGather,
     pub native_candidates: Vec<Candidate>,
     pub fallback_symbols: Vec<FallbackSymbol>,
@@ -73,6 +67,14 @@ pub struct PreparedSupply {
 }
 
 impl PreparedSupply {
+    pub fn session_id(&self) -> &str {
+        &self.pending.ask.session_id
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.pending.ask.seq
+    }
+
     /// Return the single absolute directory that can be enumerated off-thread
     /// before `finish_supply`, together with this request's `CancelToken`.
     pub fn offload_dir_target(&self) -> Option<(PathBuf, Arc<CancelToken>)> {
@@ -87,28 +89,17 @@ impl PreparedSupply {
 /// Result of Stage 2 pre-validation (`prepare_supply`).
 #[derive(Debug)]
 pub enum SupplyPrep {
-    /// Terminal decision already reached (stale/duplicate/cancelled/expired/drifted).
+    /// Terminal decision already reached (stale, duplicate, cancelled, expired, or drifted).
     Immediate(EngineInstruction),
     /// Validated supply ready for candidate resolution (optionally after worker I/O).
     Ready(Box<PreparedSupply>),
 }
 
-/// Typed dialogue state retained by the Engine between `Ask -> Gather` and
-/// `Supply`, eliminating adapter-side snapshot stashing/resending and enabling
-/// strict Rule 8.2 comparison, TTL expiry, and cancellation.
+/// Typed dialogue state retained by the Engine between `Ask -> Gather` and `Supply`.
 #[derive(Debug)]
 pub struct PendingGather {
-    pub seq: u64,
-    pub session_epoch: u64,
-    pub action: DialogueAction,
-    pub pre_snapshot: Snapshot,
-    pub lexical: LexicalFacts,
-    pub fs_options: FilesystemOptions,
-    pub cursor_row: u16,
-    pub cursor_col: u16,
-    pub term_cols: u16,
-    pub term_rows: u16,
-    pub accept_single: bool,
+    pub ask: AskInput,
+    pub cache_key: Option<String>,
     pub fallback_cmd_prefix: Option<String>,
     pub created_at: Instant,
     pub cancel_token: Arc<CancelToken>,
@@ -125,16 +116,14 @@ struct DialogueSession {
     latest_seq: Option<u64>,
     session_epoch: u64,
     pending: Option<PendingGather>,
-    last_touched: Instant,
 }
 
 impl DialogueSession {
-    fn new(now: Instant, session_epoch: u64) -> Self {
+    fn new(session_epoch: u64) -> Self {
         Self {
             latest_seq: None,
             session_epoch,
             pending: None,
-            last_touched: now,
         }
     }
 
@@ -168,16 +157,19 @@ impl DialogueManager {
         }
     }
 
+    #[cfg(test)]
     pub fn session_count(&self) -> usize {
         self.sessions.len()
     }
 
+    #[cfg(test)]
     pub fn has_pending(&self, session_id: &str) -> bool {
         self.sessions
             .get(session_id)
             .is_some_and(|s| s.pending.is_some())
     }
 
+    #[cfg(test)]
     pub fn active_cancel_token(&self, session_id: &str) -> Option<Arc<CancelToken>> {
         self.sessions
             .get(session_id)
@@ -189,8 +181,8 @@ impl DialogueManager {
         self.sessions
             .get(session_id)
             .and_then(|s| s.pending.as_ref())
-            .filter(|p| p.seq == seq)
-            .map(|p| p.lexical.clone())
+            .filter(|p| p.ask.seq == seq)
+            .map(|p| p.ask.lexical.clone())
     }
 
     pub fn is_seq_current(&self, session_id: &str, seq: u64) -> bool {
@@ -200,41 +192,49 @@ impl DialogueManager {
             .is_some_and(|latest| seq == latest)
     }
 
-    fn touch(&mut self, session_id: &str, now: Instant) {
-        if let Some(s) = self.sessions.get_mut(session_id) {
-            s.last_touched = now;
-        }
+    pub fn nearest_pending_expiry(&self) -> Option<Instant> {
+        self.sessions
+            .values()
+            .filter_map(|s| {
+                s.pending
+                    .as_ref()
+                    .map(|p| p.created_at + PENDING_GATHER_TTL)
+            })
+            .min()
+    }
+
+    fn touch(&mut self, session_id: &str) {
         self.order.retain(|k| k != session_id);
         self.order.push(session_id.to_string());
     }
 
+    /// Ensure `session_id` exists, returning any LRU-evicted session IDs so the
+    /// daemon can cancel their offloaded worker jobs as well.
     fn ensure_session(
         &mut self,
         session_id: &str,
         session_epoch: u64,
-        now: Instant,
         cache: &mut CandidateCache,
-    ) -> &mut DialogueSession {
+    ) -> Vec<String> {
+        let mut evicted = Vec::new();
         if !self.sessions.contains_key(session_id) {
             while self.sessions.len() >= self.max_sessions {
                 let Some(oldest) = self.order.first().cloned() else {
                     break;
                 };
                 self.close_session(&oldest, cache);
+                evicted.push(oldest);
             }
-            self.sessions.insert(
-                session_id.to_string(),
-                DialogueSession::new(now, session_epoch),
-            );
+            self.sessions
+                .insert(session_id.to_string(), DialogueSession::new(session_epoch));
             self.order.push(session_id.to_string());
         } else {
-            self.touch(session_id, now);
+            self.touch(session_id);
         }
-        self.sessions.get_mut(session_id).expect("session inserted")
+        evicted
     }
 
-    /// Reap any `PendingGather` whose TTL has elapsed (e.g. missing `Supply`
-    /// because the adapter crashed, timed out, or skipped due to typeahead).
+    /// Reap any `PendingGather` whose TTL has elapsed.
     pub fn reap_expired(&mut self, now: Instant) -> usize {
         let mut reaped = 0usize;
         for session in self.sessions.values_mut() {
@@ -246,23 +246,28 @@ impl DialogueManager {
         reaped
     }
 
-    /// Explicit cancellation of any in-flight request up to `seq` in `session_id`.
-    pub fn cancel_request(&mut self, session_id: &str, seq: u64) -> bool {
-        let Some(session) = self.sessions.get_mut(session_id) else {
-            return false;
-        };
-        if session.latest_seq.is_none_or(|latest| seq > latest) {
-            session.latest_seq = Some(seq);
+    /// Record cancellation high-water mark up to `seq` (even for unseen
+    /// sessions) and cancel any pending gather up to `seq`.
+    pub fn cancel_request(
+        &mut self,
+        session_id: &str,
+        seq: u64,
+        cache: &mut CandidateCache,
+    ) -> Vec<String> {
+        let evicted = self.ensure_session(session_id, 0, cache);
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            if session.latest_seq.is_none_or(|latest| seq > latest) {
+                session.latest_seq = Some(seq);
+            }
+            if session
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.ask.seq <= seq)
+            {
+                session.cancel_pending();
+            }
         }
-        if session
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.seq <= seq)
-        {
-            session.cancel_pending();
-            return true;
-        }
-        false
+        evicted
     }
 
     /// Release all dialogue state, cancel active tokens, and evict cached
@@ -276,18 +281,8 @@ impl DialogueManager {
     }
 }
 
-/// Pure Stage 1 routing decision (stack enum, NOT a plan AST).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AskDecision {
-    UseNative,
-    Clear,
-    ServeCache,
-    Gather { fallback_cmd_prefix: Option<String> },
-}
-
-/// Compute the optional single-string command-table fallback prefix inside the
-/// Engine so adapters never implement length thresholds, prefix slicing, or
-/// `_rescue` tagging.
+/// For command words of at least 3 chars, request the 1-char prefix so the
+/// engine can apply typo rescue when exact prefix matches are empty.
 pub fn compute_fallback_cmd_prefix(lexical: &LexicalFacts) -> Option<String> {
     if lexical.context_support != ContextSupport::Verified
         || lexical.quote_state != QuoteState::Unquoted
@@ -297,8 +292,7 @@ pub fn compute_fallback_cmd_prefix(lexical: &LexicalFacts) -> Option<String> {
     {
         return None;
     }
-    let char_count = lexical.prefix_to_cursor.chars().count();
-    if char_count >= TYPO_RESCUE_MIN_CHARS {
+    if lexical.prefix_to_cursor.chars().count() >= TYPO_RESCUE_MIN_CHARS {
         lexical
             .prefix_to_cursor
             .chars()
@@ -309,26 +303,9 @@ pub fn compute_fallback_cmd_prefix(lexical: &LexicalFacts) -> Option<String> {
     }
 }
 
-/// Pure decision function for Stage 1 (`Ask`), independent of I/O.
-pub fn decide_ask(input: &AskInput, cache_hit: bool) -> AskDecision {
-    if input.lexical.context_support == ContextSupport::NativeOnly {
-        return AskDecision::UseNative;
-    }
-    if input.lexical.is_blank_before_cursor() {
-        return AskDecision::Clear;
-    }
-    if cache_hit {
-        return AskDecision::ServeCache;
-    }
-    AskDecision::Gather {
-        fallback_cmd_prefix: compute_fallback_cmd_prefix(&input.lexical),
-    }
-}
-
 /// Shared mutable Engine state accessed by `handle_ask`, `prepare_supply`, and `finish_supply`.
 pub struct EngineContext<'a> {
     pub config: &'a Config,
-    pub config_gen: u64,
     pub theme: &'a Theme,
     pub fuzzy: &'a mut FuzzyMatcher,
     pub cache: &'a mut CandidateCache,
@@ -376,23 +353,31 @@ fn cache_key_for_ask(
     ])
 }
 
-/// Stage 1: Handle `Ask` using ordinary Rust control flow.
-pub fn handle_ask(ctx: &mut EngineContext<'_>, input: AskInput, now: Instant) -> EngineInstruction {
+/// Stage 1: Handle `Ask`, returning the instruction and any LRU-evicted session IDs.
+pub fn handle_ask(
+    ctx: &mut EngineContext<'_>,
+    input: AskInput,
+    now: Instant,
+) -> (EngineInstruction, Vec<String>) {
     ctx.dialogues.reap_expired(now);
 
-    // Reject stale or already-cancelled seq BEFORE touching session_epoch or cache.
     if let Some(existing) = ctx.dialogues.sessions.get(&input.session_id)
         && existing
             .latest_seq
             .is_some_and(|latest| input.seq <= latest)
     {
-        return EngineInstruction::Nothing;
+        return (EngineInstruction::Nothing, Vec::new());
     }
 
+    let evicted = ctx
+        .dialogues
+        .ensure_session(&input.session_id, input.session_epoch, ctx.cache);
     let epoch_changed = {
-        let session =
-            ctx.dialogues
-                .ensure_session(&input.session_id, input.session_epoch, now, ctx.cache);
+        let session = ctx
+            .dialogues
+            .sessions
+            .get_mut(&input.session_id)
+            .expect("session inserted");
         let epoch_changed = session.session_epoch != input.session_epoch;
         if epoch_changed {
             session.session_epoch = input.session_epoch;
@@ -405,92 +390,71 @@ pub fn handle_ask(ctx: &mut EngineContext<'_>, input: AskInput, now: Instant) ->
         ctx.cache.invalidate_session(&input.session_id);
     }
 
+    if input.lexical.context_support == ContextSupport::NativeOnly {
+        return (EngineInstruction::UseNative, evicted);
+    }
+    if input.lexical.is_blank_before_cursor() {
+        return (EngineInstruction::Clear, evicted);
+    }
+
     let cache_key = cache_key_for_ask(&input.snapshot, &input.lexical, input.fs_options);
-    let cached = cache_key.as_deref().and_then(|key| {
+    if let Some(entry) = cache_key.as_deref().and_then(|key| {
         ctx.cache.lookup(
             key,
             &input.session_id,
             &input.lexical.prefix_to_cursor,
-            ctx.config_gen,
             input.session_epoch,
         )
-    });
-
-    match decide_ask(&input, cached.is_some()) {
-        AskDecision::UseNative => EngineInstruction::UseNative,
-        AskDecision::Clear => EngineInstruction::Clear,
-        AskDecision::ServeCache => {
-            let entry = cached.expect("cache_hit checked");
-            finalize_candidates(
-                ctx.config,
-                ctx.theme,
-                ctx.fuzzy,
-                &input.lexical,
-                input.action,
-                input.cursor_row,
-                input.cursor_col,
-                input.term_cols,
-                input.term_rows,
-                input.accept_single,
-                entry.filesystem.to_vec(),
-                &entry.candidates,
-                entry.reuse_hash,
-            )
-        }
-        AskDecision::Gather {
-            fallback_cmd_prefix,
-        } => {
-            let token = CancelToken::new();
-            let seq = input.seq;
-            let pending = PendingGather {
-                seq,
-                session_epoch: input.session_epoch,
-                action: input.action,
-                pre_snapshot: input.snapshot,
-                lexical: input.lexical,
-                fs_options: input.fs_options,
-                cursor_row: input.cursor_row,
-                cursor_col: input.cursor_col,
-                term_cols: input.term_cols,
-                term_rows: input.term_rows,
-                accept_single: input.accept_single,
-                fallback_cmd_prefix: fallback_cmd_prefix.clone(),
-                created_at: now,
-                cancel_token: token,
-            };
-            if let Some(session) = ctx.dialogues.sessions.get_mut(&input.session_id) {
-                session.pending = Some(pending);
-            }
-            EngineInstruction::Gather {
-                seq,
-                fallback_cmd_prefix,
-            }
-        }
+    }) {
+        let instr = finalize_candidates(
+            ctx.config,
+            ctx.theme,
+            ctx.fuzzy,
+            &input,
+            entry.filesystem.to_vec(),
+            &entry.candidates,
+            entry.reuse_hash,
+        );
+        return (instr, evicted);
     }
+
+    let seq = input.seq;
+    let fallback_cmd_prefix = compute_fallback_cmd_prefix(&input.lexical);
+    let session_id = input.session_id.clone();
+    let pending = PendingGather {
+        ask: input,
+        cache_key,
+        fallback_cmd_prefix: fallback_cmd_prefix.clone(),
+        created_at: now,
+        cancel_token: CancelToken::new(),
+    };
+    if let Some(session) = ctx.dialogues.sessions.get_mut(&session_id) {
+        session.pending = Some(pending);
+    }
+    (
+        EngineInstruction::Gather {
+            seq,
+            fallback_cmd_prefix,
+        },
+        evicted,
+    )
 }
 
-/// Stage 2a: Validate session, `SeqGuard`, TTL, `CancelToken`, and Rule 8.2
-/// BEFORE any filesystem I/O or worker offload, consuming `PendingGather` once.
+/// Stage 2a: Validate session, sequence, TTL, cancellation, and Rule 8.2 before
+/// any filesystem I/O or worker offload, consuming `PendingGather` once.
 pub fn prepare_supply(ctx: &mut EngineContext<'_>, input: SupplyInput, now: Instant) -> SupplyPrep {
     ctx.dialogues.reap_expired(now);
 
     let pending = {
         let Some(session) = ctx.dialogues.sessions.get_mut(&input.session_id) else {
-            // Daemon restarted or session closed: cannot validate Rule 8.2.
             return SupplyPrep::Immediate(EngineInstruction::Clear);
         };
-        session.last_touched = now;
         let Some(active) = session.pending.as_ref() else {
-            // Duplicate Supply or already cancelled/expired.
             return SupplyPrep::Immediate(EngineInstruction::Nothing);
         };
-        if input.seq != active.seq {
-            // Out-of-order or stale Supply from an uninterruptible native
-            // completer: do NOT touch the newer active pending gather.
+        if input.seq != active.ask.seq {
             return SupplyPrep::Immediate(EngineInstruction::Nothing);
         }
-        // Consume once so duplicate supplies for the same seq cannot race or
-        // share a CancelToken.
         session.pending.take().expect("checked Some")
     };
 
@@ -498,32 +462,30 @@ pub fn prepare_supply(ctx: &mut EngineContext<'_>, input: SupplyInput, now: Inst
         return SupplyPrep::Immediate(EngineInstruction::Nothing);
     }
 
-    // Rule 8.2: reject any gather result whose snapshot drifted during gather.
-    if pending.pre_snapshot != input.post_snapshot {
+    if pending.ask.snapshot != input.post_snapshot {
         return SupplyPrep::Immediate(EngineInstruction::Clear);
     }
 
     let mut native_candidates = input.native_candidates;
-    for cand in &mut native_candidates {
-        if let Some(span) = cand.replace_span()
-            && span.validate_in(&pending.lexical.buffer).is_err()
-        {
-            cand.set_replace_span(None);
-        }
-    }
     Candidate::dedup_in_place(&mut native_candidates);
 
+    let fallback_symbols = if pending.fallback_cmd_prefix.is_some() {
+        input.fallback_symbols
+    } else {
+        Vec::new()
+    };
+
     let fs_query = if native_candidates.is_empty() {
-        let cwd_str = std::str::from_utf8(&pending.pre_snapshot.cwd).ok();
-        let home_str = std::str::from_utf8(&pending.pre_snapshot.home)
+        let cwd_str = std::str::from_utf8(&pending.ask.snapshot.cwd).ok();
+        let home_str = std::str::from_utf8(&pending.ask.snapshot.home)
             .ok()
             .filter(|s| !s.is_empty());
         cwd_str.and_then(|cwd| {
             FilesystemQuery::from_lexical(
-                &pending.lexical,
+                &pending.ask.lexical,
                 Path::new(cwd),
                 home_str.map(Path::new),
-                pending.fs_options,
+                pending.ask.fs_options,
             )
         })
     } else {
@@ -531,10 +493,9 @@ pub fn prepare_supply(ctx: &mut EngineContext<'_>, input: SupplyInput, now: Inst
     };
 
     SupplyPrep::Ready(Box::new(PreparedSupply {
-        session_id: input.session_id,
         pending,
         native_candidates,
-        fallback_symbols: input.fallback_symbols,
+        fallback_symbols,
         fs_query,
     }))
 }
@@ -548,29 +509,25 @@ pub fn finish_supply(
     precomputed_listing: Option<(PathBuf, Result<Option<DirectoryListing>, CollectionError>)>,
 ) -> EngineInstruction {
     let PreparedSupply {
-        session_id,
         pending,
         mut native_candidates,
         fallback_symbols,
         fs_query,
     } = prepared;
 
-    if pending.cancel_token.is_cancelled() {
+    if pending.cancel_token.is_cancelled()
+        || !ctx
+            .dialogues
+            .is_seq_current(&pending.ask.session_id, pending.ask.seq)
+    {
         return EngineInstruction::Nothing;
     }
 
-    let token = Arc::clone(&pending.cancel_token);
-    let is_cancelled = move || token.is_cancelled();
-
-    let cache_key = cache_key_for_ask(&pending.pre_snapshot, &pending.lexical, pending.fs_options);
+    let is_cancelled = || pending.cancel_token.is_cancelled();
 
     let mut file_candidates: Vec<Candidate> = Vec::new();
     let mut reuse_scope = ReuseScope::ExactSnapshotOnly { external_dir: None };
 
-    // Engine owns source fallback priority when native completion yields nothing:
-    // 1. Host filesystem query (via DirectoryListingCache; skips virtual namespaces)
-    // 2. Command-table fallback / typo rescue from raw `fallback_symbols`
-    // 3. Overshoot rescue from previous cached set in the same word position
     if native_candidates.is_empty()
         && let Some(query) = fs_query
     {
@@ -581,51 +538,52 @@ pub fn finish_supply(
         ) {
             Ok(collection) if !collection.candidates.is_empty() => {
                 file_candidates = collection.candidates;
-                // Because native completion is arbitrary shell code that may
-                // produce flags or dynamic matches on a longer prefix (e.g.
-                // `cmd ` -> `cmd -`), never skip native completion via
-                // DirectoryPrefix; keep ExactSnapshotOnly guarded by DirStamp.
-                let external_dir = collection
-                    .listed_directory
-                    .and_then(|(dir, stamp)| stamp.map(|s| (dir, s)));
-                reuse_scope = ReuseScope::ExactSnapshotOnly { external_dir };
+                reuse_scope = match collection.listed_directory {
+                    Some((dir, Some(stamp))) => ReuseScope::ExactSnapshotOnly {
+                        external_dir: Some((dir, stamp)),
+                    },
+                    _ => ReuseScope::Never,
+                };
             }
             Ok(_) => {}
             Err(CollectionError::Cancelled) => {
                 return EngineInstruction::Nothing;
             }
             Err(_) => {
-                if let Some(ref key) = cache_key {
+                if let Some(ref key) = pending.cache_key {
                     ctx.cache.remove(key);
                 }
-                return EngineInstruction::Clear;
+                return match pending.ask.action {
+                    DialogueAction::Popup => EngineInstruction::Clear,
+                    DialogueAction::Tab => EngineInstruction::UseNative,
+                };
             }
         }
     }
 
     if native_candidates.is_empty() && file_candidates.is_empty() && !fallback_symbols.is_empty() {
-        let prefix = pending.lexical.prefix_to_cursor.as_str();
+        let prefix = pending.ask.lexical.prefix_to_cursor.as_str();
+        let make_symbol_candidate = |s: &FallbackSymbol, kind: String| Candidate {
+            text: s.name.clone(),
+            description: s.kind.clone(),
+            kind,
+            extras: Some(Box::new(CandidateExtras {
+                spelling: Some(PayloadSpelling::Unquoted),
+                ..Default::default()
+            })),
+            ..Candidate::default()
+        };
         let prefix_matches: Vec<Candidate> = fallback_symbols
             .iter()
             .filter(|s| s.name.starts_with(prefix))
-            .map(|s| Candidate {
-                text: s.name.clone(),
-                description: s.kind.clone(),
-                kind: s.kind.clone(),
-                ..Candidate::default()
-            })
+            .map(|s| make_symbol_candidate(s, s.kind.clone()))
             .collect();
         if !prefix_matches.is_empty() {
             native_candidates = prefix_matches;
         } else if prefix.chars().count() >= TYPO_RESCUE_MIN_CHARS {
             native_candidates = fallback_symbols
                 .iter()
-                .map(|s| Candidate {
-                    text: s.name.clone(),
-                    description: s.kind.clone(),
-                    kind: format!("{}_rescue", s.kind),
-                    ..Candidate::default()
-                })
+                .map(|s| make_symbol_candidate(s, format!("{}_rescue", s.kind)))
                 .collect();
         }
         Candidate::dedup_in_place(&mut native_candidates);
@@ -635,13 +593,13 @@ pub fn finish_supply(
     let mut rescued_from_cache = false;
     if native_candidates.is_empty()
         && file_candidates.is_empty()
-        && let Some(ref key) = cache_key
+        && let Some(ref key) = pending.cache_key
     {
         let rescued = ctx.cache.overshoot_rescue(
             key,
-            &session_id,
-            &pending.lexical.prefix_to_cursor,
-            pending.session_epoch,
+            &pending.ask.session_id,
+            &pending.ask.lexical.prefix_to_cursor,
+            pending.ask.session_epoch,
         );
         if !rescued.is_empty() {
             native_candidates = rescued;
@@ -659,17 +617,19 @@ pub fn finish_supply(
 
     if !rescued_from_cache
         && (!arc_native.is_empty() || !arc_files.is_empty())
-        && let Some(ref key) = cache_key
+        && let Some(ref key) = pending.cache_key
     {
         ctx.cache.store(
             key,
-            session_id,
-            pending.session_epoch,
-            pending.lexical.prefix_to_cursor.clone(),
-            Arc::clone(&arc_native),
-            Arc::clone(&arc_files),
-            reuse_hash,
-            reuse_scope,
+            CacheStoreEntry {
+                session_id: pending.ask.session_id.clone(),
+                session_epoch: pending.ask.session_epoch,
+                source_prefix: pending.ask.lexical.prefix_to_cursor.clone(),
+                candidates: Arc::clone(&arc_native),
+                filesystem: Arc::clone(&arc_files),
+                reuse_hash,
+                reuse_scope,
+            },
         );
     }
 
@@ -677,20 +637,14 @@ pub fn finish_supply(
         ctx.config,
         ctx.theme,
         ctx.fuzzy,
-        &pending.lexical,
-        pending.action,
-        pending.cursor_row,
-        pending.cursor_col,
-        pending.term_cols,
-        pending.term_rows,
-        pending.accept_single,
+        &pending.ask,
         arc_files.to_vec(),
         &arc_native,
         reuse_hash,
     )
 }
 
-/// Synchronous Stage 2 helper (used by unit tests and direct non-offloaded paths).
+#[cfg(test)]
 pub fn handle_supply(
     ctx: &mut EngineContext<'_>,
     input: SupplyInput,
@@ -703,18 +657,18 @@ pub fn handle_supply(
 }
 
 fn compute_candidates_hash(native: &[Candidate], files: &[Candidate]) -> u64 {
-    let mut sig = String::new();
+    let mut hasher = Fnv1aHasher::default();
     for c in native.iter().chain(files.iter()) {
-        sig.push_str(&c.text);
-        sig.push('\t');
-        sig.push_str(&c.kind);
-        sig.push('\n');
+        hasher.write(&c.text.len().to_le_bytes());
+        hasher.write(c.text.as_bytes());
+        hasher.write(&c.kind.len().to_le_bytes());
+        hasher.write(c.kind.as_bytes());
+        hasher.write(&c.description.len().to_le_bytes());
+        hasher.write(c.description.as_bytes());
     }
-    stable_hash_text(&sig)
+    hasher.finish()
 }
 
-/// Shared popup frame renderer used by both the legacy `render` path and the
-/// Engine-led dialogue path.
 pub(crate) fn render_popup_frame(
     app: &mut App,
     theme: &Theme,
@@ -741,32 +695,25 @@ pub(crate) fn render_popup_frame(
     Ok((tty_bytes, metadata))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finalize_candidates(
     config: &Config,
     theme: &Theme,
     fuzzy: &mut FuzzyMatcher,
-    lexical: &LexicalFacts,
-    action: DialogueAction,
-    cursor_row: u16,
-    cursor_col: u16,
-    term_cols: u16,
-    term_rows: u16,
-    accept_single: bool,
+    ask: &AskInput,
     file_candidates: Vec<Candidate>,
     native_candidates: &[Candidate],
     candidates_hash: u64,
 ) -> EngineInstruction {
-    let command_position = lexical.command_position.is_command_word();
+    let command_position = ask.lexical.command_position.is_command_word();
     let set = CompletionSet::from_parsed(
         config,
         file_candidates,
         native_candidates,
         command_position,
-        lexical.command_context.as_deref(),
+        ask.lexical.command_context.as_deref(),
     );
     if set.is_empty() {
-        return match action {
+        return match ask.action {
             DialogueAction::Popup => EngineInstruction::Clear,
             DialogueAction::Tab => EngineInstruction::UseNative,
         };
@@ -774,38 +721,41 @@ fn finalize_candidates(
 
     let taken_fuzzy = std::mem::take(fuzzy);
     let mut app = set.into_app(
-        lexical.prefix_to_cursor.clone(),
-        cursor_row,
-        cursor_col,
-        term_cols,
-        term_rows,
+        ask.lexical.prefix_to_cursor.clone(),
+        ask.cursor_row,
+        ask.cursor_col,
+        ask.term_cols,
+        ask.term_rows,
         taken_fuzzy,
     );
 
     if app.filtered_indices().is_empty() {
         *fuzzy = app.take_fuzzy();
-        return match action {
+        return match ask.action {
             DialogueAction::Popup => EngineInstruction::Clear,
             DialogueAction::Tab => EngineInstruction::UseNative,
         };
     }
 
-    if action == DialogueAction::Tab
-        && accept_single
+    if ask.action == DialogueAction::Tab
+        && ask.accept_single
         && !app.match_mode().is_overshoot()
         && app.filtered_indices().len() == 1
     {
         app.select_first();
-        if let Some(candidate) = app.selected_candidate().cloned() {
+        if let Some(candidate) = app.selected_candidate() {
             let span = candidate
                 .replace_span()
-                .filter(|s| s.validate_in(&lexical.buffer).is_ok())
-                .unwrap_or(lexical.word_span);
+                .filter(|s| s.validate_in(&ask.lexical.buffer).is_ok())
+                .unwrap_or(ask.lexical.word_span);
             let payload =
                 candidate.resolve_insertion_payload(&config.suffixes, command_position, false);
             let chain = match &payload {
-                InsertionPayload::UnquotedLiteral { suffix, .. } => {
+                InsertionPayload::UnquotedLiteral { text, suffix } => {
                     suffix.ends_with(|c| c == ' ' || std::path::is_separator(c))
+                        || (candidate.base_kind() == "directory"
+                            && suffix.is_empty()
+                            && text.ends_with(std::path::is_separator))
                 }
                 InsertionPayload::PreQuotedNative { text }
                 | InsertionPayload::LiteralWithCursor { text, .. } => {
@@ -815,7 +765,7 @@ fn finalize_candidates(
             *fuzzy = app.take_fuzzy();
             return EngineInstruction::Edit {
                 span,
-                encoding: lexical.offset_encoding,
+                encoding: ask.lexical.offset_encoding,
                 payload,
                 chain,
                 execute: false,
@@ -825,7 +775,7 @@ fn finalize_candidates(
 
     if !app.popup_fits() {
         *fuzzy = app.take_fuzzy();
-        return match action {
+        return match ask.action {
             DialogueAction::Popup => EngineInstruction::Clear,
             DialogueAction::Tab => EngineInstruction::UseNative,
         };
@@ -845,12 +795,11 @@ fn finalize_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::EditSpan;
-    use crate::domain::OffsetEncoding;
+    use crate::domain::{EditSpan, OffsetEncoding};
 
-    fn sample_snapshot(cwd: &str, before: &str) -> Snapshot {
+    fn sample_snapshot(session: &str, cwd: &str, before: &str) -> Snapshot {
         Snapshot::from_fields(
-            ["zsh", "sess1", cwd, "/home/u", "on:on:off", before, ""]
+            ["zsh", session, cwd, "/home/u", "on:on:off", before, ""]
                 .map(|s| s.as_bytes().to_vec()),
         )
     }
@@ -885,7 +834,7 @@ mod tests {
             seq,
             session_epoch: 1,
             action,
-            snapshot: sample_snapshot(cwd, &buffer[..word_end]),
+            snapshot: sample_snapshot(session_id, cwd, &buffer[..word_end]),
             lexical,
             fs_options: FilesystemOptions::default(),
             cursor_row: 5,
@@ -922,7 +871,6 @@ mod tests {
         fn ctx(&mut self) -> EngineContext<'_> {
             EngineContext {
                 config: &self.config,
-                config_gen: 1,
                 theme: &self.theme,
                 fuzzy: &mut self.fuzzy,
                 cache: &mut self.cache,
@@ -948,7 +896,7 @@ mod tests {
             DialogueAction::Popup,
         );
         let snap1 = ask1.snapshot.clone();
-        let r1 = handle_ask(&mut h.ctx(), ask1, now);
+        let (r1, _) = handle_ask(&mut h.ctx(), ask1, now);
         assert_eq!(
             r1,
             EngineInstruction::Gather {
@@ -969,7 +917,7 @@ mod tests {
             DialogueAction::Popup,
         );
         let snap2 = ask2.snapshot.clone();
-        let r2 = handle_ask(&mut h.ctx(), ask2, now + Duration::from_millis(5));
+        let (r2, _) = handle_ask(&mut h.ctx(), ask2, now + Duration::from_millis(5));
         assert!(tok1.is_cancelled());
         assert_eq!(
             r2,
@@ -1044,18 +992,17 @@ mod tests {
             DialogueAction::Popup,
         );
         assert!(matches!(
-            handle_ask(&mut h.ctx(), ask, now),
+            handle_ask(&mut h.ctx(), ask, now).0,
             EngineInstruction::Gather { .. }
         ));
 
         let drifted = SupplyInput {
             session_id: "s1".into(),
             seq: 1,
-            post_snapshot: sample_snapshot("/dir-b", "git st"),
+            post_snapshot: sample_snapshot("s1", "/dir-b", "git st"),
             native_candidates: vec![Candidate::parse_line("status\t\t")],
             fallback_symbols: Vec::new(),
         };
-        // Must fail during prepare_supply BEFORE any worker I/O is dispatched.
         assert!(matches!(
             prepare_supply(&mut h.ctx(), drifted, now + Duration::from_millis(5)),
             SupplyPrep::Immediate(EngineInstruction::Clear)
@@ -1064,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_computes_fallback_cmd_and_typo_rescue_without_adapter_tags() {
+    fn engine_computes_fallback_cmd_and_typo_rescue_as_unquoted_literals() {
         let mut h = Harness::new();
         let now = Instant::now();
         let ask = sample_ask(
@@ -1078,7 +1025,7 @@ mod tests {
             DialogueAction::Tab,
         );
         let snap = ask.snapshot.clone();
-        let r = handle_ask(&mut h.ctx(), ask, now);
+        let (r, _) = handle_ask(&mut h.ctx(), ask, now);
         assert_eq!(
             r,
             EngineInstruction::Gather {
@@ -1107,10 +1054,49 @@ mod tests {
         assert!(matches!(
             out,
             EngineInstruction::Edit {
-                payload: InsertionPayload::PreQuotedNative { ref text },
+                payload: InsertionPayload::UnquotedLiteral { ref text, ref suffix },
                 ..
-            } if text == "git "
+            } if text == "git" && suffix == " "
         ));
+    }
+
+    #[test]
+    fn unsolicited_fallback_symbols_are_ignored_in_argument_position() {
+        let mut h = Harness::new();
+        let now = Instant::now();
+        let ask = sample_ask(
+            "s1",
+            1,
+            "/nonexistent-dir-xyz",
+            "echo gti",
+            5,
+            8,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        let snap = ask.snapshot.clone();
+        assert_eq!(
+            handle_ask(&mut h.ctx(), ask, now).0,
+            EngineInstruction::Gather {
+                seq: 1,
+                fallback_cmd_prefix: None,
+            }
+        );
+        let out = handle_supply(
+            &mut h.ctx(),
+            SupplyInput {
+                session_id: "s1".into(),
+                seq: 1,
+                post_snapshot: snap,
+                native_candidates: Vec::new(),
+                fallback_symbols: vec![FallbackSymbol {
+                    name: "git".into(),
+                    kind: "command".into(),
+                }],
+            },
+            now + Duration::from_millis(5),
+        );
+        assert_eq!(out, EngineInstruction::UseNative);
     }
 
     #[test]
@@ -1129,13 +1115,13 @@ mod tests {
         );
         let snap = ask.snapshot.clone();
         assert!(matches!(
-            handle_ask(&mut h.ctx(), ask, now),
+            handle_ask(&mut h.ctx(), ask, now).0,
             EngineInstruction::Gather { .. }
         ));
 
         let mut cand = Candidate::parse_line("fast\tmode\t");
         cand.set_replace_span(Some(EditSpan { start: 12, end: 14 }));
-        cand.set_prematched_for_query(Some("--mode=fa".into()));
+        cand.set_prematched_for_query(Some(Arc::from("--mode=fa")));
         let supply = SupplyInput {
             session_id: "s1".into(),
             seq: 1,
@@ -1174,7 +1160,7 @@ mod tests {
             CommandPosition::Argument,
             DialogueAction::Popup,
         );
-        let snap1 = a1.snapshot.clone();
+        let snap2 = sample_snapshot("s2", "/tmp", "git st");
         handle_ask(&mut h.ctx(), a1, now);
         let tok1 = h.dialogues.active_cancel_token("s1").unwrap();
 
@@ -1192,7 +1178,7 @@ mod tests {
             ),
             now,
         );
-        handle_ask(
+        let (_, evicted) = handle_ask(
             &mut h.ctx(),
             sample_ask(
                 "s3",
@@ -1206,6 +1192,7 @@ mod tests {
             ),
             now,
         );
+        assert_eq!(evicted, vec!["s1"]);
         assert_eq!(h.dialogues.session_count(), 2);
         assert!(tok1.is_cancelled());
 
@@ -1215,7 +1202,7 @@ mod tests {
             SupplyInput {
                 session_id: "s2".into(),
                 seq: 1,
-                post_snapshot: snap1,
+                post_snapshot: snap2,
                 native_candidates: vec![Candidate::parse_line("status\t\t")],
                 fallback_symbols: Vec::new(),
             },
@@ -1225,9 +1212,30 @@ mod tests {
     }
 
     #[test]
-    fn stale_ask_never_rewinds_session_epoch_or_evicts_cache_and_cancelled_seq_is_rejected() {
+    fn cancel_before_first_ask_blocks_delayed_ask_and_stale_ask_preserves_epoch() {
         let mut h = Harness::new();
         let now = Instant::now();
+
+        // Cancel arriving BEFORE the first Ask for an unseen session must be remembered.
+        h.dialogues.cancel_request("unseen", 5, &mut h.cache);
+        assert_eq!(
+            handle_ask(
+                &mut h.ctx(),
+                sample_ask(
+                    "unseen",
+                    5,
+                    "/tmp",
+                    "git st",
+                    4,
+                    6,
+                    CommandPosition::Argument,
+                    DialogueAction::Popup,
+                ),
+                now,
+            )
+            .0,
+            EngineInstruction::Nothing
+        );
 
         let mut ask2 = sample_ask(
             "s1",
@@ -1242,7 +1250,7 @@ mod tests {
         ask2.session_epoch = 5;
         let snap2 = ask2.snapshot.clone();
         assert!(matches!(
-            handle_ask(&mut h.ctx(), ask2, now),
+            handle_ask(&mut h.ctx(), ask2, now).0,
             EngineInstruction::Gather { seq: 2, .. }
         ));
         let drawn = handle_supply(
@@ -1259,7 +1267,6 @@ mod tests {
         assert!(matches!(drawn, EngineInstruction::Draw { .. }));
         assert_eq!(h.cache.len(), 1);
 
-        // Late Ask with older seq and older epoch must be ignored without wiping cache.
         let mut stale_ask = sample_ask(
             "s1",
             1,
@@ -1272,28 +1279,10 @@ mod tests {
         );
         stale_ask.session_epoch = 1;
         assert_eq!(
-            handle_ask(&mut h.ctx(), stale_ask, now + Duration::from_millis(2)),
+            handle_ask(&mut h.ctx(), stale_ask, now + Duration::from_millis(2)).0,
             EngineInstruction::Nothing
         );
         assert_eq!(h.cache.len(), 1);
-
-        // Cancel(seq=3) blocks any subsequent Ask(seq=3).
-        h.dialogues.cancel_request("s1", 3);
-        let mut ask3 = sample_ask(
-            "s1",
-            3,
-            "/tmp",
-            "git st",
-            4,
-            6,
-            CommandPosition::Argument,
-            DialogueAction::Popup,
-        );
-        ask3.session_epoch = 5;
-        assert_eq!(
-            handle_ask(&mut h.ctx(), ask3, now + Duration::from_millis(3)),
-            EngineInstruction::Nothing
-        );
     }
 
     #[test]
@@ -1307,7 +1296,6 @@ mod tests {
         let mut h = Harness::new();
         let now = Instant::now();
 
-        // 1. "cat " -> Gather -> Supply empty native -> FS fallback returns alpha.txt
         let ask1 = sample_ask(
             "s1",
             1,
@@ -1320,7 +1308,7 @@ mod tests {
         );
         let snap1 = ask1.snapshot.clone();
         assert!(matches!(
-            handle_ask(&mut h.ctx(), ask1, now),
+            handle_ask(&mut h.ctx(), ask1, now).0,
             EngineInstruction::Gather { seq: 1, .. }
         ));
         let r1 = handle_supply(
@@ -1336,8 +1324,6 @@ mod tests {
         );
         assert!(matches!(r1, EngineInstruction::Edit { .. }));
 
-        // 2. Typing "." ("cat .") MUST NOT reuse hidden-filtered cache; must Gather
-        //    so ".env" is discovered!
         let ask_dot = sample_ask(
             "s1",
             2,
@@ -1350,7 +1336,7 @@ mod tests {
         );
         let snap_dot = ask_dot.snapshot.clone();
         assert!(matches!(
-            handle_ask(&mut h.ctx(), ask_dot, now + Duration::from_millis(2)),
+            handle_ask(&mut h.ctx(), ask_dot, now + Duration::from_millis(2)).0,
             EngineInstruction::Gather { seq: 2, .. }
         ));
         let r_dot = handle_supply(
@@ -1372,7 +1358,6 @@ mod tests {
             } if text == ".env"
         ));
 
-        // 3. Typing "-" ("cat -") MUST Gather so native flag completion is not suppressed!
         let ask_flag = sample_ask(
             "s1",
             3,
@@ -1384,11 +1369,10 @@ mod tests {
             DialogueAction::Tab,
         );
         assert!(matches!(
-            handle_ask(&mut h.ctx(), ask_flag, now + Duration::from_millis(4)),
+            handle_ask(&mut h.ctx(), ask_flag, now + Duration::from_millis(4)).0,
             EngineInstruction::Gather { seq: 3, .. }
         ));
 
-        // 4. Quoted token ("cat '") MUST NOT collide with unquoted cache key!
         let mut ask_quote = sample_ask(
             "s1",
             4,
@@ -1401,7 +1385,7 @@ mod tests {
         );
         ask_quote.lexical.quote_state = QuoteState::Single;
         assert!(matches!(
-            handle_ask(&mut h.ctx(), ask_quote, now + Duration::from_millis(5)),
+            handle_ask(&mut h.ctx(), ask_quote, now + Duration::from_millis(5)).0,
             EngineInstruction::Gather { seq: 4, .. }
         ));
     }
@@ -1425,10 +1409,9 @@ mod tests {
         ask1.term_cols = 20;
         let snap1 = ask1.snapshot.clone();
         assert!(matches!(
-            handle_ask(&mut h.ctx(), ask1, now),
+            handle_ask(&mut h.ctx(), ask1, now).0,
             EngineInstruction::Gather { seq: 1, .. }
         ));
-        // Duplicate native candidates deduplicate to 1 -> single accept Edit even on 2-row terminal.
         let r1 = handle_supply(
             &mut h.ctx(),
             SupplyInput {
@@ -1445,7 +1428,6 @@ mod tests {
         );
         assert!(matches!(r1, EngineInstruction::Edit { .. }));
 
-        // Multiple candidates on a too-small terminal -> Tab returns UseNative (not Clear).
         let mut ask2 = sample_ask(
             "s1",
             2,
@@ -1460,7 +1442,7 @@ mod tests {
         ask2.term_cols = 20;
         let snap2 = ask2.snapshot.clone();
         assert!(matches!(
-            handle_ask(&mut h.ctx(), ask2, now + Duration::from_millis(2)),
+            handle_ask(&mut h.ctx(), ask2, now + Duration::from_millis(2)).0,
             EngineInstruction::Gather { seq: 2, .. }
         ));
         let r2 = handle_supply(
