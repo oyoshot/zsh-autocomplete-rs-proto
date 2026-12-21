@@ -71,7 +71,7 @@ jobs:
   fmt:
     name: Format
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -82,7 +82,7 @@ jobs:
   clippy:
     name: Clippy
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -99,7 +99,7 @@ jobs:
   machete:
     name: Unused Deps
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -110,7 +110,7 @@ jobs:
   msrv:
     name: MSRV Check
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -135,7 +135,7 @@ jobs:
   kani:
     name: Kani Proofs
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -151,26 +151,47 @@ jobs:
           ulimit -v 4000000
           cargo kani --tests
 
-  test:
-    name: Test (${{ matrix.os }})
+  # Separate jobs instead of an OS matrix so job-level `if:` still reports both
+  # required check names (`Test (ubuntu-latest)` and `Test (macos-latest)`) as
+  # skipped on docs-only pull requests without expanding a matrix.
+  test-ubuntu:
+    name: Test (ubuntu-latest)
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.test == 'true') }}
-    runs-on: ${{ matrix.os }}
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.test == 'true') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-build-${{ matrix.os }}
+          shared-key: ci-build-ubuntu-latest
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Zsh
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y zsh
+      - run: cargo test --workspace
+      - run: cargo xtask check-scripts
+      - name: Smoke-test ZLE benchmark
+        run: |
+          cargo build --bin zsh-autocomplete-rs
+          cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --workload startup --samples 3 --warmups 0 --daemon both --output "$RUNNER_TEMP/zacrs-startup-smoke.toml"
+          cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --samples 3 --warmups 0 --output "$RUNNER_TEMP/zacrs-keys-smoke.toml"
+          cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --workload popup --samples 3 --warmups 0 --output "$RUNNER_TEMP/zacrs-popup-smoke.toml"
+      - run: sh shell/tests/run.sh
+
+  test-macos:
+    name: Test (macos-latest)
+    needs: changes
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.test == 'true') }}
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-build-macos-latest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace
       - run: cargo xtask check-scripts
       - name: Smoke-test ZLE benchmark
@@ -184,7 +205,7 @@ jobs:
   coverage:
     name: Code Coverage
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -204,21 +225,19 @@ jobs:
   mutants:
     name: Mutation Test (Diff)
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.src == 'true') }}
+    if: ${{ always() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.src == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-build
+          shared-key: ci-build-ubuntu-latest
           save-if: false
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants
       - name: Check diff mutation gate (PR)
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: cargo xtask mutants --base "origin/$BASE_REF" --jobs 2
+        run: cargo xtask mutants --base HEAD^1 --jobs 2
