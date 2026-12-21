@@ -1867,14 +1867,14 @@ mod tests {
             Err(CollectionError::LimitExceeded)
         ));
 
-        // ignore_parent_case ignores non-directory files matching parent segment name
-        // and ignores sibling directories whose names do not match.
+        // ignore_parent_case resolves case-folded parent dirs while skipping sibling directories
+        // whose names do not match and regular files whose names match (case-insensitive-FS safe).
         let case_dir = tempfile::tempdir().unwrap();
-        std::fs::write(case_dir.path().join("Sub"), "regular file").unwrap();
         std::fs::create_dir(case_dir.path().join("sub")).unwrap();
         std::fs::write(case_dir.path().join("sub/target.txt"), "").unwrap();
         std::fs::create_dir(case_dir.path().join("other")).unwrap();
         std::fs::write(case_dir.path().join("other/target.txt"), "").unwrap();
+        std::fs::write(case_dir.path().join("fileonly"), "regular file").unwrap();
         let case_query = FilesystemQuery {
             cwd: case_dir.path().into(),
             path_prefix: "SUB/tar".into(),
@@ -1890,6 +1890,19 @@ mod tests {
             .unwrap();
         assert_eq!(case_out.candidates.len(), 1);
         assert_eq!(case_out.candidates[0].text, "sub/target.txt");
+
+        let mut remaining_entries = MAX_SCANNED_ENTRIES;
+        let resolved_file = case_query
+            .resolve_directories_with(
+                Path::new("FILEONLY"),
+                64 * 1024,
+                &mut remaining_entries,
+                &mut |dir, limit| {
+                    DirectoryListing::read_with_limits(dir, limit, &|| false, &|p| fs::read_dir(p))
+                },
+            )
+            .unwrap();
+        assert!(resolved_file.is_empty());
 
         // Precomputed listing for a DIFFERENT directory falls back to reading target dir.
         let mut cache2 = DirectoryListingCache::default();
