@@ -1,9 +1,17 @@
 [package]
 name = "zsh-autocomplete-rs"
 version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+autobenches = false
+
+[workspace]
+members = [".", "xtask"]
+default-members = ["."]
+
+[workspace.package]
 edition = "2024"
 rust-version = "1.89"
-autobenches = false
 
 [lib]
 name = "zsh_autocomplete_rs"

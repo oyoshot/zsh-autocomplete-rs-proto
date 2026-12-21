@@ -24,6 +24,7 @@ impl Drop for ShellGroup {
 }
 
 fn run_shell(command: &mut Command, timeout: Duration) -> (Output, bool) {
+    support::preserve_coverage_env(command);
     // Files cannot keep us waiting for EOF when a daemon inherits the streams.
     let mut stdout = tempfile::tempfile().unwrap();
     let mut stderr = tempfile::tempfile().unwrap();

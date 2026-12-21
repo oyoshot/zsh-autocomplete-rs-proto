@@ -83,16 +83,34 @@ Without a terminal this does not allocate a PTY or test interactive completion.
 Run native checks with Rust and Zsh installed:
 
 ```sh
-CARGO_TARGET_DIR=target cargo test
+CARGO_TARGET_DIR=target cargo test --workspace
 sh shell/tests/run.sh
 cargo fmt --all --check
-CARGO_TARGET_DIR=target cargo clippy --all-targets --all-features -- -D warnings
+CARGO_TARGET_DIR=target cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
 `cargo test` includes a Zsh initialization and daemon smoke test;
 `shell/tests/run.sh` runs shell regression tests with temporary application
 directories. CI runs the tests on Linux and macOS, and formatting and Clippy
 on Linux.
+
+### Coverage and mutation gates
+
+Install the gate tools once:
+
+```sh
+rustup component add llvm-tools-preview
+cargo install --locked cargo-llvm-cov cargo-mutants
+```
+
+Run the same checks locally that CI runs on pull requests (see
+`cargo xtask --help` and `.cargo/mutants.toml` for options and scope):
+
+```sh
+cargo xtask coverage
+cargo xtask mutants --base main
+cargo xtask check-scripts
+```
 
 ### Proof harnesses
 
@@ -133,9 +151,8 @@ Dependabot enables auto-merge for patch and minor updates after checking every
 updated dependency. Cargo updates must stay within the same major version, or
 the same minor version for `0.x` crates; `0.0.x`, prerelease, and unrecognized
 Cargo versions require manual review. Major updates also require manual review.
-The `main` branch must require the eight CI checks (Spell Check, Format, Clippy,
-Unused Deps, MSRV Check, Kani Proofs, and Test on both Linux and macOS) so
-auto-merge waits for successful validation. Benchmark results remain advisory.
+The `main` branch must require all non-benchmark CI checks so auto-merge waits
+for successful validation. Benchmark results remain advisory.
 The automation runs when a Dependabot PR is opened, reopened, or updated.
 
 At each ZLE line-init, zacrs discards popup coordinates and snapshots, resets

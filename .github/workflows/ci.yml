@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
 
   clippy:
     name: Clippy
@@ -46,7 +46,7 @@ jobs:
         with:
           shared-key: ci-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   machete:
     name: Unused Deps
@@ -78,7 +78,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Generate MSRV-compatible lockfile
         run: cargo generate-lockfile
-      - run: cargo check --lib --bins
+      - run: cargo check --workspace --lib --bins
 
   kani:
     name: Kani Proofs
@@ -115,7 +115,8 @@ jobs:
       - name: Install Zsh
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y zsh
-      - run: cargo test
+      - run: cargo test --workspace
+      - run: cargo xtask check-scripts
       - name: Smoke-test ZLE benchmark
         run: |
           cargo build --bin zsh-autocomplete-rs
@@ -123,3 +124,62 @@ jobs:
           cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --samples 3 --warmups 0 --output "$RUNNER_TEMP/zacrs-keys-smoke.toml"
           cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --workload popup --samples 3 --warmups 0 --output "$RUNNER_TEMP/zacrs-popup-smoke.toml"
       - run: sh shell/tests/run.sh
+
+  coverage:
+    name: Code Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-llvm-cov
+        run: cargo install --locked cargo-llvm-cov
+      - name: Check library line coverage (>= 85%)
+        run: cargo xtask coverage
+
+  mutants:
+    name: Mutation Test (Diff)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check for src/ changes
+        id: diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if git diff --quiet --merge-base "origin/$BASE_REF" -- src/; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Mutation test (merge-base with origin/$BASE_REF): N/A (no changes under src/)"
+          else
+            status=$?
+            if [ "$status" -eq 1 ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              exit "$status"
+            fi
+          fi
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.diff.outputs.changed == 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.diff.outputs.changed == 'true'
+        with:
+          shared-key: ci-build
+          save-if: false
+      - name: Install cargo-mutants
+        if: steps.diff.outputs.changed == 'true'
+        run: cargo install --locked cargo-mutants
+      - name: Check diff mutation gate (PR)
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: cargo xtask mutants --base "origin/$BASE_REF" --jobs 2
