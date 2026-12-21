@@ -12,7 +12,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - build.rs
-      - .cargo/**
+      - .cargo/config
+      - .cargo/config.toml
       - rust-toolchain
       - rust-toolchain.toml
       - .github/workflows/bench.yml
