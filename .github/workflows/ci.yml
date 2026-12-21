@@ -143,43 +143,101 @@ jobs:
       - name: Check library line coverage (>= 85%)
         run: cargo xtask coverage
 
-  mutants:
-    name: Mutation Test (Diff)
+  mutants-plan:
+    name: Mutation Test (Plan)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.plan.outputs.changed }}
+      shards: ${{ steps.plan.outputs.shards }}
+      total: ${{ steps.plan.outputs.total }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Check for src/ changes
-        id: diff
+      - name: Plan diff mutation shards
+        id: plan
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
           if git diff --quiet --merge-base "origin/$BASE_REF" -- src/; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "shards=[0]" >> "$GITHUB_OUTPUT"
+            echo "total=0" >> "$GITHUB_OUTPUT"
             echo "Mutation test (merge-base with origin/$BASE_REF): N/A (no changes under src/)"
           else
             status=$?
-            if [ "$status" -eq 1 ]; then
-              echo "changed=true" >> "$GITHUB_OUTPUT"
-            else
+            if [ "$status" -ne 1 ]; then
               exit "$status"
             fi
+            added=$(git diff --numstat --merge-base "origin/$BASE_REF" -- src/ | awk '{sum += $1} END {print sum + 0}')
+            if [ "$added" -le 300 ]; then
+              total=1
+              shards='[0]'
+            elif [ "$added" -le 700 ]; then
+              total=2
+              shards='[0,1]'
+            elif [ "$added" -le 1500 ]; then
+              total=4
+              shards='[0,1,2,3]'
+            else
+              total=8
+              shards='[0,1,2,3,4,5,6,7]'
+            fi
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "shards=$shards" >> "$GITHUB_OUTPUT"
+            echo "total=$total" >> "$GITHUB_OUTPUT"
+            echo "Mutation test plan: $added added src/ lines -> $total shard(s)"
           fi
+
+  mutants-shard:
+    name: Mutation Test (Shard ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.total }})
+    if: github.event_name == 'pull_request' && needs.mutants-plan.outputs.changed == 'true'
+    needs: mutants-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.mutants-plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        if: steps.diff.outputs.changed == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.diff.outputs.changed == 'true'
         with:
           shared-key: ci-build
           save-if: false
       - name: Install cargo-mutants
-        if: steps.diff.outputs.changed == 'true'
         run: cargo install --locked cargo-mutants
-      - name: Check diff mutation gate (PR)
-        if: steps.diff.outputs.changed == 'true'
+      - name: Check diff mutation shard (PR)
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: cargo xtask mutants --base "origin/$BASE_REF" --jobs 2
+          SHARD: ${{ matrix.shard }}
+          TOTAL: ${{ needs.mutants-plan.outputs.total }}
+        run: cargo xtask mutants --base "origin/$BASE_REF" --jobs 2 -- --shard "$SHARD/$TOTAL" --sharding round-robin
+
+  mutants:
+    name: Mutation Test (Diff)
+    if: ${{ always() && !cancelled() && github.event_name == 'pull_request' }}
+    needs: [mutants-plan, mutants-shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify mutation shards succeeded
+        env:
+          PLAN_RESULT: ${{ needs.mutants-plan.result }}
+          CHANGED: ${{ needs.mutants-plan.outputs.changed }}
+          SHARD_RESULT: ${{ needs.mutants-shard.result }}
+        run: |
+          if [ "$PLAN_RESULT" != "success" ]; then
+            echo "::error::Mutation plan failed ($PLAN_RESULT)"
+            exit 1
+          fi
+          if [ "$CHANGED" = "true" ] && [ "$SHARD_RESULT" != "success" ]; then
+            echo "::error::One or more mutation test shards failed ($SHARD_RESULT)"
+            exit 1
+          fi
+          echo "Mutation Test (Diff): OK"

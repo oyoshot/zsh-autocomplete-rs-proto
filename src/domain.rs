@@ -658,4 +658,154 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn wire_enums_round_trip_and_reject_unknown_values() {
+        for (v, s) in [
+            (OffsetEncoding::Utf8Bytes, "utf8"),
+            (OffsetEncoding::UnicodeScalars, "scalar"),
+            (OffsetEncoding::Utf16CodeUnits, "utf16"),
+        ] {
+            assert_eq!(v.as_wire_str(), s);
+            assert_eq!(OffsetEncoding::parse_wire(s), Some(v));
+            assert_eq!(s.parse::<OffsetEncoding>(), Ok(v));
+        }
+        assert_eq!(
+            OffsetEncoding::parse_wire("chars"),
+            Some(OffsetEncoding::UnicodeScalars)
+        );
+        assert_eq!(OffsetEncoding::parse_wire("unknown"), None);
+        assert!("unknown".parse::<OffsetEncoding>().is_err());
+
+        for (v, s) in [
+            (CommandPosition::CommandWord, "command"),
+            (CommandPosition::Argument, "argument"),
+            (CommandPosition::Unknown, "unknown"),
+        ] {
+            assert_eq!(v.as_wire_str(), s);
+            assert_eq!(CommandPosition::parse_wire(s), Some(v));
+            assert_eq!(s.parse::<CommandPosition>(), Ok(v));
+        }
+        assert!(CommandPosition::CommandWord.is_command_word());
+        assert!(!CommandPosition::Argument.is_command_word());
+        assert_eq!(CommandPosition::parse_wire("bad"), None);
+        assert!("bad".parse::<CommandPosition>().is_err());
+
+        for (v, s) in [
+            (QuoteState::Unquoted, "unquoted"),
+            (QuoteState::Single, "single"),
+            (QuoteState::Double, "double"),
+            (QuoteState::Other, "other"),
+        ] {
+            assert_eq!(v.as_wire_str(), s);
+            assert_eq!(QuoteState::parse_wire(s), Some(v));
+            assert_eq!(s.parse::<QuoteState>(), Ok(v));
+        }
+        assert_eq!(QuoteState::parse_wire("bad"), None);
+        assert!("bad".parse::<QuoteState>().is_err());
+
+        for (v, s) in [
+            (TokenTopology::BareWord, "bare"),
+            (TokenTopology::OsPath, "os_path"),
+            (TokenTopology::ShellVirtualNamespace, "virtual_ns"),
+        ] {
+            assert_eq!(v.as_wire_str(), s);
+            assert_eq!(TokenTopology::parse_wire(s), Some(v));
+            assert_eq!(s.parse::<TokenTopology>(), Ok(v));
+        }
+        assert_eq!(TokenTopology::parse_wire("bad"), None);
+        assert!("bad".parse::<TokenTopology>().is_err());
+
+        for (v, s) in [
+            (ContextSupport::Verified, "verified"),
+            (ContextSupport::NativeOnly, "native_only"),
+        ] {
+            assert_eq!(v.as_wire_str(), s);
+            assert_eq!(ContextSupport::parse_wire(s), Some(v));
+            assert_eq!(s.parse::<ContextSupport>(), Ok(v));
+        }
+        assert_eq!(ContextSupport::parse_wire("bad"), None);
+        assert!("bad".parse::<ContextSupport>().is_err());
+
+        for (v, s) in [
+            (PayloadSpelling::PreQuoted, "prequoted"),
+            (PayloadSpelling::Unquoted, "unquoted"),
+            (PayloadSpelling::Literal, "literal"),
+        ] {
+            assert_eq!(v.as_wire_str(), s);
+            assert_eq!(PayloadSpelling::parse_wire(s), Some(v));
+            assert_eq!(s.parse::<PayloadSpelling>(), Ok(v));
+        }
+        assert_eq!(PayloadSpelling::parse_wire("bad"), None);
+        assert!("bad".parse::<PayloadSpelling>().is_err());
+
+        for (v, s) in [
+            (DialogueAction::Popup, "popup"),
+            (DialogueAction::Tab, "tab"),
+        ] {
+            assert_eq!(v.as_wire_str(), s);
+            assert_eq!(DialogueAction::parse_wire(s), Some(v));
+            assert_eq!(s.parse::<DialogueAction>(), Ok(v));
+        }
+        assert_eq!(DialogueAction::parse_wire("bad"), None);
+        assert!("bad".parse::<DialogueAction>().is_err());
+    }
+
+    #[test]
+    fn edit_span_validation_display_and_lexical_predicates() {
+        let buf = "git status";
+        assert!(EditSpan { start: 4, end: 4 }.validate_in(buf).is_ok());
+        assert!(EditSpan { start: 4, end: 10 }.validate_in(buf).is_ok());
+        let inv = EditSpan { start: 6, end: 4 }.validate_in(buf).unwrap_err();
+        assert!(!inv.to_string().is_empty());
+        assert!(EditSpan { start: 0, end: 11 }.validate_in(buf).is_err());
+
+        // cursor > word_end is also rejected
+        let past_end = LexicalFacts::from_encoded(
+            "git status".into(),
+            10,
+            OffsetEncoding::Utf8Bytes,
+            4,
+            8,
+            CommandPosition::Argument,
+            Some("git".into()),
+            QuoteState::Unquoted,
+            TokenTopology::BareWord,
+            ContextSupport::Verified,
+        )
+        .unwrap_err();
+        assert!(!past_end.to_string().is_empty());
+
+        let blank = LexicalFacts::from_encoded(
+            "   ".into(),
+            3,
+            OffsetEncoding::Utf8Bytes,
+            3,
+            3,
+            CommandPosition::CommandWord,
+            None,
+            QuoteState::Unquoted,
+            TokenTopology::BareWord,
+            ContextSupport::Verified,
+        )
+        .unwrap();
+        assert!(blank.is_blank_before_cursor());
+        assert!(blank.cursor_at_word_end());
+
+        let mid = LexicalFacts::from_encoded(
+            "git status".into(),
+            7,
+            OffsetEncoding::Utf8Bytes,
+            4,
+            10,
+            CommandPosition::Argument,
+            Some("git".into()),
+            QuoteState::Unquoted,
+            TokenTopology::BareWord,
+            ContextSupport::Verified,
+        )
+        .unwrap();
+        assert!(!mid.is_blank_before_cursor());
+        assert!(!mid.cursor_at_word_end());
+    }
 }

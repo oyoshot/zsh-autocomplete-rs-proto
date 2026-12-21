@@ -218,7 +218,11 @@ impl DialogueManager {
     ) -> Vec<String> {
         let mut evicted = Vec::new();
         if !self.sessions.contains_key(session_id) {
-            while self.sessions.len() >= self.max_sessions {
+            let eviction_limit = self.order.len();
+            for _ in 0..eviction_limit {
+                if self.sessions.len() < self.max_sessions {
+                    break;
+                }
                 let Some(oldest) = self.order.first().cloned() else {
                     break;
                 };
@@ -256,9 +260,7 @@ impl DialogueManager {
     ) -> Vec<String> {
         let evicted = self.ensure_session(session_id, 0, cache);
         if let Some(session) = self.sessions.get_mut(session_id) {
-            if session.latest_seq.is_none_or(|latest| seq > latest) {
-                session.latest_seq = Some(seq);
-            }
+            session.latest_seq = Some(session.latest_seq.map_or(seq, |latest| latest.max(seq)));
             if session
                 .pending
                 .as_ref()
@@ -318,12 +320,6 @@ fn cache_key_for_ask(
     lexical: &LexicalFacts,
     fs_options: FilesystemOptions,
 ) -> Option<String> {
-    if lexical.word_span.start > lexical.cursor_byte
-        || lexical.cursor_byte > lexical.word_span.end
-        || lexical.word_span.end > lexical.buffer.len()
-    {
-        return None;
-    }
     let buf = lexical.buffer.as_bytes();
     let before_word = &buf[..lexical.word_span.start];
     let after_cursor_in_word = &buf[lexical.cursor_byte..lexical.word_span.end];
@@ -536,7 +532,7 @@ pub fn finish_supply(
             precomputed_listing,
             &is_cancelled,
         ) {
-            Ok(collection) if !collection.candidates.is_empty() => {
+            Ok(collection) => {
                 file_candidates = collection.candidates;
                 reuse_scope = match collection.listed_directory {
                     Some((dir, Some(stamp))) => ReuseScope::ExactSnapshotOnly {
@@ -545,7 +541,6 @@ pub fn finish_supply(
                     _ => ReuseScope::Never,
                 };
             }
-            Ok(_) => {}
             Err(CollectionError::Cancelled) => {
                 return EngineInstruction::Nothing;
             }
@@ -1460,5 +1455,554 @@ mod tests {
             now + Duration::from_millis(3),
         );
         assert_eq!(r2, EngineInstruction::UseNative);
+    }
+
+    #[test]
+    fn dialogue_manager_lifecycle_helpers_and_supply_edge_cases() {
+        let mut h = Harness::new();
+        h.dialogues = DialogueManager::new(2);
+        let now = Instant::now();
+        assert!(h.dialogues.nearest_pending_expiry().is_none());
+        assert!(!h.dialogues.is_seq_current("s1", 1));
+
+        // 1. Two sessions with pending gathers -> touch s1 -> adding s3 evicts s2 (not s1).
+        let ask1 = sample_ask(
+            "s1",
+            1,
+            "/tmp",
+            "git st",
+            4,
+            6,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        let snap1 = ask1.snapshot.clone();
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), ask1, now).0,
+            EngineInstruction::Gather { seq: 1, .. }
+        ));
+        assert!(h.dialogues.pending_lexical("s1", 1).is_some());
+        assert!(h.dialogues.pending_lexical("s1", 2).is_none());
+        assert_eq!(
+            h.dialogues.nearest_pending_expiry(),
+            Some(now + PENDING_GATHER_TTL)
+        );
+
+        let ask2 = sample_ask(
+            "s2",
+            1,
+            "/tmp",
+            "git st",
+            4,
+            6,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), ask2, now + Duration::from_secs(1)).0,
+            EngineInstruction::Gather { seq: 1, .. }
+        ));
+
+        // Reaping after TTL expires both pending gathers and returns 2.
+        assert_eq!(
+            h.dialogues
+                .reap_expired(now + PENDING_GATHER_TTL + Duration::from_secs(2)),
+            2
+        );
+
+        // Touch s1 via seq=2 so s2 is oldest; adding s3 evicts s2 and preserves s1.
+        let ask1_b = sample_ask(
+            "s1",
+            2,
+            "/tmp",
+            "git st",
+            4,
+            6,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        let snap1_b = ask1_b.snapshot.clone();
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), ask1_b, now).0,
+            EngineInstruction::Gather { seq: 2, .. }
+        ));
+        let ask3 = sample_ask(
+            "s3",
+            1,
+            "/tmp",
+            "git st",
+            4,
+            6,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        let (_, evicted) = handle_ask(&mut h.ctx(), ask3, now);
+        assert_eq!(evicted, vec!["s2".to_string()]);
+        assert!(h.dialogues.is_seq_current("s1", 2));
+        assert!(!h.dialogues.is_seq_current("s2", 1));
+
+        // cancel_request with seq < pending leaves pending active; seq == pending cancels it;
+        // seq < latest_seq does not lower latest_seq.
+        h.dialogues.cancel_request("s1", 1, &mut h.cache);
+        assert!(h.dialogues.pending_lexical("s1", 2).is_some());
+        assert!(h.dialogues.is_seq_current("s1", 2));
+        h.dialogues.cancel_request("s1", 2, &mut h.cache);
+        assert!(h.dialogues.pending_lexical("s1", 2).is_none());
+
+        // close_session removes only the named session and preserves s3 in order.
+        h.dialogues.close_session("s1", &mut h.cache);
+        assert!(h.dialogues.is_seq_current("s3", 1));
+        assert_eq!(h.dialogues.order, vec!["s3".to_string()]);
+
+        // Distinct asks produce distinct cache keys (no constant-key collision).
+        let ask_k1 = sample_ask(
+            "s3",
+            1,
+            "/tmp",
+            "git st",
+            4,
+            6,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        let ask_k2 = sample_ask(
+            "s3",
+            1,
+            "/var",
+            "git st",
+            4,
+            6,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        assert_ne!(
+            cache_key_for_ask(&ask_k1.snapshot, &ask_k1.lexical, ask_k1.fs_options),
+            cache_key_for_ask(&ask_k2.snapshot, &ask_k2.lexical, ask_k2.fs_options),
+        );
+
+        // cancel_request raises latest_seq when seq > latest and keeps latest when seq < latest.
+        h.dialogues.cancel_request("s3", 5, &mut h.cache);
+        assert!(h.dialogues.is_seq_current("s3", 5));
+        h.dialogues.cancel_request("s3", 3, &mut h.cache);
+        assert!(h.dialogues.is_seq_current("s3", 5));
+
+        // PreparedSupply accessors and offload_dir_target + finish_supply stale seq guard.
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("only.txt"), "").unwrap();
+        let cwd = work.path().to_str().unwrap();
+        let mut fs_ask = sample_ask(
+            "s3",
+            10,
+            cwd,
+            "cat ~/on",
+            4,
+            8,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        fs_ask.snapshot.home = cwd.as_bytes().to_vec();
+        let fs_snap = fs_ask.snapshot.clone();
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), fs_ask, now).0,
+            EngineInstruction::Gather { seq: 10, .. }
+        ));
+        let prep = prepare_supply(
+            &mut h.ctx(),
+            SupplyInput {
+                session_id: "s3".into(),
+                seq: 10,
+                post_snapshot: fs_snap.clone(),
+                native_candidates: Vec::new(),
+                fallback_symbols: Vec::new(),
+            },
+            now,
+        );
+        let SupplyPrep::Ready(prepared) = prep else {
+            panic!("expected Ready");
+        };
+        assert_eq!(prepared.session_id(), "s3");
+        assert_eq!(prepared.seq(), 10);
+        assert_eq!(
+            prepared.offload_dir_target().map(|(p, _)| p),
+            Some(work.path().to_path_buf())
+        );
+
+        // Superseding seq makes finish_supply return Nothing even if token wasn't cancelled yet.
+        let mut stale_ask = sample_ask(
+            "s3",
+            11,
+            cwd,
+            "cat on",
+            4,
+            6,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        stale_ask.snapshot.home = Vec::new();
+        let _ = handle_ask(&mut h.ctx(), stale_ask, now);
+        assert_eq!(
+            finish_supply(&mut h.ctx(), *prepared, None),
+            EngineInstruction::Nothing
+        );
+
+        // compute_fallback_cmd_prefix guards.
+        for (mut lex, expected) in [
+            (
+                LexicalFacts::from_encoded(
+                    "gti".into(),
+                    3,
+                    OffsetEncoding::Utf8Bytes,
+                    0,
+                    3,
+                    CommandPosition::CommandWord,
+                    None,
+                    QuoteState::Unquoted,
+                    TokenTopology::BareWord,
+                    ContextSupport::Verified,
+                )
+                .unwrap(),
+                Some("g".to_string()),
+            ),
+            (
+                LexicalFacts::from_encoded(
+                    "'gti".into(),
+                    4,
+                    OffsetEncoding::Utf8Bytes,
+                    0,
+                    4,
+                    CommandPosition::CommandWord,
+                    None,
+                    QuoteState::Single,
+                    TokenTopology::BareWord,
+                    ContextSupport::Verified,
+                )
+                .unwrap(),
+                None,
+            ),
+            (
+                LexicalFacts::from_encoded(
+                    "".into(),
+                    0,
+                    OffsetEncoding::Utf8Bytes,
+                    0,
+                    0,
+                    CommandPosition::CommandWord,
+                    None,
+                    QuoteState::Unquoted,
+                    TokenTopology::BareWord,
+                    ContextSupport::Verified,
+                )
+                .unwrap(),
+                None,
+            ),
+        ] {
+            let _ = &mut lex;
+            assert_eq!(compute_fallback_cmd_prefix(&lex), expected);
+        }
+
+        // compute_candidates_hash differs for different candidate descriptions/text.
+        let h1 = compute_candidates_hash(&[Candidate::parse_line("a\td1\tfile")], &[]);
+        let h2 = compute_candidates_hash(&[Candidate::parse_line("a\td2\tfile")], &[]);
+        assert_ne!(h1, h2);
+        assert_ne!(h1, 0);
+        assert_ne!(h1, 1);
+
+        // Fallback symbol preserves description and Unquoted spelling; near bottom row prepends scroll bytes.
+        let mut cmd_ask = sample_ask(
+            "s3",
+            12,
+            cwd,
+            "git",
+            0,
+            3,
+            CommandPosition::CommandWord,
+            DialogueAction::Popup,
+        );
+        cmd_ask.cursor_row = 22;
+        cmd_ask.term_rows = 24;
+        let cmd_snap = cmd_ask.snapshot.clone();
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), cmd_ask, now).0,
+            EngineInstruction::Gather {
+                seq: 12,
+                fallback_cmd_prefix: Some(_),
+            }
+        ));
+        let draw_res = handle_supply(
+            &mut h.ctx(),
+            SupplyInput {
+                session_id: "s3".into(),
+                seq: 12,
+                post_snapshot: cmd_snap,
+                native_candidates: Vec::new(),
+                fallback_symbols: vec![
+                    FallbackSymbol {
+                        name: "git".into(),
+                        kind: "builtin".into(),
+                    },
+                    FallbackSymbol {
+                        name: "gitk".into(),
+                        kind: "command".into(),
+                    },
+                ],
+            },
+            now,
+        );
+        match draw_res {
+            EngineInstruction::Draw { tty_bytes, .. } => {
+                let rendered = String::from_utf8_lossy(&tty_bytes);
+                assert!(rendered.contains("builtin"), "got: {rendered}");
+                // Near bottom of 24-row terminal, scroll_for_popup emits CSI nS scroll sequence before popup.
+                assert!(tty_bytes.starts_with(b"\x1b["), "got: {rendered:?}");
+                assert!(rendered.starts_with("\x1b[3S"), "got: {rendered:?}");
+            }
+            other => panic!("expected Draw, got {other:?}"),
+        }
+
+        // Non-empty native_candidates suppresses fallback_symbols even when both are sent.
+        let both_ask = sample_ask(
+            "s3-both",
+            13,
+            cwd,
+            "git",
+            0,
+            3,
+            CommandPosition::CommandWord,
+            DialogueAction::Tab,
+        );
+        let both_snap = both_ask.snapshot.clone();
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), both_ask, now).0,
+            EngineInstruction::Gather { seq: 13, .. }
+        ));
+        assert_eq!(
+            handle_supply(
+                &mut h.ctx(),
+                SupplyInput {
+                    session_id: "s3-both".into(),
+                    seq: 13,
+                    post_snapshot: both_snap,
+                    native_candidates: vec![Candidate::parse_line("git\t\tcommand")],
+                    fallback_symbols: vec![FallbackSymbol {
+                        name: "git-other".into(),
+                        kind: "command".into(),
+                    }],
+                },
+                now,
+            ),
+            EngineInstruction::Edit {
+                span: EditSpan { start: 0, end: 3 },
+                encoding: OffsetEncoding::Utf8Bytes,
+                payload: InsertionPayload::PreQuotedNative {
+                    text: "git ".into(),
+                },
+                chain: true,
+                execute: false,
+            }
+        );
+
+        // Non-empty file_candidates suppresses fallback_symbols; empty FS collection does not cache empty.
+        let empty_fs_ask = sample_ask(
+            "s3",
+            14,
+            cwd,
+            "cat zzz",
+            4,
+            7,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        let empty_fs_snap = empty_fs_ask.snapshot.clone();
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), empty_fs_ask, now).0,
+            EngineInstruction::Gather { seq: 14, .. }
+        ));
+        assert_eq!(
+            handle_supply(
+                &mut h.ctx(),
+                SupplyInput {
+                    session_id: "s3".into(),
+                    seq: 14,
+                    post_snapshot: empty_fs_snap,
+                    native_candidates: Vec::new(),
+                    fallback_symbols: Vec::new(),
+                },
+                now,
+            ),
+            EngineInstruction::UseNative
+        );
+
+        // Epoch change invalidates prior session cache entries; same epoch preserves them.
+        let mut ep_ask = sample_ask(
+            "s3",
+            15,
+            cwd,
+            "cat on",
+            4,
+            6,
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
+        ep_ask.session_epoch = 1;
+        let ep_snap = ep_ask.snapshot.clone();
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), ep_ask.clone(), now).0,
+            EngineInstruction::Gather { seq: 15, .. }
+        ));
+        assert!(matches!(
+            handle_supply(
+                &mut h.ctx(),
+                SupplyInput {
+                    session_id: "s3".into(),
+                    seq: 15,
+                    post_snapshot: ep_snap.clone(),
+                    native_candidates: Vec::new(),
+                    fallback_symbols: Vec::new(),
+                },
+                now,
+            ),
+            EngineInstruction::Edit { .. }
+        ));
+        // Overshoot rescue hits cached "only.txt" for "only.txtx" without overwriting the cached entry.
+        let over_ask = sample_ask(
+            "s3",
+            16,
+            cwd,
+            "cat only.txtx",
+            4,
+            13,
+            CommandPosition::Argument,
+            DialogueAction::Popup,
+        );
+        let over_snap = over_ask.snapshot.clone();
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), over_ask, now).0,
+            EngineInstruction::Gather { seq: 16, .. }
+        ));
+        assert!(matches!(
+            handle_supply(
+                &mut h.ctx(),
+                SupplyInput {
+                    session_id: "s3".into(),
+                    seq: 16,
+                    post_snapshot: over_snap,
+                    native_candidates: Vec::new(),
+                    fallback_symbols: Vec::new(),
+                },
+                now,
+            ),
+            EngineInstruction::Draw { .. }
+        ));
+        // Same epoch still hits original "cat on" cache entry (wasn't overwritten by rescue).
+        ep_ask.seq = 17;
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), ep_ask.clone(), now).0,
+            EngineInstruction::Edit { .. }
+        ));
+        ep_ask.seq = 18;
+        ep_ask.session_epoch = 2;
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), ep_ask, now).0,
+            EngineInstruction::Gather { seq: 18, .. }
+        ));
+
+        // Chain rules across UnquotedLiteral (root "/", slash suffix, non-space suffix,
+        // non-directory ending with "/") and PreQuotedNative (slash, space, plain).
+        let run_single = |h: &mut Harness, seq: u64, buf: &str, start: usize, cand: Candidate| {
+            let mut a = sample_ask(
+                "s3",
+                seq,
+                cwd,
+                buf,
+                start,
+                buf.len(),
+                CommandPosition::Argument,
+                DialogueAction::Tab,
+            );
+            a.session_epoch = 2;
+            let snap = a.snapshot.clone();
+            assert!(matches!(
+                handle_ask(&mut h.ctx(), a, now).0,
+                EngineInstruction::Gather { .. }
+            ));
+            handle_supply(
+                &mut h.ctx(),
+                SupplyInput {
+                    session_id: "s3".into(),
+                    seq,
+                    post_snapshot: snap,
+                    native_candidates: vec![cand],
+                    fallback_symbols: Vec::new(),
+                },
+                now,
+            )
+        };
+        let mut root_cand = Candidate::parse_line("/\t\tdirectory");
+        root_cand.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            run_single(&mut h, 19, "cd /", 3, root_cand),
+            EngineInstruction::Edit { chain: true, .. }
+        ));
+        let mut colon_cand = Candidate::parse_line("key\t\t");
+        colon_cand.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            explicit_suffix: Some(":".into()),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            run_single(&mut h, 20, "cmd ke", 4, colon_cand),
+            EngineInstruction::Edit { chain: false, .. }
+        ));
+        let mut dir_slash = Candidate::parse_line("sub\t\tdirectory");
+        dir_slash.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            run_single(&mut h, 21, "cd su", 3, dir_slash),
+            EngineInstruction::Edit { chain: true, .. }
+        ));
+        let mut file_slash_text = Candidate::parse_line("weird/\t\tfile");
+        file_slash_text.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            explicit_suffix: Some(":".into()),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            run_single(&mut h, 22, "cmd we", 4, file_slash_text),
+            EngineInstruction::Edit { chain: false, .. }
+        ));
+        let mut dir_no_slash = Candidate::parse_line("bare\t\tdirectory");
+        dir_no_slash.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        let saved_suffixes = h.config.suffixes.clone();
+        h.config.suffixes = crate::config::SuffixConfig::default().with_override("directory", "");
+        assert!(matches!(
+            run_single(&mut h, 23, "cd ba", 3, dir_no_slash),
+            EngineInstruction::Edit { chain: false, .. }
+        ));
+        h.config.suffixes = saved_suffixes;
+        assert!(matches!(
+            run_single(
+                &mut h,
+                24,
+                "cd di",
+                3,
+                Candidate::parse_line("dir\t\tdirectory")
+            ),
+            EngineInstruction::Edit { chain: true, .. }
+        ));
+        assert!(matches!(
+            run_single(&mut h, 25, "cmd pl", 4, Candidate::parse_line("plain\t\t")),
+            EngineInstruction::Edit { chain: false, .. }
+        ));
+
+        let _ = snap1;
+        let _ = snap1_b;
     }
 }

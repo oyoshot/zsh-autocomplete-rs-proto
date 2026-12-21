@@ -1205,6 +1205,26 @@ pub fn status() -> bool {
     Response::deserialize(&mut reader).is_ok()
 }
 
+fn accept_slots_available(pending_len: usize, in_flight_len: usize, accepted: usize) -> bool {
+    accepted < MAX_ACCEPTS_PER_POLL && pending_len + in_flight_len < MAX_PENDING_CONNS
+}
+
+fn compute_poll_timeout_ms(deadlines: impl Iterator<Item = Instant>, now: Instant) -> libc::c_int {
+    let Some(earliest) = deadlines.min() else {
+        return -1;
+    };
+    let remaining = earliest.saturating_duration_since(now);
+    if remaining.is_zero() {
+        0
+    } else {
+        remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+    }
+}
+
+fn should_drain_async(wake_revents: libc::c_short, has_in_flight: bool) -> bool {
+    (wake_revents & libc::POLLIN) != 0 || has_in_flight
+}
+
 impl DaemonServer {
     fn invalidate_snapshots(&mut self, context_key: Option<&str>, popup_key: Option<&str>) {
         if let Some(key) = context_key {
@@ -1252,9 +1272,7 @@ impl DaemonServer {
         let rescued =
             self.candidate_cache
                 .overshoot_rescue(context_key, session_id, current_prefix, 0);
-        if !rescued.is_empty() {
-            debug!(context_key, "overshoot rescue from cached candidates");
-        }
+        debug!(context_key, rescued = rescued.len(), "overshoot rescue");
         Arc::from(rescued)
     }
 
@@ -1538,7 +1556,7 @@ impl DaemonServer {
                 events: libc::POLLIN,
                 revents: 0,
             });
-            let accept_enabled = pending.len() + in_flight_count < MAX_PENDING_CONNS;
+            let accept_enabled = accept_slots_available(pending.len(), in_flight_count, 0);
             if accept_enabled {
                 poll_fds.push(libc::pollfd {
                     fd: listener_fd,
@@ -1560,27 +1578,14 @@ impl DaemonServer {
                 .as_ref()
                 .and_then(|rt| rt.in_flight.values().map(|j| j.deadline).min());
             let dialogue_expiry = self.dialogues.nearest_pending_expiry();
-            let timeout_ms = if pending.is_empty()
-                && in_flight_deadline.is_none()
-                && dialogue_expiry.is_none()
-            {
-                -1
-            } else {
-                let now = Instant::now();
-                let min_remaining = pending
+            let timeout_ms = compute_poll_timeout_ms(
+                pending
                     .iter()
                     .map(|c| c.deadline())
                     .chain(in_flight_deadline)
-                    .chain(dialogue_expiry)
-                    .map(|d| d.saturating_duration_since(now))
-                    .min()
-                    .unwrap_or(Duration::ZERO);
-                if min_remaining.is_zero() {
-                    0
-                } else {
-                    min_remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
-                }
-            };
+                    .chain(dialogue_expiry),
+                Instant::now(),
+            );
 
             let ready = unsafe {
                 libc::poll(
@@ -1612,7 +1617,7 @@ impl DaemonServer {
                 break;
             }
 
-            if (poll_fds[0].revents & libc::POLLIN) != 0 || in_flight_deadline.is_some() {
+            if should_drain_async(poll_fds[0].revents, in_flight_deadline.is_some()) {
                 self.drain_async_results(now, &mut pending, &mut response_buf);
             }
 
@@ -1628,14 +1633,13 @@ impl DaemonServer {
                 if (listener_revents & libc::POLLIN) != 0 {
                     let accept_now = Instant::now();
                     let mut accepted = 0;
-                    while accepted < MAX_ACCEPTS_PER_POLL
-                        && pending.len()
-                            + self
-                                .async_runtime
-                                .as_ref()
-                                .map_or(0, |rt| rt.in_flight.len())
-                            < MAX_PENDING_CONNS
-                    {
+                    while accept_slots_available(
+                        pending.len(),
+                        self.async_runtime
+                            .as_ref()
+                            .map_or(0, |rt| rt.in_flight.len()),
+                        accepted,
+                    ) {
                         match accept_nonblocking(&listener) {
                             Ok(stream) => {
                                 accepted += 1;
@@ -7714,13 +7718,17 @@ mod tests {
     impl Drop for ServeFixture {
         fn drop(&mut self) {
             if let Some(handle) = self.serve_thread.take() {
+                let mut stopped = false;
                 if let Ok(mut shutdown) = UnixStream::connect(&self.sock_path) {
                     let _ = shutdown.set_read_timeout(Some(std::time::Duration::from_secs(1)));
                     let _ = shutdown.write_all(b"shutdown\n");
                     let mut reply = String::new();
                     let _ = BufReader::new(shutdown).read_line(&mut reply);
+                    stopped = reply == "OK\n";
                 }
-                let _ = handle.join();
+                if stopped {
+                    let _ = handle.join();
+                }
             }
         }
     }
@@ -8455,5 +8463,563 @@ mod tests {
 
         let received = reader_thread.join().unwrap();
         assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn dialogue_text_requests_framer_and_async_worker_helpers() {
+        use super::{
+            AskInput, Candidate, CollectionError, DaemonServer, EngineInstruction, SupplyInput,
+            SupplyPrep, TextAskRequest, TextSupplyRequest, handle_ask, io, prepare_supply,
+            protocol, run_stdio_complete,
+        };
+        use std::time::{Duration, Instant};
+
+        let mut server = test_server();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("only.txt"), "").unwrap();
+        let cwd = dir.path().to_str().unwrap();
+
+        let lex = crate::domain::LexicalFacts::from_encoded(
+            "cat on".into(),
+            6,
+            crate::domain::OffsetEncoding::Utf8Bytes,
+            4,
+            6,
+            crate::domain::CommandPosition::Argument,
+            Some("cat".into()),
+            crate::domain::QuoteState::Unquoted,
+            crate::domain::TokenTopology::BareWord,
+            crate::domain::ContextSupport::Verified,
+        )
+        .unwrap();
+        let make_snap = |sess: &str, before: &str, after: &str| {
+            protocol::Snapshot::from_fields(
+                ["zsh", sess, cwd, "/home/u", "", before, after].map(|s| s.as_bytes().to_vec()),
+            )
+        };
+        let ask_hdr = TextAskRequest {
+            session_id: "ds1".into(),
+            seq: 1,
+            session_epoch: 1,
+            action: crate::domain::DialogueAction::Tab,
+            encoding: crate::domain::OffsetEncoding::Utf8Bytes,
+            cursor_row: 2,
+            cursor_col: 6,
+            term_cols: 80,
+            term_rows: 24,
+            accept_single: true,
+            filesystem_options: crate::filesystem::FilesystemOptions::default(),
+        };
+
+        // 1. Mismatched ask snapshots (session, before_cursor, after_cursor) return ERROR.
+        for bad_snap in [
+            make_snap("other", "cat on", ""),
+            make_snap("ds1", "cat xx", ""),
+            make_snap("ds1", "cat on", " tail"),
+        ] {
+            let mut req = format!("{}\n", ask_hdr.header_line()).into_bytes();
+            bad_snap.write_to(&mut req).unwrap();
+            protocol::write_lexical_facts(&mut req, &lex).unwrap();
+            let out = run_text_request(&mut server, req);
+            assert!(
+                String::from_utf8_lossy(&out).starts_with("ERROR mismatched ask snapshot"),
+                "got: {}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+
+        // 2. Valid Ask + RequestFramer framing check -> GATHER; Supply with 0 candidates -> EDIT.
+        let good_snap = make_snap("ds1", "cat on", "");
+        let mut ask_req = format!("{}\n", ask_hdr.header_line()).into_bytes();
+        good_snap.write_to(&mut ask_req).unwrap();
+        protocol::write_lexical_facts(&mut ask_req, &lex).unwrap();
+        let mut framer = super::RequestFramer::new();
+        assert_eq!(
+            framer.advance(&ask_req),
+            super::FrameStatus::Complete {
+                request_end: ask_req.len()
+            }
+        );
+        let ask_out = run_text_request(&mut server, ask_req);
+        assert_eq!(String::from_utf8_lossy(&ask_out), "GATHER seq=1\n");
+
+        let supply_hdr = TextSupplyRequest {
+            session_id: "ds1".into(),
+            seq: 1,
+            cand_count: 0,
+            fallback_count: 0,
+        };
+        let mut supply_req = format!("{}\n", supply_hdr.header_line()).into_bytes();
+        good_snap.write_to(&mut supply_req).unwrap();
+        let mut supply_framer = super::RequestFramer::new();
+        assert_eq!(
+            supply_framer.advance(&supply_req),
+            super::FrameStatus::Complete {
+                request_end: supply_req.len()
+            }
+        );
+        let supply_out = run_text_request(&mut server, supply_req);
+        assert!(
+            String::from_utf8_lossy(&supply_out).starts_with("EDIT "),
+            "got: {}",
+            String::from_utf8_lossy(&supply_out)
+        );
+
+        // 3. NotifyOnDrop finish + drop, and AsyncWorkerRuntime cancel_session_jobs & shutdown.
+        let mut rt = super::AsyncWorkerRuntime::new().unwrap();
+        let guard_finish = super::NotifyOnDrop {
+            tx: Some(rt.tx.clone()),
+            wake: rt.wake.notifier(),
+            job_id: 10,
+        };
+        guard_finish.finish(Ok(None));
+        let done1 = rt.rx.try_recv().unwrap();
+        assert_eq!(done1.job_id, 10);
+        assert!(done1.listing.is_ok());
+
+        let guard_drop = super::NotifyOnDrop {
+            tx: Some(rt.tx.clone()),
+            wake: rt.wake.notifier(),
+            job_id: 11,
+        };
+        drop(guard_drop);
+        let done2 = rt.rx.try_recv().unwrap();
+        assert_eq!(done2.job_id, 11);
+        assert!(matches!(done2.listing, Err(CollectionError::Cancelled)));
+
+        // Drain async results: active timeout -> CLEAR, cancelled timeout -> NOTHING.
+        let make_prepared = |sid: &str, seq: u64, srv: &mut DaemonServer| {
+            let mut h = ask_hdr.clone();
+            h.session_id = sid.into();
+            h.seq = seq;
+            let snap = make_snap(sid, "cat on", "");
+            let _ = srv.with_engine_ctx(|ctx| {
+                handle_ask(
+                    ctx,
+                    AskInput {
+                        session_id: sid.into(),
+                        seq,
+                        session_epoch: 1,
+                        action: crate::domain::DialogueAction::Tab,
+                        snapshot: snap.clone(),
+                        lexical: lex.clone(),
+                        fs_options: Default::default(),
+                        cursor_row: 2,
+                        cursor_col: 6,
+                        term_cols: 80,
+                        term_rows: 24,
+                        accept_single: true,
+                    },
+                    Instant::now(),
+                )
+            });
+            match srv.with_engine_ctx(|ctx| {
+                prepare_supply(
+                    ctx,
+                    SupplyInput {
+                        session_id: sid.into(),
+                        seq,
+                        post_snapshot: snap,
+                        native_candidates: Vec::new(),
+                        fallback_symbols: Vec::new(),
+                    },
+                    Instant::now(),
+                )
+            }) {
+                SupplyPrep::Ready(p) => *p,
+                other => panic!("expected Ready, got {other:?}"),
+            }
+        };
+
+        let prep_active = make_prepared("t-act", 1, &mut server);
+        let prep_cancel = make_prepared("t-can", 1, &mut server);
+        let prep_high = make_prepared("t-can", 5, &mut server);
+        let (s1_a, mut s1_b) = UnixStream::pair().unwrap();
+        let (s2_a, mut s2_b) = UnixStream::pair().unwrap();
+        let (s3_a, _s3_b) = UnixStream::pair().unwrap();
+        s1_a.set_nonblocking(true).unwrap();
+        s2_a.set_nonblocking(true).unwrap();
+        s3_a.set_nonblocking(true).unwrap();
+        let past = Instant::now() - Duration::from_secs(1);
+        rt.in_flight.insert(
+            1,
+            super::InFlightSupply {
+                stream: s1_a,
+                prepared: prep_active,
+                dir_path: dir.path().to_path_buf(),
+                deadline: past,
+            },
+        );
+        rt.in_flight.insert(
+            2,
+            super::InFlightSupply {
+                stream: s2_a,
+                prepared: prep_cancel,
+                dir_path: dir.path().to_path_buf(),
+                deadline: past,
+            },
+        );
+        rt.in_flight.insert(
+            3,
+            super::InFlightSupply {
+                stream: s3_a,
+                prepared: prep_high,
+                dir_path: dir.path().to_path_buf(),
+                deadline: Instant::now() + Duration::from_secs(30),
+            },
+        );
+        // Cancel only t-can seq <= 1 (job 2); job 1 (other session) and job 3 (seq 5) stay uncancelled.
+        rt.cancel_session_jobs("t-can", Some(1));
+        assert!(
+            !rt.in_flight[&1]
+                .prepared
+                .pending
+                .cancel_token
+                .is_cancelled()
+        );
+        assert!(
+            rt.in_flight[&2]
+                .prepared
+                .pending
+                .cancel_token
+                .is_cancelled()
+        );
+        assert!(
+            !rt.in_flight[&3]
+                .prepared
+                .pending
+                .cancel_token
+                .is_cancelled()
+        );
+
+        s1_b.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        s2_b.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        // Also test completed-on-time job (EDIT) and completed-past-deadline job (CLEAR) via rx.
+        let prep_done_ok = make_prepared("t-ok", 1, &mut server);
+        let prep_done_late = make_prepared("t-late", 1, &mut server);
+        let (s4_a, mut s4_b) = UnixStream::pair().unwrap();
+        let (s5_a, mut s5_b) = UnixStream::pair().unwrap();
+        s4_a.set_nonblocking(true).unwrap();
+        s5_a.set_nonblocking(true).unwrap();
+        s4_b.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        s5_b.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        rt.in_flight.insert(
+            4,
+            super::InFlightSupply {
+                stream: s4_a,
+                prepared: prep_done_ok,
+                dir_path: dir.path().to_path_buf(),
+                deadline: Instant::now() + Duration::from_secs(30),
+            },
+        );
+        rt.in_flight.insert(
+            5,
+            super::InFlightSupply {
+                stream: s5_a,
+                prepared: prep_done_late,
+                dir_path: dir.path().to_path_buf(),
+                deadline: past,
+            },
+        );
+        let listing = crate::filesystem::DirectoryListing::read_cancellable(dir.path(), &|| false)
+            .unwrap()
+            .unwrap();
+        rt.tx
+            .send(super::AsyncSupplyResult {
+                job_id: 4,
+                listing: Ok(Some(listing.clone())),
+            })
+            .unwrap();
+        rt.tx
+            .send(super::AsyncSupplyResult {
+                job_id: 5,
+                listing: Ok(Some(listing)),
+            })
+            .unwrap();
+
+        // Expired job whose cancel_token was cancelled while seq is STILL current must still reply NOTHING.
+        let prep_can_cur = make_prepared("t-can-cur", 1, &mut server);
+        prep_can_cur.pending.cancel_token.cancel();
+        let (s6_a, mut s6_b) = UnixStream::pair().unwrap();
+        s6_a.set_nonblocking(true).unwrap();
+        s6_b.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        rt.in_flight.insert(
+            6,
+            super::InFlightSupply {
+                stream: s6_a,
+                prepared: prep_can_cur,
+                dir_path: dir.path().to_path_buf(),
+                deadline: past,
+            },
+        );
+
+        server.async_runtime = Some(rt);
+        let mut pending_conns = Vec::new();
+        let mut resp_buf = Vec::new();
+        server.drain_async_results(Instant::now(), &mut pending_conns, &mut resp_buf);
+        let mut got1 = String::new();
+        let mut got2 = String::new();
+        let mut got4 = String::new();
+        let mut got5 = String::new();
+        let mut got6 = String::new();
+        s1_b.read_to_string(&mut got1).unwrap();
+        s2_b.read_to_string(&mut got2).unwrap();
+        s4_b.read_to_string(&mut got4).unwrap();
+        s5_b.read_to_string(&mut got5).unwrap();
+        s6_b.read_to_string(&mut got6).unwrap();
+        assert_eq!(got1, "CLEAR\n");
+        assert_eq!(got2, "NOTHING\n");
+        assert!(got4.starts_with("EDIT "), "got4: {got4:?}");
+        assert_eq!(got5, "CLEAR\n");
+        assert_eq!(got6, "NOTHING\n");
+
+        // Dispatch Ask with stale seq must NOT cancel in-flight job 3 (t-can seq 5),
+        // while newer seq=6 MUST cancel job 3.
+        let mut stale_ask_hdr = ask_hdr.clone();
+        stale_ask_hdr.session_id = "t-can".into();
+        stale_ask_hdr.seq = 4;
+        let stale_snap = make_snap("t-can", "cat on", "");
+        let mut stale_req = format!("{}\n", stale_ask_hdr.header_line()).into_bytes();
+        stale_snap.write_to(&mut stale_req).unwrap();
+        protocol::write_lexical_facts(&mut stale_req, &lex).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&run_text_request(&mut server, stale_req)),
+            "NOTHING\n"
+        );
+        assert!(
+            !server.async_runtime.as_ref().unwrap().in_flight[&3]
+                .prepared
+                .pending
+                .cancel_token
+                .is_cancelled()
+        );
+        stale_ask_hdr.seq = 6;
+        let mut newer_req = format!("{}\n", stale_ask_hdr.header_line()).into_bytes();
+        stale_snap.write_to(&mut newer_req).unwrap();
+        protocol::write_lexical_facts(&mut newer_req, &lex).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&run_text_request(&mut server, newer_req)),
+            "GATHER seq=6\n"
+        );
+        assert!(
+            server.async_runtime.as_ref().unwrap().in_flight[&3]
+                .prepared
+                .pending
+                .cancel_token
+                .is_cancelled()
+        );
+
+        // Uncached directory in Supply offloads to worker pool with incrementing job_id & future deadline;
+        // once cached fresh in directory_cache, a second Supply responds synchronously.
+        let fresh_dir = tempfile::tempdir().unwrap();
+        std::fs::write(fresh_dir.path().join("only.txt"), "").unwrap();
+        let fresh_cwd = fresh_dir.path().to_str().unwrap();
+        let make_fresh_snap = |sess: &str| {
+            protocol::Snapshot::from_fields(
+                ["zsh", sess, fresh_cwd, "/home/u", "", "cat on", ""]
+                    .map(|s| s.as_bytes().to_vec()),
+            )
+        };
+        for (sess, expected_job_id) in [("off1", 1u64), ("off2", 2u64)] {
+            let mut ah = ask_hdr.clone();
+            ah.session_id = sess.into();
+            ah.seq = 1;
+            let snap = make_fresh_snap(sess);
+            let mut ar = format!("{}\n", ah.header_line()).into_bytes();
+            snap.write_to(&mut ar).unwrap();
+            protocol::write_lexical_facts(&mut ar, &lex).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&run_text_request(&mut server, ar)),
+                "GATHER seq=1\n"
+            );
+            let sh = TextSupplyRequest {
+                session_id: sess.into(),
+                seq: 1,
+                cand_count: 0,
+                fallback_count: 0,
+            };
+            let mut sr = format!("{}\n", sh.header_line()).into_bytes();
+            snap.write_to(&mut sr).unwrap();
+            let (sock_a, _sock_b) = UnixStream::pair().unwrap();
+            let mut rdr = BufReader::new(sr.as_slice());
+            let mut out = Vec::new();
+            let outcome = server
+                .dispatch_text_request(&mut rdr, &mut out, None, &sock_a, |r| r.buffer().to_vec());
+            assert_eq!(outcome, super::RequestOutcome::HandedOff);
+            let rt_ref = server.async_runtime.as_ref().unwrap();
+            assert!(rt_ref.in_flight.contains_key(&expected_job_id));
+            assert!(rt_ref.in_flight[&expected_job_id].deadline > Instant::now());
+        }
+        // Now populate directory_cache for fresh_dir so the next Supply stays synchronous (Respond).
+        let _ = server
+            .directory_cache
+            .get_or_read(fresh_dir.path(), &|| false);
+        let mut ah3 = ask_hdr.clone();
+        ah3.session_id = "off3".into();
+        ah3.seq = 1;
+        let snap3 = make_fresh_snap("off3");
+        let mut ar3 = format!("{}\n", ah3.header_line()).into_bytes();
+        snap3.write_to(&mut ar3).unwrap();
+        protocol::write_lexical_facts(&mut ar3, &lex).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&run_text_request(&mut server, ar3)),
+            "GATHER seq=1\n"
+        );
+        let sh3 = TextSupplyRequest {
+            session_id: "off3".into(),
+            seq: 1,
+            cand_count: 0,
+            fallback_count: 0,
+        };
+        let mut sr3 = format!("{}\n", sh3.header_line()).into_bytes();
+        snap3.write_to(&mut sr3).unwrap();
+        let (sock_a3, _sock_b3) = UnixStream::pair().unwrap();
+        let mut rdr3 = BufReader::new(sr3.as_slice());
+        let mut out3 = Vec::new();
+        assert_eq!(
+            server.dispatch_text_request(&mut rdr3, &mut out3, None, &sock_a3, |r| {
+                r.buffer().to_vec()
+            }),
+            super::RequestOutcome::Respond
+        );
+        assert!(String::from_utf8_lossy(&out3).starts_with("EDIT "));
+
+        let rt_ref = server.async_runtime.as_mut().unwrap();
+        let tok1 = Arc::clone(&rt_ref.in_flight[&1].prepared.pending.cancel_token);
+        assert!(!tok1.is_cancelled());
+        rt_ref.shutdown();
+        assert!(tok1.is_cancelled());
+        assert!(rt_ref.in_flight.is_empty());
+
+        // Event-loop helper boundary checks (accept slots, poll timeout, wake readiness).
+        assert!(super::accept_slots_available(0, 0, 0));
+        assert!(super::accept_slots_available(
+            super::MAX_PENDING_CONNS - 1,
+            0,
+            super::MAX_ACCEPTS_PER_POLL - 1
+        ));
+        assert!(!super::accept_slots_available(
+            super::MAX_PENDING_CONNS,
+            0,
+            0
+        ));
+        assert!(!super::accept_slots_available(
+            super::MAX_PENDING_CONNS - 2,
+            2,
+            0
+        ));
+        assert!(!super::accept_slots_available(
+            0,
+            0,
+            super::MAX_ACCEPTS_PER_POLL
+        ));
+        let base_now = Instant::now();
+        assert_eq!(
+            super::compute_poll_timeout_ms(std::iter::empty(), base_now),
+            -1
+        );
+        assert_eq!(
+            super::compute_poll_timeout_ms(std::iter::once(base_now), base_now),
+            0
+        );
+        assert!(
+            super::compute_poll_timeout_ms(
+                std::iter::once(base_now + Duration::from_millis(50)),
+                base_now
+            ) >= 40
+        );
+        assert!(!super::should_drain_async(0, false));
+        assert!(!super::should_drain_async(libc::POLLOUT, false));
+        assert!(super::should_drain_async(libc::POLLIN, false));
+        assert!(super::should_drain_async(0, true));
+
+        // 4. reply_error, write_instruction_or_error (with invalid Edit missing buffer), and run_stdio_complete.
+        let mut err_buf = Vec::new();
+        super::reply_error(&mut err_buf, "bad");
+        assert_eq!(err_buf, b"ERROR bad\n");
+
+        let mut enc_err = Vec::new();
+        super::write_instruction_or_error(
+            &mut enc_err,
+            &EngineInstruction::Edit {
+                span: crate::domain::EditSpan { start: 0, end: 1 },
+                encoding: crate::domain::OffsetEncoding::Utf8Bytes,
+                payload: crate::domain::InsertionPayload::PreQuotedNative { text: "x".into() },
+                chain: false,
+                execute: false,
+            },
+            None,
+        );
+        assert_eq!(enc_err, b"ERROR internal encoding error\n");
+
+        let mut stdio_out = Vec::new();
+        run_stdio_complete(
+            &mut io::Cursor::new(b""),
+            &mut stdio_out,
+            "al".into(),
+            2,
+            2,
+            80,
+            24,
+            false,
+            None,
+            true,
+            None,
+            None,
+            None,
+            "alpha\tdesc\tfile\n",
+            Vec::new(),
+        );
+        assert!(String::from_utf8_lossy(&stdio_out).starts_with("DONE 0 alpha"));
+
+        // 5. setup_session_parsed distinguishes non-empty filesystem or parsed candidates with no match (cancel) vs empty (no_candidates).
+        let mut out_fs = Vec::new();
+        let fs_only: Arc<[Candidate]> = Arc::from(vec![Candidate::parse_line("beta\t\tfile")]);
+        assert!(
+            server
+                .setup_session_parsed(
+                    &mut out_fs,
+                    "zzz".into(),
+                    2,
+                    3,
+                    80,
+                    24,
+                    &[],
+                    false,
+                    None,
+                    fs_only,
+                )
+                .is_none()
+        );
+        assert!(String::from_utf8_lossy(&out_fs).starts_with("DONE 1"));
+
+        let mut out_parsed = Vec::new();
+        let parsed_only = vec![
+            Candidate::parse_line("alpha\t\tfile"),
+            Candidate::parse_line("beta\t\tfile"),
+        ];
+        assert!(
+            server
+                .setup_session_parsed(
+                    &mut out_parsed,
+                    "zzz".into(),
+                    2,
+                    3,
+                    80,
+                    24,
+                    &parsed_only,
+                    false,
+                    None,
+                    Arc::default(),
+                )
+                .is_none()
+        );
+        assert!(String::from_utf8_lossy(&out_parsed).starts_with("DONE 1"));
     }
 }

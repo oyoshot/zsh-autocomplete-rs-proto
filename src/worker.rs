@@ -66,18 +66,10 @@ impl WakePipe {
 
     pub fn drain(&self) {
         let mut buf = [0u8; 64];
-        loop {
-            // SAFETY: non-blocking read into stack buffer from owned fd.
-            let n =
-                unsafe { libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                continue;
-            }
-            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
+        while matches!(
+            rustix::io::retry_on_intr(|| rustix::io::read(&self.read_fd, &mut buf)),
+            Ok(1..)
+        ) {}
     }
 }
 
@@ -92,16 +84,7 @@ pub struct WakeNotifier {
 #[cfg(unix)]
 impl WakeNotifier {
     pub fn notify(&self) {
-        let byte = [1u8];
-        loop {
-            // SAFETY: non-blocking 1-byte write to owned pipe write end;
-            // EAGAIN/EPIPE are harmless (Rust std ignores SIGPIPE on Unix).
-            let n = unsafe { libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
+        let _ = rustix::io::retry_on_intr(|| rustix::io::write(&*self.write_fd, &[1u8]));
     }
 }
 
@@ -165,10 +148,11 @@ impl PoolQueue {
         }
         if let Some(q) = self.per_session.get_mut(&job.session_id) {
             while q.len() >= self.max_per_session {
-                if let Some(old) = q.pop_front() {
-                    old.token.cancel();
-                    self.total_queued = self.total_queued.saturating_sub(1);
-                }
+                let Some(old) = q.pop_front() else {
+                    break;
+                };
+                old.token.cancel();
+                self.total_queued = self.total_queued.saturating_sub(1);
             }
             if q.is_empty() {
                 self.per_session.remove(&job.session_id);
@@ -375,8 +359,12 @@ mod tests {
             let _ = started_tx.send(());
             let (m, cv) = &*g;
             let mut open = m.lock().unwrap();
-            while !*open {
-                open = cv.wait(open).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*open && Instant::now() < deadline {
+                let (guard, _) = cv
+                    .wait_timeout(open, deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                open = guard;
             }
             o.lock().unwrap().push("blocker".into());
         })
@@ -422,10 +410,55 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         pool.shutdown();
+        assert_eq!(
+            pool.submit("after", CancelToken::new(), |_| {}),
+            Err(SubmitError::ShuttingDown)
+        );
 
         let seq = order.lock().unwrap().clone();
         assert_eq!(seq, vec!["blocker", "A2", "B1", "A3", "B2"]);
         assert_eq!(executed.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pool_queue_enforces_limits_and_prunes_cancelled_jobs() {
+        let mut q = PoolQueue::new(2, 1);
+        let t1 = CancelToken::new();
+        let t2 = CancelToken::new();
+        q.push(QueuedJob {
+            session_id: "s1".into(),
+            token: Arc::clone(&t1),
+            task: Box::new(|_| {}),
+        })
+        .unwrap();
+        q.push(QueuedJob {
+            session_id: "s2".into(),
+            token: Arc::clone(&t2),
+            task: Box::new(|_| {}),
+        })
+        .unwrap();
+        assert_eq!(q.total_queued, 2);
+        // Full while both jobs are live.
+        assert_eq!(
+            q.push(QueuedJob {
+                session_id: "s3".into(),
+                token: CancelToken::new(),
+                task: Box::new(|_| {}),
+            }),
+            Err(SubmitError::QueueFull)
+        );
+        // Cancelling t1 lets prune_cancelled reclaim the slot for s3 without dropping s2.
+        t1.cancel();
+        q.push(QueuedJob {
+            session_id: "s3".into(),
+            token: CancelToken::new(),
+            task: Box::new(|_| {}),
+        })
+        .unwrap();
+        assert_eq!(q.total_queued, 2);
+        assert_eq!(q.pop_fair().unwrap().session_id, "s2");
+        assert_eq!(q.pop_fair().unwrap().session_id, "s3");
+        assert!(q.pop_fair().is_none());
     }
 
     #[test]
@@ -443,11 +476,37 @@ mod tests {
         assert_eq!(q.total_queued, 1);
     }
 
+    #[test]
+    fn worker_pool_drop_sets_shutting_down_and_joins_threads() {
+        let pool = WorkerPool::try_new(1, 2, 1).unwrap();
+        let state = Arc::clone(&pool.state);
+        drop(pool);
+        assert!(state.0.lock().unwrap().shutting_down);
+    }
+
     #[cfg(unix)]
     #[test]
-    fn wake_notifier_remains_safe_even_after_wake_pipe_drops() {
+    fn wake_pipe_notifies_and_drains_all_pending_bytes() {
         let pipe = WakePipe::new().unwrap();
+        let fd = pipe.read_raw_fd();
+        let is_readable = |raw_fd: RawFd| {
+            let mut pfd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: single valid pollfd struct with 0ms non-blocking poll.
+            unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLIN) != 0 }
+        };
+        assert!(!is_readable(fd));
         let notifier = pipe.notifier();
+        // Write >64 bytes so drain() must loop past a single 64-byte read buffer.
+        for _ in 0..80 {
+            notifier.notify();
+        }
+        assert!(is_readable(fd));
+        pipe.drain();
+        assert!(!is_readable(fd));
         drop(pipe);
         notifier.notify();
     }

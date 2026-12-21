@@ -3201,4 +3201,224 @@ mod tests {
         let line16 = String::from_utf8(out16).unwrap();
         assert!(line16.contains("cursor_offset=7"), "got: {line16}");
     }
+
+    #[test]
+    fn dialogue_headers_frames_and_replies_round_trip_and_enforce_bounds() {
+        // Ask & Supply header round-trips, accept_single flag, invalid session ID, and bounds.
+        let ask = TextAskRequest {
+            session_id: "sess-1".into(),
+            seq: 7,
+            session_epoch: 3,
+            action: DialogueAction::Tab,
+            encoding: OffsetEncoding::Utf16CodeUnits,
+            cursor_row: 4,
+            cursor_col: 9,
+            term_cols: 120,
+            term_rows: 40,
+            accept_single: true,
+            filesystem_options: FilesystemOptions {
+                ignore_case: true,
+                ignore_parent_case: false,
+                include_hidden: true,
+                absolute_insertion: false,
+            },
+        };
+        assert_eq!(
+            TextRequest::parse_header(&ask.header_line()),
+            Some(TextRequest::Ask(ask))
+        );
+        assert_eq!(
+            TextRequest::parse_header("ask bad\x01id 1 0 0 80 24 action=tab encoding=utf8 epoch=1"),
+            None
+        );
+
+        let supply_ok = TextSupplyRequest {
+            session_id: "sess-1".into(),
+            seq: 7,
+            cand_count: MAX_SUPPLY_CANDIDATES,
+            fallback_count: MAX_SUPPLY_CANDIDATES,
+        };
+        assert_eq!(
+            TextRequest::parse_header(&supply_ok.header_line()),
+            Some(TextRequest::Supply(supply_ok))
+        );
+        assert_eq!(
+            TextRequest::parse_header(&format!("supply sess-1 7 {} 0", MAX_SUPPLY_CANDIDATES + 1)),
+            None
+        );
+        assert_eq!(
+            TextRequest::parse_header(&format!("supply sess-1 7 0 {}", MAX_SUPPLY_CANDIDATES + 1)),
+            None
+        );
+        assert_eq!(TextRequest::parse_header("supply bad\x01id 7 1 0"), None);
+
+        // encode_length_prefixed_key boundary: exact MAX_KEYED_FIELD_BYTES allowed, +1 rejected.
+        let at_limit = vec![b'a'; Snapshot::MAX_KEYED_FIELD_BYTES];
+        assert!(encode_length_prefixed_key(&[&at_limit]).is_some());
+        let over_limit = vec![b'a'; Snapshot::MAX_KEYED_FIELD_BYTES + 1];
+        assert!(encode_length_prefixed_key(&[&over_limit]).is_none());
+
+        // LexicalFacts length-framed round-trip (with and without command_context).
+        let lex = LexicalFacts::from_encoded(
+            "git st".into(),
+            6,
+            OffsetEncoding::UnicodeScalars,
+            4,
+            6,
+            CommandPosition::Argument,
+            Some("git".into()),
+            QuoteState::Unquoted,
+            TokenTopology::BareWord,
+            ContextSupport::Verified,
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        write_lexical_facts(&mut buf, &lex).unwrap();
+        let decoded_lex =
+            read_lexical_facts(&mut buf.as_slice(), OffsetEncoding::UnicodeScalars).unwrap();
+        assert_eq!(decoded_lex, lex);
+
+        // Missing trailing newline in framed field is rejected.
+        let mut bad_frame = b"3\nabc!".as_slice();
+        let mut rem = 100;
+        assert!(read_length_utf8_field(&mut bad_frame, &mut rem).is_err());
+
+        // WireCandidate round-trip + into_candidate (with extras and without extras) + count cap.
+        let wc_rich = WireCandidate {
+            text: "status".into(),
+            description: "show tree".into(),
+            kind: "command".into(),
+            group_index: 2,
+            group_order: "keep".into(),
+            raw_replace_span: Some((4, 6)),
+            prematched: true,
+            payload_kind: Some(PayloadSpelling::Unquoted),
+            suffix: " ".into(),
+        };
+        let wc_plain = WireCandidate {
+            text: "stash".into(),
+            description: String::new(),
+            kind: String::new(),
+            group_index: 0,
+            group_order: String::new(),
+            raw_replace_span: None,
+            prematched: false,
+            payload_kind: None,
+            suffix: String::new(),
+        };
+        let mut cbuf = Vec::new();
+        write_wire_candidates(&mut cbuf, &[wc_rich.clone(), wc_plain.clone()]).unwrap();
+        let mut cbudget = MAX_DIALOGUE_BODY_BYTES;
+        let read_cands = read_wire_candidates(&mut cbuf.as_slice(), 2, &mut cbudget).unwrap();
+        assert_eq!(read_cands, vec![wc_rich.clone(), wc_plain.clone()]);
+        assert!(
+            read_wire_candidates(&mut &b""[..], MAX_SUPPLY_CANDIDATES + 2, &mut cbudget).is_err()
+        );
+        // Exact MAX_SUPPLY_CANDIDATES passes the count guard (fails later on EOF, not "too many").
+        let err_at_max =
+            read_wire_candidates(&mut &b""[..], MAX_SUPPLY_CANDIDATES, &mut cbudget).unwrap_err();
+        assert!(!err_at_max.to_string().contains("too many"));
+        let shared_q: std::sync::Arc<str> = std::sync::Arc::from("st");
+        let rich_cand = wc_rich.into_candidate(&lex, &shared_q).unwrap();
+        assert!(rich_cand.extras.is_some());
+        assert_eq!(
+            rich_cand
+                .extras
+                .as_deref()
+                .and_then(|e| e.explicit_suffix.as_deref()),
+            Some(" ")
+        );
+        assert_eq!(rich_cand.prematched_for_query(), Some("st"));
+        let plain_cand = wc_plain.into_candidate(&lex, &shared_q).unwrap();
+        assert!(plain_cand.extras.is_none());
+
+        // FallbackSymbol round-trip + count cap (exact MAX passes count guard, MAX + 2 fails).
+        let syms = vec![FallbackSymbol {
+            name: "git".into(),
+            kind: "command".into(),
+        }];
+        let mut sbuf = Vec::new();
+        write_fallback_symbols(&mut sbuf, &syms).unwrap();
+        let mut sbudget = MAX_DIALOGUE_BODY_BYTES;
+        assert_eq!(
+            read_fallback_symbols(&mut sbuf.as_slice(), 1, &mut sbudget).unwrap(),
+            syms
+        );
+        assert!(
+            read_fallback_symbols(&mut &b""[..], MAX_SUPPLY_CANDIDATES + 2, &mut sbudget).is_err()
+        );
+        let sym_err_at_max =
+            read_fallback_symbols(&mut &b""[..], MAX_SUPPLY_CANDIDATES, &mut sbudget).unwrap_err();
+        assert!(!sym_err_at_max.to_string().contains("too many"));
+
+        // WireDialogueReply round-trip across every variant and error condition.
+        let replies = vec![
+            WireDialogueReply::Clear,
+            WireDialogueReply::Nothing,
+            WireDialogueReply::UseNative,
+            WireDialogueReply::Error("boom".into()),
+            WireDialogueReply::Gather {
+                seq: 3,
+                fallback_cmd_prefix: None,
+            },
+            WireDialogueReply::Gather {
+                seq: 4,
+                fallback_cmd_prefix: Some("g".into()),
+            },
+            WireDialogueReply::Draw {
+                metadata: String::new(),
+                tty_bytes: b"abc".to_vec(),
+            },
+            WireDialogueReply::Draw {
+                metadata: "popup_row=3".into(),
+                tty_bytes: b"xyz".to_vec(),
+            },
+            WireDialogueReply::Edit {
+                start: 1,
+                end: 4,
+                encoding: OffsetEncoding::UnicodeScalars,
+                payload: InsertionPayload::UnquotedLiteral {
+                    text: "hello".into(),
+                    suffix: " ".into(),
+                },
+                chain: true,
+                execute: false,
+            },
+            WireDialogueReply::Edit {
+                start: 0,
+                end: 2,
+                encoding: OffsetEncoding::Utf8Bytes,
+                payload: InsertionPayload::PreQuotedNative {
+                    text: "'hi'".into(),
+                },
+                chain: false,
+                execute: true,
+            },
+            WireDialogueReply::Edit {
+                start: 0,
+                end: 2,
+                encoding: OffsetEncoding::Utf16CodeUnits,
+                payload: InsertionPayload::LiteralWithCursor {
+                    text: "ab".into(),
+                    cursor_offset: Some(1),
+                },
+                chain: false,
+                execute: false,
+            },
+        ];
+        for reply in replies {
+            let mut wire = format!("{}\n", reply.format_header_line()).into_bytes();
+            if let WireDialogueReply::Draw { ref tty_bytes, .. } = reply {
+                wire.extend_from_slice(tty_bytes);
+            }
+            assert_eq!(read_dialogue_reply(&mut wire.as_slice()).unwrap(), reply);
+        }
+        assert!(read_dialogue_reply(&mut &b""[..]).is_err());
+        assert!(read_dialogue_reply(&mut &b"CLEAR"[..]).is_err());
+        let oversized_ok = format!("OK tty_len={}\n", MAX_PAYLOAD_SIZE + 2);
+        assert!(read_dialogue_reply(&mut oversized_ok.as_bytes()).is_err());
+        let exact_max_ok = format!("OK tty_len={MAX_PAYLOAD_SIZE}\n");
+        let max_err = read_dialogue_reply(&mut exact_max_ok.as_bytes()).unwrap_err();
+        assert_eq!(max_err.kind(), io::ErrorKind::UnexpectedEof);
+    }
 }

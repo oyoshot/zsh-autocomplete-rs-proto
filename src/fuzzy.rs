@@ -1867,12 +1867,40 @@ mod tests {
         let mut m = FuzzyMatcher::new();
         let mut norm = Candidate::parse_line("'./sub/hello world.txt'\tfile\tfile");
         norm.set_prematched_for_query(Some(std::sync::Arc::from("sub\\hel")));
-        let candidates = vec![norm];
+        let mut high_priority = Candidate::parse_line("'./sub/aaa.txt'\tcommand\tcommand");
+        high_priority.set_prematched_for_query(Some(std::sync::Arc::from("sub\\hel")));
+        let candidates = vec![norm, high_priority];
 
         let exact = m.filter_matches(&candidates, "sub\\hel", None);
-        assert!(exact.iter().any(|r| r.candidate_idx == 0));
+        assert_eq!(exact.len(), 2);
+        // `sort_scored_matches` must reorder the prematched command ahead of the file.
+        assert_eq!(exact[0].candidate_idx, 1);
+        assert_eq!(exact[1].candidate_idx, 0);
 
         let drifted = m.filter_matches(&candidates, "sub\\xyz", None);
-        assert!(!drifted.iter().any(|r| r.candidate_idx == 0));
+        assert!(drifted.is_empty());
+    }
+
+    #[test]
+    fn include_collected_files_respects_query_bound_prematched() {
+        let m = FuzzyMatcher::new();
+        let mut file_a = Candidate::parse_line("alpha.txt\tfile\tfile");
+        file_a.literal_path = Some(crate::candidate::LiteralPath {
+            path: std::path::PathBuf::from("alpha.txt"),
+            ignore_case: false,
+        });
+        file_a.set_prematched_for_query(Some(std::sync::Arc::from("al")));
+        let mut file_b = Candidate::parse_line("beta.txt\tfile\tfile");
+        file_b.literal_path = Some(crate::candidate::LiteralPath {
+            path: std::path::PathBuf::from("beta.txt"),
+            ignore_case: false,
+        });
+        file_b.set_prematched_for_query(Some(std::sync::Arc::from("be")));
+        let candidates = vec![file_a, file_b];
+
+        let mut matches = Vec::new();
+        m.include_collected_files(&candidates, "al", &mut matches);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].candidate_idx, 0);
     }
 }

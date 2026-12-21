@@ -263,13 +263,13 @@ fn daemon_dialogue_handles_rule82_pending_lifecycle_reuse_scope_and_worker_offlo
     let cwd = work.path().to_str().unwrap();
 
     // 1. Ask -> Gather -> Supply (empty native) -> WorkerPool offloads FS read_dir -> Edit (UnquotedLiteral)
-    let buf = "cat hel";
+    let buf = "cat hell";
     let lex = LexicalFacts::from_encoded(
         buf.into(),
-        7,
+        8,
         OffsetEncoding::Utf8Bytes,
         4,
-        7,
+        8,
         CommandPosition::Argument,
         Some("cat".into()),
         QuoteState::Unquoted,
@@ -285,7 +285,7 @@ fn daemon_dialogue_handles_rule82_pending_lifecycle_reuse_scope_and_worker_offlo
         action: DialogueAction::Tab,
         encoding: OffsetEncoding::Utf8Bytes,
         cursor_row: 2,
-        cursor_col: 7,
+        cursor_col: 8,
         term_cols: 80,
         term_rows: 24,
         accept_single: true,
@@ -302,7 +302,7 @@ fn daemon_dialogue_handles_rule82_pending_lifecycle_reuse_scope_and_worker_offlo
         rep1,
         WireDialogueReply::Edit {
             start: 4,
-            end: 7,
+            end: 8,
             encoding: OffsetEncoding::Utf8Bytes,
             payload: InsertionPayload::UnquotedLiteral {
                 text: "hello world.txt".into(),
@@ -313,7 +313,7 @@ fn daemon_dialogue_handles_rule82_pending_lifecycle_reuse_scope_and_worker_offlo
         }
     );
 
-    // 2. Identical snapshot "cat hel" hits ExactSnapshotOnly + DirStamp cache in 1 RTT without Gather!
+    // 2. Identical snapshot "cat hell" hits ExactSnapshotOnly + DirStamp cache in 1 RTT without Gather!
     let ask2 = TextAskRequest {
         seq: 2,
         ..ask1.clone()
@@ -400,7 +400,7 @@ fn daemon_dialogue_handles_rule82_pending_lifecycle_reuse_scope_and_worker_offlo
         daemon.supply("sB", 1, &snap_b, &[b_cand], &[]),
         WireDialogueReply::Edit {
             start: 4,
-            end: 7,
+            end: 8,
             encoding: OffsetEncoding::Utf8Bytes,
             payload: InsertionPayload::PreQuotedNative {
                 text: "beta-only ".into(),
@@ -411,12 +411,12 @@ fn daemon_dialogue_handles_rule82_pending_lifecycle_reuse_scope_and_worker_offlo
     );
 
     for i in 0..10u64 {
-        let flood_buf = format!("cmd{i} hel");
+        let flood_buf = format!("cmd{i} hell");
         let flood_lex = LexicalFacts::from_encoded(
             flood_buf.clone(),
             flood_buf.len(),
             OffsetEncoding::Utf8Bytes,
-            flood_buf.len() - 3,
+            flood_buf.len() - 4,
             flood_buf.len(),
             CommandPosition::Argument,
             Some(format!("cmd{i}")),
@@ -435,7 +435,7 @@ fn daemon_dialogue_handles_rule82_pending_lifecycle_reuse_scope_and_worker_offlo
             WireDialogueReply::Gather { .. }
         ));
         let flood_cand = WireCandidate {
-            text: format!("hel{i}"),
+            text: format!("hell{i}"),
             description: String::new(),
             kind: String::new(),
             group_index: 0,
@@ -612,7 +612,7 @@ zabbr = "git status"
     // Drive fish inside a real PTY, invoking the real `_zacrs_fish_complete`
     // widget bound to Tab across 5 cross-shell Engine scenarios:
     //  1) Engine abbreviation expansion (`zabbr` -> `git status`)
-    //  2) Engine filesystem fallback + fish-native quoting (`zacrs_no_comp_cmd hel` -> `zacrs_no_comp_cmd hello\ world.txt `)
+    //  2) Engine filesystem fallback + fish-native quoting (`zacrs_no_comp_cmd hell` -> `zacrs_no_comp_cmd hello\ world.txt `)
     //  3) Unicode scalar span replacement with 4-byte emoji (`zacrs_no_comp_cmd 🦀日` -> `zacrs_no_comp_cmd 🦀日本語.txt `)
     //  4) Engine command typo rescue (`gti` -> `git `)
     //  5) Native fish completion (`zacrs_native_demo al` -> `zacrs_native_demo alpha`)
@@ -642,8 +642,8 @@ _zacrs_fish_complete
 set -l r1 (_cap)
 
 # 2) Engine-owned filesystem fallback with space quoting owned by fish adapter
-commandline -r -- 'zacrs_no_comp_cmd hel'
-commandline -C 21
+commandline -r -- 'zacrs_no_comp_cmd hell'
+commandline -C 22
 _zacrs_fish_complete
 set -l r2 (_cap)
 
@@ -673,8 +673,8 @@ _zacrs_fish_complete
 set -l r5 (_cap)
 
 # 6) Compound command (`;`) must pass Rule 8.2 (pre_snapshot == post_snapshot)
-commandline -r -- 'echo hi; zacrs_no_comp_cmd hel'
-commandline -C 30
+commandline -r -- 'echo hi; zacrs_no_comp_cmd hell'
+commandline -C 31
 _zacrs_fish_complete
 set -l r6 (_cap)
 
@@ -702,20 +702,20 @@ _zacrs_fish_complete
 set -l r9 (_cap)
 
 # 10) Trailing text after cursor must not get a stray newline injected before suffix
-commandline -r -- 'zacrs_no_comp_cmd hel && echo after'
-commandline -C 21
+commandline -r -- 'zacrs_no_comp_cmd hell && echo after'
+commandline -C 22
 _zacrs_fish_complete
 set -l r10 (_cap)
 
 # 11) Multiline buffer preserves the newline before the edited token
-commandline -r -- (printf 'echo line1\nzacrs_no_comp_cmd hel' | string collect -N)
-commandline -C 32
+commandline -r -- (printf 'echo line1\nzacrs_no_comp_cmd hell' | string collect -N)
+commandline -C 33
 _zacrs_fish_complete
 set -l r11 (_cap)
 
 # 12) Quoted and variable-expansion tokens delegate to native_only without corruption
-commandline -r -- 'zacrs_no_comp_cmd "hel'
-commandline -C 22
+commandline -r -- 'zacrs_no_comp_cmd "hell'
+commandline -C 23
 _zacrs_fish_complete
 set -l r12 (_cap)
 
@@ -728,8 +728,8 @@ set -l r13 (_cap)
 
 # 14) Hyphenated command context (`--help`) must not be misparsed by CLI flags
 complete -c '--help' -f
-commandline -r -- '--help hel'
-commandline -C 10
+commandline -r -- '--help hell'
+commandline -C 11
 _zacrs_fish_complete
 set -l r14 (_cap)
 
@@ -825,7 +825,7 @@ exit 0
         "R11",
         r"echo\ line1\nzacrs_no_comp_cmd\ hello\\\ world.txt\ ",
     );
-    check("R12", "'zacrs_no_comp_cmd \"hel'");
+    check("R12", "'zacrs_no_comp_cmd \"hell'");
     check("R13", "'zacrs_native_demo alpha'");
     check("R14", "'--help hello\\\\ world.txt '");
     assert!(
@@ -919,13 +919,13 @@ fn daemon_dialogue_enforces_cancel_virtual_namespace_and_query_bound_prematched(
     );
 
     // 3. Query-bound `prematched` retains PowerShell-normalized path on exact query.
-    let pbuf = "cat sub\\hel";
+    let pbuf = "cat sub\\hell";
     let plex = LexicalFacts::from_encoded(
         pbuf.into(),
-        11,
+        12,
         OffsetEncoding::Utf16CodeUnits,
         4,
-        11,
+        12,
         CommandPosition::Argument,
         Some("cat".into()),
         QuoteState::Unquoted,
@@ -954,7 +954,7 @@ fn daemon_dialogue_enforces_cancel_virtual_namespace_and_query_bound_prematched(
         daemon.supply("ps-s", 2, &psnap, &[prematched_cand], &[]),
         WireDialogueReply::Edit {
             start: 4,
-            end: 11,
+            end: 12,
             encoding: OffsetEncoding::Utf16CodeUnits,
             payload: InsertionPayload::PreQuotedNative {
                 text: "'./sub/hello world.txt' ".into(),

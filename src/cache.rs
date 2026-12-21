@@ -182,12 +182,6 @@ impl CandidateCache {
         &self.order
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.total_bytes = 0;
-    }
-
     pub fn remove(&mut self, context_key: &str) {
         if let Some(removed) = self.entries.remove(context_key) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
@@ -246,16 +240,24 @@ impl CandidateCache {
         }
         self.remove(context_key);
 
-        while self.session_entry_count(&input.session_id) >= self.max_entries_per_session {
+        let session_limit = self.order.len();
+        for _ in 0..session_limit {
+            if self.session_entry_count(&input.session_id) < self.max_entries_per_session {
+                break;
+            }
             let Some(oldest) = self.oldest_key_for_session(&input.session_id) else {
                 break;
             };
             self.remove(&oldest);
         }
 
-        while self.entries.len() >= self.max_entries
-            || self.total_bytes + retained_bytes > self.max_total_bytes
-        {
+        let eviction_limit = self.order.len();
+        for _ in 0..eviction_limit {
+            if self.entries.len() < self.max_entries
+                && self.total_bytes + retained_bytes <= self.max_total_bytes
+            {
+                break;
+            }
             let Some(oldest) = self.order.first().cloned() else {
                 break;
             };
@@ -374,12 +376,7 @@ impl ActivePopupCache {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.total_bytes = 0;
-    }
-
+    #[cfg(test)]
     pub fn contains_key(&self, popup_key: &str) -> bool {
         self.entries.contains_key(popup_key)
     }
@@ -417,9 +414,13 @@ impl ActivePopupCache {
             return;
         }
         self.remove(popup_key);
-        while self.entries.len() >= self.max_entries
-            || self.total_bytes + retained_bytes > self.max_total_bytes
-        {
+        let eviction_limit = self.order.len();
+        for _ in 0..eviction_limit {
+            if self.entries.len() < self.max_entries
+                && self.total_bytes + retained_bytes <= self.max_total_bytes
+            {
+                break;
+            }
             let Some(oldest) = self.order.first().cloned() else {
                 break;
             };
@@ -553,5 +554,212 @@ mod tests {
 
         assert!(cache.lookup("b1", "sessB", "x", 1).is_some());
         assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn candidate_cache_accounts_for_bytes_evicts_by_quota_and_invalidates_sessions() {
+        assert_eq!(DEFAULT_CACHE_MAX_TOTAL_BYTES, 16 * 1024 * 1024);
+
+        let mut rich = Candidate::parse_line("alpha\tdescription\tfile");
+        rich.insert_text = Some("alpha ".into());
+        rich.literal_path = Some(crate::candidate::LiteralPath {
+            path: PathBuf::from("/tmp/alpha"),
+            ignore_case: false,
+        });
+        rich.extras = Some(Box::new(crate::candidate::CandidateExtras {
+            explicit_suffix: Some(" ".into()),
+            prematched_for_query: Some(Arc::from("al")),
+            ..Default::default()
+        }));
+        let expected_rich = size_of::<Candidate>()
+            + rich.text.capacity()
+            + rich.description.capacity()
+            + rich.kind.capacity()
+            + rich.insert_text.as_ref().unwrap().capacity()
+            + rich.literal_path.as_ref().unwrap().path.capacity()
+            + rich.extras.as_deref().unwrap().retained_bytes();
+        assert_eq!(
+            estimate_candidates_bytes(std::slice::from_ref(&rich)),
+            expected_rich
+        );
+
+        let cands: Arc<[Candidate]> = Arc::from(vec![rich]);
+        let fs_cands: Arc<[Candidate]> = Arc::from(vec![cand("beta")]);
+        let prefix = String::from("al");
+        let sess = String::from("sessA");
+        let key = "key1";
+        let exact_entry_bytes = estimate_candidates_bytes(&cands)
+            + estimate_candidates_bytes(&fs_cands)
+            + prefix.capacity()
+            + sess.capacity()
+            + key.len() * 2;
+
+        // Exact fit at max_total_bytes succeeds; 1 byte over is rejected.
+        let mut tight = CandidateCache::new(4, 4, exact_entry_bytes);
+        store_exact(
+            &mut tight,
+            key,
+            &sess,
+            &prefix,
+            cands.clone(),
+            fs_cands.clone(),
+            None,
+        );
+        assert_eq!(tight.len(), 1);
+        assert_eq!(tight.total_bytes, exact_entry_bytes);
+
+        let mut too_small = CandidateCache::new(4, 4, exact_entry_bytes - 1);
+        store_exact(
+            &mut too_small,
+            key,
+            &sess,
+            &prefix,
+            cands.clone(),
+            fs_cands.clone(),
+            None,
+        );
+        assert!(too_small.is_empty());
+
+        // Byte-budget eviction evicts oldest when total_bytes + entry > max_total_bytes,
+        // while keeping both when total_bytes + entry == max_total_bytes.
+        let mut two_cap = CandidateCache::new(4, 4, exact_entry_bytes * 2);
+        store_exact(
+            &mut two_cap,
+            "key1",
+            &sess,
+            &prefix,
+            cands.clone(),
+            fs_cands.clone(),
+            None,
+        );
+        store_exact(
+            &mut two_cap,
+            "key2",
+            "sessB",
+            &prefix,
+            cands.clone(),
+            fs_cands.clone(),
+            None,
+        );
+        assert_eq!(two_cap.len(), 2);
+        assert_eq!(two_cap.total_bytes, exact_entry_bytes * 2);
+
+        // Storing a third entry with exact_entry_bytes evicts "key1" to stay within byte cap.
+        store_exact(
+            &mut two_cap,
+            "key3",
+            &sess,
+            &prefix,
+            cands.clone(),
+            fs_cands.clone(),
+            None,
+        );
+        assert!(!two_cap.contains_key("key1"));
+        assert!(two_cap.contains_key("key2"));
+        assert!(two_cap.contains_key("key3"));
+
+        // invalidate_session removes only target session's entries.
+        two_cap.invalidate_session(&sess);
+        assert!(!two_cap.contains_key("key3"));
+        assert!(two_cap.contains_key("key2"));
+
+        // overshoot_rescue succeeds for matching session+epoch ("alphax" rescues "alpha"),
+        // and rejects wrong session or wrong epoch even when external dir is fresh.
+        assert_eq!(
+            two_cap.overshoot_rescue("key2", "sessB", "alphax", 1).len(),
+            1
+        );
+        assert!(
+            two_cap
+                .overshoot_rescue("key2", "other", "alphax", 1)
+                .is_empty()
+        );
+        assert!(
+            two_cap
+                .overshoot_rescue("key2", "sessB", "alphax", 2)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn active_popup_cache_tracks_lru_order_and_enforces_byte_budget() {
+        let cands: Arc<[Candidate]> = Arc::from(vec![cand("alpha")]);
+        let fs_cands: Arc<[Candidate]> = Arc::from(vec![cand("beta")]);
+        let prefix = String::from("al");
+        // Key length 4 distinguishes `len * 2` (8) from `len + 2` (6) and `len / 2` (2).
+        let entry_bytes = estimate_candidates_bytes(&cands)
+            + estimate_candidates_bytes(&fs_cands)
+            + prefix.capacity()
+            + "pop1".len() * 2;
+
+        // Exact fit at max_total_bytes succeeds; 1 byte over is rejected.
+        let mut exact = ActivePopupCache {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            max_entries: 4,
+            max_total_bytes: entry_bytes,
+            total_bytes: 0,
+        };
+        exact.store("pop1", prefix.clone(), cands.clone(), fs_cands.clone());
+        assert!(exact.contains_key("pop1"));
+
+        let mut cache = ActivePopupCache {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            max_entries: 4,
+            max_total_bytes: entry_bytes * 2,
+            total_bytes: 0,
+        };
+        cache.store("pop1", prefix.clone(), cands.clone(), fs_cands.clone());
+        cache.store("pop2", prefix.clone(), cands.clone(), fs_cands.clone());
+        assert_eq!(cache.order(), &["pop1", "pop2"]);
+        assert_eq!(cache.total_bytes, entry_bytes * 2);
+
+        // Reading "pop1" touches it so "pop2" becomes oldest and is evicted first.
+        assert!(cache.get("pop1").is_some());
+        assert_eq!(cache.order(), &["pop2", "pop1"]);
+
+        cache.store("pop3", prefix.clone(), cands.clone(), fs_cands.clone());
+        assert!(!cache.contains_key("pop2"));
+        assert!(cache.contains_key("pop1"));
+        assert!(cache.contains_key("pop3"));
+        assert_eq!(cache.total_bytes, entry_bytes * 2);
+
+        // Oversized single entry (1 byte over budget) is rejected and removes existing key.
+        let mut tiny = ActivePopupCache {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            max_entries: 4,
+            max_total_bytes: entry_bytes - 1,
+            total_bytes: 0,
+        };
+        tiny.store("pop1", prefix.clone(), cands.clone(), fs_cands.clone());
+        assert!(!tiny.contains_key("pop1"));
+
+        // max_entries cap strictly enforces entries.len() <= max_entries (kills < -> <=).
+        let mut cap_cand = CandidateCache::new(2, 4, usize::MAX);
+        for (k, s) in [("k1", "s1"), ("k2", "s2"), ("k3", "s3")] {
+            cap_cand.store(
+                k,
+                CacheStoreEntry {
+                    session_id: s.into(),
+                    session_epoch: 0,
+                    source_prefix: "a".into(),
+                    candidates: cands.clone(),
+                    filesystem: Arc::default(),
+                    reuse_hash: 0,
+                    reuse_scope: ReuseScope::ExactSnapshotOnly { external_dir: None },
+                },
+            );
+        }
+        assert_eq!(cap_cand.entries.len(), 2);
+        assert!(!cap_cand.contains_key("k1"));
+
+        let mut cap_popup = ActivePopupCache::new(2);
+        cap_popup.store("pop1", prefix.clone(), cands.clone(), fs_cands.clone());
+        cap_popup.store("pop2", prefix.clone(), cands.clone(), fs_cands.clone());
+        cap_popup.store("pop3", prefix, cands, fs_cands);
+        assert_eq!(cap_popup.entries.len(), 2);
+        assert!(!cap_popup.contains_key("pop1"));
     }
 }

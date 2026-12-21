@@ -269,9 +269,13 @@ impl DirectoryListingCache {
             return;
         }
         self.remove_entry(&listing.directory);
-        while self.entries.len() >= self.max_dirs
-            || self.total_bytes + listing.retained_bytes > self.max_bytes
-        {
+        let eviction_limit = self.order.len();
+        for _ in 0..eviction_limit {
+            if self.entries.len() < self.max_dirs
+                && self.total_bytes + listing.retained_bytes <= self.max_bytes
+            {
+                break;
+            }
             let Some(oldest) = self.order.first().cloned() else {
                 break;
             };
@@ -1582,5 +1586,321 @@ mod tests {
             .unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].text, "target_one.txt");
+    }
+
+    #[test]
+    fn directory_listing_cache_enforces_freshness_lru_and_byte_caps() {
+        assert_eq!(DEFAULT_LISTING_CACHE_MAX_BYTES, 4 * 1024 * 1024);
+
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let d3 = tempfile::tempdir().unwrap();
+        let sub = d1.path().join("realdir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(d1.path().join("a.txt"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sub, d1.path().join("link_to_dir")).unwrap();
+        std::fs::write(d2.path().join("b.txt"), "").unwrap();
+        std::fs::write(d3.path().join("c.txt"), "").unwrap();
+
+        let l1 = DirectoryListing::read_cancellable(d1.path(), &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(l1.stamp.is_some());
+        assert!(l1.retained_bytes >= l1.entries.len() * size_of::<DirectoryEntry>());
+        #[cfg(unix)]
+        {
+            let link_entry = l1
+                .entries
+                .iter()
+                .find(|e| e.name == "link_to_dir")
+                .expect("symlink present");
+            assert_eq!(link_entry.kind, EntryKind::Unknown);
+            let file_entry = l1
+                .entries
+                .iter()
+                .find(|e| e.name == "a.txt")
+                .expect("file present");
+            assert_eq!(file_entry.kind, EntryKind::NonDirectory);
+        }
+
+        // Exact byte cap tests: listing == max_bytes accepted, > max_bytes rejected,
+        // and retained_bytes equals exact entry struct + name capacity sum.
+        let l2 = DirectoryListing::read_cancellable(d2.path(), &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            l2.retained_bytes,
+            size_of::<DirectoryEntry>() + l2.entries[0].name.capacity()
+        );
+        let mut exact_fit = DirectoryListingCache::new(4, l2.retained_bytes);
+        exact_fit.insert(l2.clone());
+        assert!(exact_fit.has_fresh(d2.path()));
+
+        // Concurrent directory mutation during read_with_limits yields stamp == None.
+        let race_dir = tempfile::tempdir().unwrap();
+        std::fs::write(race_dir.path().join("init.txt"), "").unwrap();
+        let raced = DirectoryListing::read_with_limits(
+            race_dir.path(),
+            MAX_SCANNED_ENTRIES,
+            &|| false,
+            &|p| {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                std::fs::write(p.join("added_mid_read.txt"), "").unwrap();
+                fs::read_dir(p)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(raced.stamp.is_none());
+
+        let l3 = DirectoryListing::read_cancellable(d3.path(), &|| false)
+            .unwrap()
+            .unwrap();
+        let mut too_small = DirectoryListingCache::new(4, l2.retained_bytes - 1);
+        assert!(!too_small.has_fresh(d2.path()));
+        too_small.insert(l2.clone());
+        assert_eq!(too_small.len(), 0);
+        assert!(!too_small.has_fresh(d2.path()));
+
+        // Cache with room for l2 + l3 exactly, then inserting a 3rd entry evicts LRU.
+        let mut cache = DirectoryListingCache::new(4, l2.retained_bytes + l3.retained_bytes);
+        cache.insert(l2.clone());
+        cache.insert(l3.clone());
+        assert!(cache.has_fresh(d2.path()));
+        assert!(cache.has_fresh(d3.path()));
+        assert_eq!(cache.total_bytes, l2.retained_bytes + l3.retained_bytes);
+
+        // Reading d2 touches it so d3 becomes LRU; reading d2 with max_entries < scanned fails.
+        assert!(
+            cache
+                .get_or_read_with_limit(d2.path(), l2.scanned_entries, &|| false)
+                .is_ok()
+        );
+        assert!(matches!(
+            cache.get_or_read_with_limit(d2.path(), l2.scanned_entries - 1, &|| false),
+            Err(CollectionError::LimitExceeded)
+        ));
+        assert_eq!(
+            cache.order,
+            vec![d3.path().to_path_buf(), d2.path().to_path_buf()]
+        );
+
+        // Inserting d1 (with retained_bytes > 0) evicts d3 first because d2 was touched,
+        // leaving d2 intact in cache.order.
+        let mut l3_dup = l3.clone();
+        l3_dup.directory = d1.path().to_path_buf();
+        cache.insert(l3_dup);
+        assert!(!cache.has_fresh(d3.path()));
+        assert!(cache.has_fresh(d2.path()));
+        assert_eq!(
+            cache.order,
+            vec![d2.path().to_path_buf(), d1.path().to_path_buf()]
+        );
+
+        // Unstamped listing is never cached and removes any existing entry while keeping d1.
+        let mut unstamped = l2.clone();
+        unstamped.stamp = None;
+        cache.insert(unstamped);
+        assert!(!cache.has_fresh(d2.path()));
+        assert_eq!(cache.order, vec![d1.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn filesystem_query_guards_precomputed_and_prematched_behavior() {
+        use crate::domain::{CommandPosition, OffsetEncoding};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), "").unwrap();
+
+        let make_lex = |buf: &str,
+                        cursor: usize,
+                        start: usize,
+                        end: usize,
+                        pos: CommandPosition,
+                        quote: QuoteState,
+                        topo: TokenTopology,
+                        support: ContextSupport| {
+            LexicalFacts::from_encoded(
+                buf.into(),
+                cursor,
+                OffsetEncoding::Utf8Bytes,
+                start,
+                end,
+                pos,
+                Some("cat".into()),
+                quote,
+                topo,
+                support,
+            )
+            .unwrap()
+        };
+
+        // ContextSupport::NativeOnly, quoted, mid-word cursor, and relative cwd all return None.
+        let native_only = make_lex(
+            "cat al",
+            6,
+            4,
+            6,
+            CommandPosition::Argument,
+            QuoteState::Unquoted,
+            TokenTopology::BareWord,
+            ContextSupport::NativeOnly,
+        );
+        assert!(
+            FilesystemQuery::from_lexical(&native_only, dir.path(), None, Default::default())
+                .is_none()
+        );
+        let quoted = make_lex(
+            "cat 'al",
+            7,
+            4,
+            7,
+            CommandPosition::Argument,
+            QuoteState::Single,
+            TokenTopology::BareWord,
+            ContextSupport::Verified,
+        );
+        assert!(
+            FilesystemQuery::from_lexical(&quoted, dir.path(), None, Default::default()).is_none()
+        );
+        let mid_word = make_lex(
+            "cat alpha",
+            6,
+            4,
+            9,
+            CommandPosition::Argument,
+            QuoteState::Unquoted,
+            TokenTopology::BareWord,
+            ContextSupport::Verified,
+        );
+        assert!(
+            FilesystemQuery::from_lexical(&mid_word, dir.path(), None, Default::default())
+                .is_none()
+        );
+        let valid_lex = make_lex(
+            "cat al",
+            6,
+            4,
+            6,
+            CommandPosition::Argument,
+            QuoteState::Unquoted,
+            TokenTopology::BareWord,
+            ContextSupport::Verified,
+        );
+        assert!(
+            FilesystemQuery::from_lexical(
+                &valid_lex,
+                Path::new("relative"),
+                None,
+                Default::default()
+            )
+            .is_none()
+        );
+
+        let query = FilesystemQuery::from_lexical(&valid_lex, dir.path(), None, Default::default())
+            .unwrap();
+        assert_eq!(
+            query.single_target_directory(),
+            Some(dir.path().to_path_buf())
+        );
+
+        let mut ignore_parent = query.clone();
+        ignore_parent.options.ignore_parent_case = true;
+        assert_eq!(ignore_parent.single_target_directory(), None);
+
+        let bad_nul = FilesystemQuery {
+            cwd: dir.path().into(),
+            path_prefix: "a\0b".into(),
+            insertion_prefix: "ab".into(),
+            options: FilesystemOptions::default(),
+        };
+        assert_eq!(bad_nul.single_target_directory(), None);
+        let bad_abs_ins = FilesystemQuery {
+            cwd: dir.path().into(),
+            path_prefix: "/tmp/a".into(),
+            insertion_prefix: "~/a".into(),
+            options: FilesystemOptions {
+                absolute_insertion: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(bad_abs_ins.single_target_directory(), None);
+
+        // Precomputed listing path: matching directory uses precomputed, respects scanned limit,
+        // and attaches query-bound prematched_for_query to filtered candidates.
+        let mut cache = DirectoryListingCache::default();
+        let listing = DirectoryListing::read_cancellable(dir.path(), &|| false)
+            .unwrap()
+            .unwrap();
+        let col = query
+            .collect_cached_with_precomputed(
+                &mut cache,
+                Some((dir.path().to_path_buf(), Ok(Some(listing.clone())))),
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(col.candidates.len(), 1);
+        assert_eq!(col.candidates[0].prematched_for_query(), Some("al"));
+        assert_eq!(cache.read_dir_count(), 0);
+
+        // Exact MAX_SCANNED_ENTRIES passes; MAX_SCANNED_ENTRIES + 2 fails (kills == and >=).
+        let mut at_max = listing.clone();
+        at_max.scanned_entries = MAX_SCANNED_ENTRIES;
+        assert!(
+            query
+                .collect_cached_with_precomputed(
+                    &mut cache,
+                    Some((dir.path().to_path_buf(), Ok(Some(at_max)))),
+                    &|| false,
+                )
+                .is_ok()
+        );
+
+        let mut huge = listing;
+        huge.scanned_entries = MAX_SCANNED_ENTRIES + 2;
+        assert!(matches!(
+            query.collect_cached_with_precomputed(
+                &mut cache,
+                Some((dir.path().to_path_buf(), Ok(Some(huge)))),
+                &|| false,
+            ),
+            Err(CollectionError::LimitExceeded)
+        ));
+
+        // ignore_parent_case ignores non-directory files matching parent segment name
+        // and ignores sibling directories whose names do not match.
+        let case_dir = tempfile::tempdir().unwrap();
+        std::fs::write(case_dir.path().join("Sub"), "regular file").unwrap();
+        std::fs::create_dir(case_dir.path().join("sub")).unwrap();
+        std::fs::write(case_dir.path().join("sub/target.txt"), "").unwrap();
+        std::fs::create_dir(case_dir.path().join("other")).unwrap();
+        std::fs::write(case_dir.path().join("other/target.txt"), "").unwrap();
+        let case_query = FilesystemQuery {
+            cwd: case_dir.path().into(),
+            path_prefix: "SUB/tar".into(),
+            insertion_prefix: "SUB/tar".into(),
+            options: FilesystemOptions {
+                ignore_parent_case: true,
+                ..Default::default()
+            },
+        };
+        let mut case_cache = DirectoryListingCache::default();
+        let case_out = case_query
+            .collect_cached(&mut case_cache, &|| false)
+            .unwrap();
+        assert_eq!(case_out.candidates.len(), 1);
+        assert_eq!(case_out.candidates[0].text, "sub/target.txt");
+
+        // Precomputed listing for a DIFFERENT directory falls back to reading target dir.
+        let mut cache2 = DirectoryListingCache::default();
+        let other_dir = tempfile::tempdir().unwrap();
+        let col2 = query
+            .collect_cached_with_precomputed(
+                &mut cache2,
+                Some((other_dir.path().to_path_buf(), Ok(None))),
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(col2.candidates.len(), 1);
     }
 }

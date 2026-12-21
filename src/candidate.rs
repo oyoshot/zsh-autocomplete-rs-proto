@@ -162,49 +162,33 @@ impl Candidate {
         is_command_position: bool,
         dismiss: bool,
     ) -> (&str, String) {
-        if let Some(sfx) = self
+        let (base_text, mut suffix) = if let Some(sfx) = self
             .extras
             .as_deref()
             .and_then(|e| e.explicit_suffix.as_deref())
         {
-            let mut suffix = sfx.to_string();
-            if dismiss && !suffix.ends_with(|c| c == ' ' || is_separator(c)) {
-                suffix.push(' ');
-            }
-            return (self.text.as_str(), suffix);
-        }
-
-        if is_command_position
-            && self.kind.is_empty()
-            && !self.text.ends_with(is_separator)
-            && !self.text.contains(is_separator)
-        {
+            (self.text.as_str(), sfx.to_string())
+        } else if is_command_position && self.kind.is_empty() && !self.text.contains(is_separator) {
             let command_suffix = suffixes.suffix_for_kind("command").unwrap_or(" ");
-            let mut suffix = if command_suffix.is_empty() || self.text.ends_with(command_suffix) {
+            let suffix = if command_suffix.is_empty() || self.text.ends_with(command_suffix) {
                 String::new()
             } else {
                 command_suffix.to_string()
             };
-            if dismiss
-                && !suffix.ends_with(|c| c == ' ' || is_separator(c))
-                && !(suffix.is_empty() && self.text.ends_with(|c| c == ' ' || is_separator(c)))
-            {
-                suffix.push(' ');
-            }
-            return (self.text.as_str(), suffix);
-        }
-
-        let base_text = self
-            .kind
-            .eq("directory")
-            .then(|| self.text.strip_suffix(is_separator))
-            .flatten()
-            .filter(|base| !base.is_empty())
-            .unwrap_or(&self.text);
-
-        let mut suffix = match suffixes.suffix_for_kind(self.base_kind()) {
-            Some(sfx) if !sfx.is_empty() && !base_text.ends_with(sfx) => sfx.to_string(),
-            _ => String::new(),
+            (self.text.as_str(), suffix)
+        } else {
+            let base_text = self
+                .kind
+                .eq("directory")
+                .then(|| self.text.strip_suffix(is_separator))
+                .flatten()
+                .filter(|base| !base.is_empty())
+                .unwrap_or(&self.text);
+            let suffix = match suffixes.suffix_for_kind(self.base_kind()) {
+                Some(sfx) if !sfx.is_empty() && !base_text.ends_with(sfx) => sfx.to_string(),
+                _ => String::new(),
+            };
+            (base_text, suffix)
         };
         if dismiss
             && !suffix.ends_with(|c| c == ' ' || is_separator(c))
@@ -860,5 +844,198 @@ mod tests {
         let c = Candidate::parse_line("git\t\t");
         let suffixes = SuffixConfig::default().with_override("command", "!");
         assert_eq!(c.text_for_dismiss_with_space(&suffixes, true), "git! ");
+    }
+
+    #[test]
+    fn candidate_extras_is_empty_and_retained_bytes_account_for_all_fields() {
+        let empty = CandidateExtras::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.retained_bytes(), size_of::<CandidateExtras>());
+
+        assert!(
+            !CandidateExtras {
+                replace_span: Some(EditSpan { start: 0, end: 1 }),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !CandidateExtras {
+                spelling: Some(PayloadSpelling::Unquoted),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        let with_sfx = CandidateExtras {
+            explicit_suffix: Some(String::from(" -> ")),
+            prematched_for_query: Some(Arc::from("prefix")),
+            ..Default::default()
+        };
+        assert!(!with_sfx.is_empty());
+        assert!(
+            !CandidateExtras {
+                explicit_suffix: Some(String::from(" ")),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !CandidateExtras {
+                prematched_for_query: Some(Arc::from("p")),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        assert_eq!(
+            with_sfx.retained_bytes(),
+            size_of::<CandidateExtras>() + with_sfx.explicit_suffix.as_ref().unwrap().capacity()
+        );
+    }
+
+    #[test]
+    fn resolve_insertion_payload_splits_explicit_command_and_directory_suffixes() {
+        let defaults = SuffixConfig::default();
+
+        // Explicit suffix with dismiss: non-space suffix gets trailing space, space/slash stays.
+        let mut with_colon = Candidate::parse_line("key\t\t");
+        with_colon.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            explicit_suffix: Some(":".into()),
+            ..Default::default()
+        }));
+        assert_eq!(
+            with_colon.resolve_insertion_payload(&defaults, false, true),
+            InsertionPayload::UnquotedLiteral {
+                text: "key".into(),
+                suffix: ": ".into(),
+            }
+        );
+
+        // Command-position empty kind: plain word vs already-suffixed vs path with separator.
+        let mut cmd = Candidate::parse_line("echo\t\t");
+        cmd.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        assert_eq!(
+            cmd.resolve_insertion_payload(&defaults, true, false),
+            InsertionPayload::UnquotedLiteral {
+                text: "echo".into(),
+                suffix: " ".into(),
+            }
+        );
+        let mut cmd_already = Candidate::parse_line("echo \t\t");
+        cmd_already.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        assert_eq!(
+            cmd_already.resolve_insertion_payload(&defaults, true, true),
+            InsertionPayload::UnquotedLiteral {
+                text: "echo ".into(),
+                suffix: String::new(),
+            }
+        );
+        let mut cmd_path = Candidate::parse_line("./run\t\t");
+        cmd_path.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        assert_eq!(
+            cmd_path.resolve_insertion_payload(&defaults, true, true),
+            InsertionPayload::UnquotedLiteral {
+                text: "./run".into(),
+                suffix: " ".into(),
+            }
+        );
+        let mut cmd_dir_path = Candidate::parse_line("dir/\t\t");
+        cmd_dir_path.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        assert_eq!(
+            cmd_dir_path.resolve_insertion_payload(&defaults, true, true),
+            InsertionPayload::UnquotedLiteral {
+                text: "dir/".into(),
+                suffix: String::new(),
+            }
+        );
+
+        // Directory root "/" keeps "/" as base with empty suffix; "sub/" strips "/" and uses override.
+        let mut root_dir = Candidate::parse_line("/\t\tdirectory");
+        root_dir.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        assert_eq!(
+            root_dir.resolve_insertion_payload(&defaults, false, true),
+            InsertionPayload::UnquotedLiteral {
+                text: "/".into(),
+                suffix: String::new(),
+            }
+        );
+        let mut sub_dir = Candidate::parse_line("my dir/\t\tdirectory");
+        sub_dir.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        let space_dir = SuffixConfig::default().with_override("directory", " ");
+        assert_eq!(
+            sub_dir.resolve_insertion_payload(&space_dir, false, false),
+            InsertionPayload::UnquotedLiteral {
+                text: "my dir".into(),
+                suffix: " ".into(),
+            }
+        );
+        let empty_dir = SuffixConfig::default().with_override("directory", "");
+        assert_eq!(
+            sub_dir.resolve_insertion_payload(&empty_dir, false, false),
+            InsertionPayload::UnquotedLiteral {
+                text: "my dir".into(),
+                suffix: String::new(),
+            }
+        );
+        assert_eq!(
+            sub_dir.resolve_insertion_payload(&empty_dir, false, true),
+            InsertionPayload::UnquotedLiteral {
+                text: "my dir".into(),
+                suffix: " ".into(),
+            }
+        );
+
+        // Non-directory candidate already ending with space does not get a second space on dismiss.
+        let mut already_spaced = Candidate::parse_line("foo \t\t");
+        already_spaced.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        assert_eq!(
+            already_spaced.resolve_insertion_payload(&defaults, false, true),
+            InsertionPayload::UnquotedLiteral {
+                text: "foo ".into(),
+                suffix: String::new(),
+            }
+        );
+
+        // Suffix already ending with separator ("/") or space (" ") does not get another space on dismiss.
+        assert_eq!(
+            sub_dir.resolve_insertion_payload(&defaults, false, true),
+            InsertionPayload::UnquotedLiteral {
+                text: "my dir".into(),
+                suffix: std::path::MAIN_SEPARATOR_STR.into(),
+            }
+        );
+        let mut cmd_spaced = Candidate::parse_line("git\t\tcommand");
+        cmd_spaced.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+        assert_eq!(
+            cmd_spaced.resolve_insertion_payload(&defaults, true, true),
+            InsertionPayload::UnquotedLiteral {
+                text: "git".into(),
+                suffix: " ".into(),
+            }
+        );
     }
 }
