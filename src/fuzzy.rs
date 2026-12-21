@@ -1869,13 +1869,22 @@ mod tests {
         norm.set_prematched_for_query(Some(std::sync::Arc::from("sub\\hel")));
         let mut high_priority = Candidate::parse_line("'./sub/aaa.txt'\tcommand\tcommand");
         high_priority.set_prematched_for_query(Some(std::sync::Arc::from("sub\\hel")));
-        let candidates = vec![norm, high_priority];
+        let unrelated = Candidate::parse_line("unrelated\tfile\tfile");
+        let mut already_matched = Candidate::parse_line("sub\\hel_exact\tfile\tfile");
+        already_matched.set_prematched_for_query(Some(std::sync::Arc::from("sub\\hel")));
+        let candidates = vec![norm, high_priority, unrelated, already_matched];
 
-        let exact = m.filter_matches(&candidates, "sub\\hel", None);
-        assert_eq!(exact.len(), 2);
-        // `sort_scored_matches` must reorder the prematched command ahead of the file.
-        assert_eq!(exact[0].candidate_idx, 1);
-        assert_eq!(exact[1].candidate_idx, 0);
+        for scope in [None, Some([0usize, 1, 2, 3].as_slice())] {
+            let exact = m.filter_matches(&candidates, "sub\\hel", scope);
+            // Must include already_matched once, both prematched candidates, and exclude unrelated.
+            assert_eq!(exact.len(), 3);
+            assert!(exact.iter().all(|r| r.candidate_idx != 2));
+            assert_eq!(exact.iter().filter(|r| r.candidate_idx == 3).count(), 1);
+            // `sort_scored_matches` must reorder the prematched command (1) ahead of the prematched file (0).
+            let pos_cmd = exact.iter().position(|r| r.candidate_idx == 1).unwrap();
+            let pos_file = exact.iter().position(|r| r.candidate_idx == 0).unwrap();
+            assert!(pos_cmd < pos_file);
+        }
 
         let drifted = m.filter_matches(&candidates, "sub\\xyz", None);
         assert!(drifted.is_empty());
