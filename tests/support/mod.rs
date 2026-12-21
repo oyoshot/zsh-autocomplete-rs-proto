@@ -6,11 +6,10 @@ use std::process::Command;
 /// Forward `LLVM_PROFILE_FILE` to child processes whose environment was cleared
 /// so coverage runs write `.profraw` files into the runner's profile directory
 /// instead of the subprocess working directory.
-pub fn preserve_coverage_env(command: &mut Command) -> &mut Command {
+pub fn preserve_coverage_env(command: &mut Command) {
     if let Some(profile) = env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile);
     }
-    command
 }
 
 /// Stage the public shell files outside the checkout, as a package would.

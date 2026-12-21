@@ -83,7 +83,7 @@ Without a terminal this does not allocate a PTY or test interactive completion.
 Run native checks with Rust and Zsh installed:
 
 ```sh
-CARGO_TARGET_DIR=target cargo test
+CARGO_TARGET_DIR=target cargo test --workspace
 sh shell/tests/run.sh
 cargo fmt --all --check
 CARGO_TARGET_DIR=target cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -132,11 +132,12 @@ library unit tests (`--lib`) and excludes the OS/TTY/process boundary modules
 (`src/main.rs`, `src/tty.rs`, `src/lifecycle.rs`, and `src/client.rs`), which
 are covered by PTY and ZLE integration tests. `cargo xtask mutants` preserves
 `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`; when a shared target directory
-is configured (an absolute `CARGO_TARGET_DIR`/`CARGO_BUILD_TARGET_DIR` or a
-Cargo `[build] target-dir` outside the workspace), it pins `--jobs 1` and
+is configured (an absolute or parent-escaping `CARGO_TARGET_DIR`/`CARGO_BUILD_TARGET_DIR`,
+or a Cargo `[build] target-dir` outside the workspace), it pins `--jobs 1` and
 refuses explicit `--jobs > 1` so parallel workers do not collide on one target
-directory and produce false missed mutants (a relative `CARGO_TARGET_DIR`, such
-as `CARGO_TARGET_DIR=target`, stays isolated per worker copy). It leaves
+directory and produce false missed mutants (a worker-local relative
+`CARGO_TARGET_DIR` without `..`, such as `CARGO_TARGET_DIR=target`, stays
+isolated per worker copy). It leaves
 `mutants.out/` in place for inspection and, with `--base`, fails if untracked
 `.rs` files exist under `src/` so new modules are not silently skipped.
 

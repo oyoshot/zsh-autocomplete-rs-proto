@@ -4,7 +4,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use tempfile::TempPath;
 
@@ -144,7 +144,28 @@ fn classify_mutants_exit(code: Option<i32>, advisory: bool) -> Result<u8, String
     }
 }
 
-fn detect_shared_target_dir(
+/// Returns true only when `path` stays strictly inside a worker copy directory
+/// (relative, no root/drive prefix, and no `..` components that could escape
+/// into a sibling directory shared by other workers).
+fn is_worker_local_relative_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::CurDir | Component::Normal(_)))
+}
+
+fn detect_shared_target_dir(root: &Path) -> Result<bool, String> {
+    let target_dir_env = env::var_os("CARGO_TARGET_DIR");
+    let build_target_dir_env = env::var_os("CARGO_BUILD_TARGET_DIR");
+    detect_shared_target_dir_with(
+        root,
+        target_dir_env.as_deref(),
+        build_target_dir_env.as_deref(),
+        None,
+    )
+}
+
+fn detect_shared_target_dir_with(
     root: &Path,
     target_dir_env: Option<&OsStr>,
     build_target_dir_env: Option<&OsStr>,
@@ -154,9 +175,7 @@ fn detect_shared_target_dir(
         .filter(|v| !v.is_empty())
         .or_else(|| build_target_dir_env.filter(|v| !v.is_empty()))
     {
-        // A relative CARGO_TARGET_DIR resolves inside each cargo-mutants worker
-        // copy and stays isolated; an absolute path is shared across all workers.
-        return Ok(Path::new(val).is_absolute());
+        return Ok(!is_worker_local_relative_path(Path::new(val)));
     }
 
     let mut cmd = Command::new(cargo_bin());
@@ -178,7 +197,12 @@ fn detect_shared_target_dir(
     }
     let meta: CargoMetadata = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("failed to parse cargo metadata: {e}"))?;
-    Ok(!meta.target_directory.starts_with(&meta.workspace_root))
+    let isolated = meta
+        .target_directory
+        .strip_prefix(&meta.workspace_root)
+        .ok()
+        .is_some_and(is_worker_local_relative_path);
+    Ok(!isolated)
 }
 
 fn resolve_mutants_jobs(
@@ -190,7 +214,7 @@ fn resolve_mutants_jobs(
     }
     if requested.is_some_and(|n| n > 1) {
         return Err(
-            "a shared Cargo target directory is configured (absolute CARGO_TARGET_DIR/CARGO_BUILD_TARGET_DIR or Cargo [build] target-dir), so running cargo-mutants with --jobs > 1 causes parallel workers to share one target directory and produce false missed mutants; omit --jobs, pass --jobs 1, or set a relative CARGO_TARGET_DIR"
+            "a shared Cargo target directory is configured (absolute/parent-escaping CARGO_TARGET_DIR or Cargo [build] target-dir), so running cargo-mutants with --jobs > 1 causes parallel workers to share one target directory and produce false missed mutants; omit --jobs, pass --jobs 1, or set a worker-local relative CARGO_TARGET_DIR such as `target`"
                 .to_owned(),
         );
     }
@@ -227,20 +251,6 @@ fn classify_script_path(path: &str) -> PathClass {
 
 fn has_script_shebang(head: &[u8]) -> bool {
     head.starts_with(b"#!") && !head.starts_with(b"#![")
-}
-
-fn read_head_bytes(file: &mut File) -> io::Result<([u8; 3], usize)> {
-    let mut head = [0u8; 3];
-    let mut filled = 0;
-    while filled < head.len() {
-        match file.read(&mut head[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok((head, filled))
 }
 
 fn write_diff_file(root: &Path, base: &str) -> Result<Option<TempPath>, String> {
@@ -326,14 +336,17 @@ fn run_coverage(root: &Path, args: &CoverageArgs) -> Result<ExitCode, String> {
 }
 
 fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
-    let target_dir_env = env::var_os("CARGO_TARGET_DIR");
-    let build_target_dir_env = env::var_os("CARGO_BUILD_TARGET_DIR");
-    let has_shared_target_dir = detect_shared_target_dir(
-        root,
-        target_dir_env.as_deref(),
-        build_target_dir_env.as_deref(),
-        None,
-    )?;
+    let _diff_path = if let Some(base) = &args.base {
+        let Some(path) = write_diff_file(root, base)? else {
+            println!("Mutation test (merge-base with {base}): N/A (no changes under src/)");
+            return Ok(ExitCode::SUCCESS);
+        };
+        Some(path)
+    } else {
+        None
+    };
+
+    let has_shared_target_dir = detect_shared_target_dir(root)?;
     let effective_jobs = resolve_mutants_jobs(args.jobs, has_shared_target_dir)?;
     if has_shared_target_dir && args.jobs.is_none() {
         eprintln!(
@@ -344,18 +357,9 @@ fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
     let mut cmd = Command::new(cargo_bin());
     cmd.current_dir(root)
         .args(["mutants", "-p", "zsh-autocomplete-rs"]);
-
-    let _diff_path = if let Some(base) = &args.base {
-        let Some(path) = write_diff_file(root, base)? else {
-            println!("Mutation test (merge-base with {base}): N/A (no changes under src/)");
-            return Ok(ExitCode::SUCCESS);
-        };
-        cmd.arg("--in-diff").arg(&path);
-        Some(path)
-    } else {
-        None
-    };
-
+    if let Some(path) = &_diff_path {
+        cmd.arg("--in-diff").arg(path);
+    }
     if let Some(jobs) = effective_jobs {
         cmd.args(["--jobs", &jobs.to_string()]);
     }
@@ -371,6 +375,7 @@ fn run_mutants(root: &Path, args: &MutantsArgs) -> Result<ExitCode, String> {
 fn run_check_scripts(root: &Path) -> Result<ExitCode, String> {
     let tracked = git_output_bytes(root, &["ls-files", "-z"])?;
     let mut violations = Vec::new();
+    let mut head = Vec::with_capacity(3);
     for raw in split_nul_bytes(&tracked) {
         let display = String::from_utf8_lossy(raw);
         match classify_script_path(&display) {
@@ -391,11 +396,13 @@ fn run_check_scripts(root: &Path) -> Result<ExitCode, String> {
         if !meta.is_file() {
             continue;
         }
-        let mut file =
-            File::open(&full).map_err(|err| format!("failed to open {display}: {err}"))?;
-        let (head, n) =
-            read_head_bytes(&mut file).map_err(|err| format!("failed to read {display}: {err}"))?;
-        if has_script_shebang(&head[..n]) {
+        head.clear();
+        File::open(&full)
+            .map_err(|err| format!("failed to open {display}: {err}"))?
+            .take(3)
+            .read_to_end(&mut head)
+            .map_err(|err| format!("failed to read {display}: {err}"))?;
+        if has_script_shebang(&head) {
             violations.push(display.into_owned());
         }
     }
@@ -449,6 +456,16 @@ mod tests {
         }
     }
 
+    fn init_minimal_crate(root: &Path) {
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+    }
+
     #[test]
     fn classifies_cargo_mutants_exit_codes() {
         assert_eq!(classify_mutants_exit(Some(0), false), Ok(0));
@@ -474,20 +491,50 @@ mod tests {
     }
 
     #[test]
+    fn pins_or_rejects_jobs_when_target_dir_is_shared() {
+        assert_eq!(resolve_mutants_jobs(None, true), Ok(Some(1)));
+        assert_eq!(resolve_mutants_jobs(Some(1), true), Ok(Some(1)));
+        assert!(resolve_mutants_jobs(Some(2), true).is_err());
+        assert_eq!(resolve_mutants_jobs(None, false), Ok(None));
+        assert_eq!(resolve_mutants_jobs(Some(2), false), Ok(Some(2)));
+    }
+
+    #[test]
     fn detects_shared_target_dir_across_env_and_cargo_config() {
-        let root = workspace_root();
+        // Use a minimal crate under the temp dir so ancestor configs under $HOME
+        // (such as ~/.cargo/config.toml) cannot affect the clean-home case.
+        let dummy = tempfile::tempdir().unwrap();
+        init_minimal_crate(dummy.path());
+        let root = dummy.path();
         let abs = root.join("external-target");
 
-        // Relative env target-dir stays isolated per cargo-mutants worker copy.
-        assert!(!detect_shared_target_dir(root, Some(OsStr::new("target")), None, None).unwrap());
-        assert!(!detect_shared_target_dir(root, None, Some(OsStr::new("target")), None).unwrap());
-        // Absolute env target-dir is shared across workers.
-        assert!(detect_shared_target_dir(root, Some(abs.as_os_str()), None, None).unwrap());
-        assert!(detect_shared_target_dir(root, None, Some(abs.as_os_str()), None).unwrap());
+        // Worker-local relative env target-dirs stay isolated per copy.
+        for rel in ["target", "./target", "sub/target"] {
+            assert!(
+                !detect_shared_target_dir_with(root, Some(OsStr::new(rel)), None, None).unwrap(),
+                "{rel}"
+            );
+        }
+        assert!(
+            !detect_shared_target_dir_with(root, None, Some(OsStr::new("target")), None).unwrap()
+        );
+
+        // Absolute and parent-escaping env target-dirs are shared across sibling worker copies.
+        for shared in [
+            abs.as_os_str(),
+            OsStr::new("../shared"),
+            OsStr::new("a/../../b"),
+        ] {
+            assert!(
+                detect_shared_target_dir_with(root, Some(shared), None, None).unwrap(),
+                "{shared:?}"
+            );
+        }
+        assert!(detect_shared_target_dir_with(root, None, Some(abs.as_os_str()), None).unwrap());
 
         // With env unset, inspect Cargo's effective configuration via CARGO_HOME.
         let clean_home = tempfile::tempdir().unwrap();
-        assert!(!detect_shared_target_dir(root, None, None, Some(clean_home.path())).unwrap());
+        assert!(!detect_shared_target_dir_with(root, None, None, Some(clean_home.path())).unwrap());
 
         let shared_home = tempfile::tempdir().unwrap();
         let shared_target = shared_home.path().join("shared-target");
@@ -497,78 +544,51 @@ mod tests {
             format!("[build]\ntarget-dir = \"{escaped}\"\n"),
         )
         .unwrap();
-        assert!(detect_shared_target_dir(root, None, None, Some(shared_home.path())).unwrap());
+        assert!(detect_shared_target_dir_with(root, None, None, Some(shared_home.path())).unwrap());
 
-        // Job guard pairs with sharing detection.
-        assert_eq!(resolve_mutants_jobs(None, true), Ok(Some(1)));
-        assert_eq!(resolve_mutants_jobs(Some(1), true), Ok(Some(1)));
-        assert!(resolve_mutants_jobs(Some(2), true).is_err());
-        assert_eq!(resolve_mutants_jobs(None, false), Ok(None));
-        assert_eq!(resolve_mutants_jobs(Some(2), false), Ok(Some(2)));
+        // Workspace-local .cargo/config.toml with parent-escaping relative target-dir is also shared.
+        fs::create_dir_all(root.join(".cargo")).unwrap();
+        fs::write(
+            root.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = \"../shared-target\"\n",
+        )
+        .unwrap();
+        assert!(detect_shared_target_dir_with(root, None, None, Some(clean_home.path())).unwrap());
     }
 
     #[test]
     fn classifies_script_paths_and_shebangs() {
-        assert_eq!(classify_script_path("dev/shell"), PathClass::Allowed);
-        assert_eq!(
-            classify_script_path("dev/entrypoint.sh"),
-            PathClass::Allowed
-        );
-        assert_eq!(
-            classify_script_path("shell/tests/run.sh"),
-            PathClass::Allowed
-        );
-        assert_eq!(
-            classify_script_path("docs/design/adapter-contract-spec/check.sh"),
-            PathClass::Allowed
-        );
-        assert_eq!(
-            classify_script_path("shell/tests/foo.zsh"),
-            PathClass::Allowed
-        );
-        assert_eq!(
-            classify_script_path("tests/support/helper.zsh"),
-            PathClass::Allowed
-        );
-        assert_eq!(
-            classify_script_path("benches/zle/startup.zsh"),
-            PathClass::Allowed
-        );
+        for path in [
+            "dev/shell",
+            "dev/entrypoint.sh",
+            "shell/tests/run.sh",
+            "docs/design/adapter-contract-spec/check.sh",
+            "shell/tests/foo.zsh",
+            "tests/support/helper.zsh",
+            "benches/zle/startup.zsh",
+        ] {
+            assert_eq!(classify_script_path(path), PathClass::Allowed, "{path}");
+        }
 
-        assert_eq!(
-            classify_script_path("dev/helper.zsh"),
-            PathClass::Disallowed
-        );
-        assert_eq!(classify_script_path("dev/helper.sh"), PathClass::Disallowed);
-        assert_eq!(
-            classify_script_path("scripts/テスト.sh"),
-            PathClass::Disallowed
-        );
-        assert_eq!(
-            classify_script_path(" leading-space.py"),
-            PathClass::Disallowed
-        );
-        assert_eq!(
-            classify_script_path("scripts/setup.ps1"),
-            PathClass::Disallowed
-        );
-        assert_eq!(
-            classify_script_path("scripts/BUILD.BAT"),
-            PathClass::Disallowed
-        );
-        assert_eq!(
-            classify_script_path("scripts/run.cmd"),
-            PathClass::Disallowed
-        );
+        for path in [
+            "dev/helper.zsh",
+            "dev/helper.sh",
+            "scripts/テスト.sh",
+            " leading-space.py",
+            "scripts/setup.ps1",
+            "scripts/BUILD.BAT",
+            "scripts/run.cmd",
+        ] {
+            assert_eq!(classify_script_path(path), PathClass::Disallowed, "{path}");
+        }
 
-        assert_eq!(
-            classify_script_path("benches/helpers/mod.rs"),
-            PathClass::CheckShebang
-        );
-        assert_eq!(
-            classify_script_path("dev/quality-gate"),
-            PathClass::CheckShebang
-        );
+        for path in ["benches/helpers/mod.rs", "dev/quality-gate"] {
+            assert_eq!(
+                classify_script_path(path),
+                PathClass::CheckShebang,
+                "{path}"
+            );
+        }
 
         assert!(has_script_shebang(b"#!/"));
         assert!(!has_script_shebang(b"#!["));

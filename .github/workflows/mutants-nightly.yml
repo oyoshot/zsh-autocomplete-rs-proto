@@ -37,7 +37,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: cargo xtask mutants --jobs 2 --advisory -- --shard "$SHARD/8" --sharding round-robin
       - name: Summarize shard results
-        if: always() && hashFiles('mutants.out/caught.txt') != ''
+        if: always() && hashFiles('mutants.out/**') != ''
         env:
           SHARD: ${{ matrix.shard }}
         run: |
