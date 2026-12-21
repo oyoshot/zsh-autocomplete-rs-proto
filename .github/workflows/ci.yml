@@ -16,6 +16,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Required checks stay in this workflow rather than workflow-level `paths:`
+  # filters because GitHub treats job-level `skipped` as passing, whereas a
+  # skipped workflow leaves required checks pending forever.
+  changes:
+    name: Detect Changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      test: ${{ steps.filter.outputs.test }}
+      src: ${{ steps.filter.outputs.src }}
+    steps:
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            rust:
+              - '**'
+              - '!*.md'
+              - '!**/*.md'
+              - '!_typos.toml'
+              - '!.cargo/mutants.toml'
+              - '!shell/**'
+              - '!.github/workflows/bench.yml'
+              - '!.github/workflows/spec.yml'
+              - '!.github/workflows/mutants-nightly.yml'
+              - '!.github/workflows/dependabot-auto-merge.yml'
+            test:
+              - '**'
+              - '!*.md'
+              - '!**/*.md'
+              - '!_typos.toml'
+              - '!.cargo/mutants.toml'
+              - '!.github/workflows/bench.yml'
+              - '!.github/workflows/spec.yml'
+              - '!.github/workflows/mutants-nightly.yml'
+              - '!.github/workflows/dependabot-auto-merge.yml'
+            src:
+              - 'src/**'
+
   typos:
     name: Spell Check
     runs-on: ubuntu-latest
@@ -26,6 +70,8 @@ jobs:
 
   fmt:
     name: Format
+    needs: changes
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -35,6 +81,8 @@ jobs:
 
   clippy:
     name: Clippy
+    needs: changes
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -50,6 +98,8 @@ jobs:
 
   machete:
     name: Unused Deps
+    needs: changes
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -59,6 +109,8 @@ jobs:
 
   msrv:
     name: MSRV Check
+    needs: changes
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -82,6 +134,8 @@ jobs:
 
   kani:
     name: Kani Proofs
+    needs: changes
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -97,24 +151,47 @@ jobs:
           ulimit -v 4000000
           cargo kani --tests
 
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  # Separate jobs instead of an OS matrix so job-level `if:` still reports both
+  # required check names (`Test (ubuntu-latest)` and `Test (macos-latest)`) as
+  # skipped on docs-only pull requests without expanding a matrix.
+  test-ubuntu:
+    name: Test (ubuntu-latest)
+    needs: changes
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.test == 'true') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-build-${{ matrix.os }}
+          shared-key: ci-build-ubuntu-latest
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Zsh
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y zsh
+      - run: cargo test --workspace
+      - run: cargo xtask check-scripts
+      - name: Smoke-test ZLE benchmark
+        run: |
+          cargo build --bin zsh-autocomplete-rs
+          cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --workload startup --samples 3 --warmups 0 --daemon both --output "$RUNNER_TEMP/zacrs-startup-smoke.toml"
+          cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --samples 3 --warmups 0 --output "$RUNNER_TEMP/zacrs-keys-smoke.toml"
+          cargo bench --profile dev --bench zle_bench -- --binary target/debug/zsh-autocomplete-rs --workload popup --samples 3 --warmups 0 --output "$RUNNER_TEMP/zacrs-popup-smoke.toml"
+      - run: sh shell/tests/run.sh
+
+  test-macos:
+    name: Test (macos-latest)
+    needs: changes
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.test == 'true') }}
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-build-macos-latest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace
       - run: cargo xtask check-scripts
       - name: Smoke-test ZLE benchmark
@@ -127,6 +204,8 @@ jobs:
 
   coverage:
     name: Code Coverage
+    needs: changes
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -145,7 +224,8 @@ jobs:
 
   mutants-plan:
     name: Mutation Test (Plan)
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: ${{ always() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.src == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -155,23 +235,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
       - name: Plan diff mutation shards
         id: plan
-        env:
-          BASE_REF: ${{ github.base_ref }}
         run: |
-          if git diff --quiet --merge-base "origin/$BASE_REF" -- src/; then
+          if git diff --quiet --merge-base HEAD^1 -- src/; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "shards=[0]" >> "$GITHUB_OUTPUT"
             echo "total=0" >> "$GITHUB_OUTPUT"
-            echo "Mutation test (merge-base with origin/$BASE_REF): N/A (no changes under src/)"
+            echo "Mutation test (merge-base with HEAD^1): N/A (no changes under src/)"
           else
             status=$?
             if [ "$status" -ne 1 ]; then
               exit "$status"
             fi
-            added=$(git diff --numstat --merge-base "origin/$BASE_REF" -- src/ | awk '{sum += $1} END {print sum + 0}')
+            added=$(git diff --numstat --merge-base HEAD^1 -- src/ | awk '{sum += $1} END {print sum + 0}')
             if [ "$added" -le 300 ]; then
               total=1
               shards='[0]'
@@ -193,7 +271,7 @@ jobs:
 
   mutants-shard:
     name: Mutation Test (Shard ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.total }})
-    if: github.event_name == 'pull_request' && needs.mutants-plan.outputs.changed == 'true'
+    if: ${{ github.event_name == 'pull_request' && needs.mutants-plan.outputs.changed == 'true' }}
     needs: mutants-plan
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -204,25 +282,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-build
+          shared-key: ci-build-ubuntu-latest
           save-if: false
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants
       - name: Check diff mutation shard (PR)
         env:
-          BASE_REF: ${{ github.base_ref }}
           SHARD: ${{ matrix.shard }}
           TOTAL: ${{ needs.mutants-plan.outputs.total }}
-        run: cargo xtask mutants --base "origin/$BASE_REF" --jobs 2 -- --shard "$SHARD/$TOTAL" --sharding round-robin
+        run: cargo xtask mutants --base HEAD^1 --jobs 2 -- --shard "$SHARD/$TOTAL" --sharding round-robin
 
   mutants:
     name: Mutation Test (Diff)
-    if: ${{ always() && !cancelled() && github.event_name == 'pull_request' }}
-    needs: [mutants-plan, mutants-shard]
+    needs: [changes, mutants-plan, mutants-shard]
+    if: ${{ always() && !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.src == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
