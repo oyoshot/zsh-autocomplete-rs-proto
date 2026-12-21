@@ -3,7 +3,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Forward `LLVM_PROFILE_FILE` to child processes whose environment was cleared
+/// so coverage runs write `.profraw` files into the runner's profile directory
+/// instead of the subprocess working directory.
+pub fn preserve_coverage_env(command: &mut Command) {
+    if let Some(profile) = env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+}
+
 /// Stage the public shell files outside the checkout, as a package would.
+#[allow(dead_code)]
 pub fn install_zsh_plugin(root: &Path, compiled: bool) -> PathBuf {
     let directory = root.join("share/zsh-autocomplete-rs");
     fs::create_dir_all(&directory).unwrap();
