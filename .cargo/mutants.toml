@@ -1,3 +1,4 @@
+# OS, TTY, and process boundary modules are exercised by PTY/ZLE integration tests.
 exclude_globs = [
     "src/main.rs",
     "src/tty.rs",
