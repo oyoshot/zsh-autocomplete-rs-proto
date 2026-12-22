@@ -302,10 +302,13 @@ impl FuzzyMatcher {
     }
 
     /// The provider already checked the initial literal prefix. Keep those
-    /// matches even if smart case or display escaping obscures the prefix.
+    /// matches even if smart case or display escaping obscures the prefix,
+    /// while respecting query-bound `prematched_for_query` so reused file sets
+    /// never resurrect non-matching entries under a different query.
     pub(crate) fn include_collected_files(
         &self,
         candidates: &[Candidate],
+        query: &str,
         matches: &mut Vec<ScoredMatch>,
     ) {
         if matches.len() == candidates.len() {
@@ -321,10 +324,15 @@ impl FuzzyMatcher {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, candidate)| {
-                    (candidate.literal_path.is_some() && !matched[index]).then_some(ScoredMatch {
-                        candidate_idx: index,
-                        score: 0,
-                    })
+                    (candidate.literal_path.is_some()
+                        && candidate
+                            .prematched_for_query()
+                            .is_none_or(|bound| bound == query)
+                        && !matched[index])
+                        .then_some(ScoredMatch {
+                            candidate_idx: index,
+                            score: 0,
+                        })
                 }),
         );
         if matches.len() != previous_len {
@@ -362,6 +370,7 @@ impl FuzzyMatcher {
         // An uppercase query normally uses smart case. Case-insensitive
         // filesystem rows use a second batch with the folded query.
         let mut has_folded_files = false;
+        let mut prematched_indices = Vec::new();
         for folded_files in [false, true] {
             if folded_files && !has_folded_files {
                 break;
@@ -373,6 +382,9 @@ impl FuzzyMatcher {
             let mut haystacks = Vec::new();
             for candidate_idx in indices.clone() {
                 let candidate = &candidates[candidate_idx];
+                if !folded_files && candidate.is_prematched_for(query) {
+                    prematched_indices.push(candidate_idx);
+                }
                 if smart_case {
                     let ignore_case = candidate.filesystem_ignores_case();
                     has_folded_files |= ignore_case;
@@ -416,6 +428,22 @@ impl FuzzyMatcher {
                         score: u32::from(m.score),
                     })
             }));
+        }
+
+        if !prematched_indices.is_empty() {
+            let mut matched = vec![false; candidates.len()];
+            for row in &results {
+                matched[row.candidate_idx] = true;
+            }
+            for idx in prematched_indices {
+                if !matched[idx] {
+                    matched[idx] = true;
+                    results.push(ScoredMatch {
+                        candidate_idx: idx,
+                        score: 0,
+                    });
+                }
+            }
         }
 
         sort_scored_matches(&mut results, candidates, &self.kind_order);
@@ -1047,6 +1075,7 @@ mod tests {
                 insert_text: None,
                 cursor_offset: None,
                 source_group: Default::default(),
+                ..Candidate::default()
             })
             .collect()
     }
@@ -1513,6 +1542,7 @@ mod tests {
                 insert_text: None,
                 cursor_offset: None,
                 source_group: Default::default(),
+                ..Candidate::default()
             })
             .collect()
     }
@@ -1808,5 +1838,59 @@ mod tests {
             .map(|r| candidates[r.candidate_idx].text.as_str())
             .collect();
         assert_eq!(scoped_texts, full_texts);
+    }
+
+    #[test]
+    fn query_bound_prematched_candidate_survives_only_for_its_exact_query() {
+        let mut m = FuzzyMatcher::new();
+        let mut norm = Candidate::parse_line("'./sub/hello world.txt'\tfile\tfile");
+        norm.set_prematched_for_query(Some(std::sync::Arc::from("sub\\hel")));
+        let mut high_priority = Candidate::parse_line("'./sub/aaa.txt'\tcommand\tcommand");
+        high_priority.set_prematched_for_query(Some(std::sync::Arc::from("sub\\hel")));
+        let unrelated = Candidate::parse_line("unrelated\tfile\tfile");
+        let mut already_matched = Candidate::parse_line("sub\\hel_exact\tfile\tfile");
+        already_matched.set_prematched_for_query(Some(std::sync::Arc::from("sub\\hel")));
+        let candidates = vec![norm, high_priority, unrelated, already_matched];
+
+        for scope in [
+            None,
+            Some([0usize, 1, 2, 3].as_slice()),
+            Some([0usize, 0, 1, 2, 3].as_slice()),
+        ] {
+            let exact = m.filter_matches(&candidates, "sub\\hel", scope);
+            assert_eq!(exact.len(), 3);
+            assert!(exact.iter().all(|r| r.candidate_idx != 2));
+            assert_eq!(exact.iter().filter(|r| r.candidate_idx == 0).count(), 1);
+            assert_eq!(exact.iter().filter(|r| r.candidate_idx == 3).count(), 1);
+            let pos_cmd = exact.iter().position(|r| r.candidate_idx == 1).unwrap();
+            let pos_file = exact.iter().position(|r| r.candidate_idx == 0).unwrap();
+            assert!(pos_cmd < pos_file);
+        }
+
+        let drifted = m.filter_matches(&candidates, "sub\\xyz", None);
+        assert!(drifted.is_empty());
+    }
+
+    #[test]
+    fn include_collected_files_respects_query_bound_prematched() {
+        let m = FuzzyMatcher::new();
+        let mut file_a = Candidate::parse_line("alpha.txt\tfile\tfile");
+        file_a.literal_path = Some(crate::candidate::LiteralPath {
+            path: std::path::PathBuf::from("alpha.txt"),
+            ignore_case: false,
+        });
+        file_a.set_prematched_for_query(Some(std::sync::Arc::from("al")));
+        let mut file_b = Candidate::parse_line("beta.txt\tfile\tfile");
+        file_b.literal_path = Some(crate::candidate::LiteralPath {
+            path: std::path::PathBuf::from("beta.txt"),
+            ignore_case: false,
+        });
+        file_b.set_prematched_for_query(Some(std::sync::Arc::from("be")));
+        let candidates = vec![file_a, file_b];
+
+        let mut matches = Vec::new();
+        m.include_collected_files(&candidates, "al", &mut matches);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].candidate_idx, 0);
     }
 }
