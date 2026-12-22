@@ -165,22 +165,28 @@ The contract says who decides. It does not yet give numbers or rules for:
   edit buffer and pending keys untouched. This is the intent of the current
   code and is not written as a rule.
 
+The proposed staged dialogue design
+([`design/adr-staged-dialogue-engine.md`](design/adr-staged-dialogue-engine.md))
+records the target contract for memory quotas, cancellation, session isolation,
+and failure handling on the planned `dialogue=1` extension.
+
 ## Checked against a model
 
-Three TLA+ specifications in
+Four TLA+ specifications in
 [`design/adapter-contract-spec`](design/adapter-contract-spec) check parts of
 the rules. `sh docs/design/adapter-contract-spec/check.sh` runs every
 configuration with `tlc` and checks that each one holds, or breaks the property
 named for it; CI runs it when a specification or this page changes. The header
 of each module says what it assumes and what it leaves out. None is tied to the
-Rust or Zsh sources: the first two check the design, and the third a model of
-the redraw hook written by hand from the code.
+Rust or Zsh sources: the first two and the fourth check the design, and the
+third a model of the redraw hook written by hand from the code.
 
 | Specification | What it checks | What follows, within the model |
 |---|---|---|
 | `AdapterContract.tla` | Rule 8: no popup is drawn and no edit applied from candidates that belong to another word, prefix or environment, under every interleaving of typing, other edits, environment changes, slow gathers, Tab and daemon restarts | Each of 8.1, 8.2 and 8.3 is needed, and together they are enough. A change from outside the shell is not covered, as "Not protected" says. A source that wrongly declares its set independent of the prefix breaks reuse |
 | `WireVersions.tla` | Rule 6 where the adapter, the binary on disk and the running daemon are of different versions | A request has to be held to what the daemon named at the moment it is sent; deciding earlier is not enough. Announcing a body part by the verb is needed when a daemon can be older than the adapter believes. Tab is not covered by the handshake (see the rule 6 row for Tab below) |
 | `Asking.tla` | Rule 9 for the automatic popup: whenever the shell waits for a key and none is typed ahead, the screen holds the answer to a request for the current text. Weaker than the rule: the text before the cursor stands for the whole snapshot, and nothing is required where the adapter decides for the engine | Holds, provided Zsh runs the redraw hook after the last key of a burst. The insertion widget the adapter borrows while keys are typed ahead is then not needed for the property; without that, it covers only a burst that ends in an insertion, and only if borrowing it succeeds. The two resize rows below are violations |
+| `StagedDialogue.tla` | `PendingGather` lifecycle, `SeqGuard`, Rule 8.2 `post_snapshot`, external directory stamp (`DirStamp`), missing/duplicate/delayed/reordered `Supply`, daemon restarts, and uninterruptible native gathers | `SeqGuard`, `post_snapshot`, and `DirStamp` are each necessary; dropping any one yields a counterexample, and with all three active safety holds even under uninterruptible native gathers |
 
 ## Other shells
 
