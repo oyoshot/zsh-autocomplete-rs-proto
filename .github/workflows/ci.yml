@@ -222,12 +222,16 @@ jobs:
       - name: Check library line coverage (>= 85%)
         run: cargo xtask coverage
 
-  mutants:
-    name: Mutation Test (Diff)
+  mutants-shard:
+    name: Mutation Test (Shard ${{ matrix.shard }}/4)
     needs: changes
-    if: ${{ always() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.src == 'true') }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.src == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -239,5 +243,47 @@ jobs:
           save-if: false
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants
-      - name: Check diff mutation gate (PR)
-        run: cargo xtask mutants --base HEAD^1 --jobs 2
+      - name: Check diff mutation shard (PR)
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: cargo xtask mutants --base HEAD^1 --jobs 2 -- --shard "$SHARD/4" --sharding round-robin
+
+  # Aggregator job keeps the single required status check name ("Mutation Test (Diff)")
+  # while distributing large src/ diffs across four parallel shards.
+  # Uses `always()` so manually cancelling shards cannot turn this required check
+  # into `skipped`, and verifies every shard ID succeeded via the Actions API so
+  # a runner-acquisition cancellation cannot slip through `needs.<matrix>.result`.
+  mutants:
+    name: Mutation Test (Diff)
+    needs: [changes, mutants-shard]
+    if: ${{ always() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.src == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Require all four mutation shards to succeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHARD_RESULT: ${{ needs.mutants-shard.result }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ "$SHARD_RESULT" != "success" ]; then
+            echo "::error::Mutation test shards did not succeed (result: $SHARD_RESULT). Inspect the Mutation Test (Shard */4) jobs in this workflow run."
+            exit 1
+          fi
+
+          results="$(
+            gh api --paginate \
+              "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+              --jq '.jobs[] | "\(.name)\t\(.conclusion)"'
+          )"
+
+          for shard in 0 1 2 3; do
+            expected="Mutation Test (Shard ${shard}/4)"$'\t'"success"
+            if ! printf '%s\n' "$results" | grep -Fxq "$expected"; then
+              echo "::error::Missing successful completion for Mutation Test (Shard ${shard}/4). Inspect the shard jobs in this workflow run."
+              exit 1
+            fi
+          done
