@@ -3,6 +3,8 @@ use crate::config::{Config, DEFAULT_MAX_ROWS, KindOrder};
 use crate::fuzzy::{FuzzyMatcher, MatchMode};
 use crate::ui::popup::Popup;
 use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::Arc;
 
 struct CachedFilter {
     indices: Vec<usize>,
@@ -163,11 +165,27 @@ impl Viewport {
     }
 }
 
+enum CandidateStorage {
+    Owned(Vec<Candidate>),
+    Shared(Arc<[Candidate]>),
+}
+
+impl Deref for CandidateStorage {
+    type Target = [Candidate];
+
+    fn deref(&self) -> &[Candidate] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(s) => s,
+        }
+    }
+}
+
 /// The candidates for one completion request: files the engine collected,
 /// the shell's native candidates and the abbreviations eligible at the
 /// cursor, ranked with the kind order for the same position.
 pub struct CompletionSet {
-    candidates: Vec<Candidate>,
+    candidates: CandidateStorage,
     kind_order: KindOrder,
     collected_files: bool,
     expand_common_prefix: bool,
@@ -209,6 +227,49 @@ impl CompletionSet {
                 .map(Candidate::from),
         );
         Self {
+            candidates: CandidateStorage::Owned(candidates),
+            kind_order: config.kind_order.at_position(command_position),
+            collected_files,
+            expand_common_prefix: config.auto_insert_unambiguous,
+            max_rows: config.max_rows,
+        }
+    }
+
+    /// Build a completion set from shared pre-parsed candidates without
+    /// reparsing TSV lines. Reuses the backing `Arc<[Candidate]>` without
+    /// cloning individual candidates whenever no merging is required.
+    pub fn from_shared(
+        config: &Config,
+        files: Arc<[Candidate]>,
+        native: Arc<[Candidate]>,
+        command_position: bool,
+        command_context: Option<&str>,
+    ) -> Self {
+        let collected_files = !files.is_empty();
+        let has_abbrs = config
+            .abbreviations
+            .iter()
+            .any(|abbr| abbr.is_available_at(command_position, command_context));
+        let candidates = if !has_abbrs && files.is_empty() {
+            CandidateStorage::Shared(native)
+        } else if !has_abbrs && native.is_empty() {
+            CandidateStorage::Shared(files)
+        } else {
+            let mut merged = Vec::with_capacity(files.len() + native.len());
+            merged.extend_from_slice(&files);
+            merged.extend_from_slice(&native);
+            if has_abbrs {
+                merged.extend(
+                    config
+                        .abbreviations
+                        .iter()
+                        .filter(|abbr| abbr.is_available_at(command_position, command_context))
+                        .map(Candidate::from),
+                );
+            }
+            CandidateStorage::Owned(merged)
+        };
+        Self {
             candidates,
             kind_order: config.kind_order.at_position(command_position),
             collected_files,
@@ -238,7 +299,7 @@ impl CompletionSet {
         term_rows: u16,
         fuzzy: FuzzyMatcher,
     ) -> App {
-        App::new_with_initial_filter(
+        App::from_storage(
             self.candidates,
             InitialFilter::for_completion(prefix, self.expand_common_prefix, self.collected_files),
             cursor_row,
@@ -254,7 +315,7 @@ impl CompletionSet {
 pub struct App {
     // Nothing changes `all_candidates` after construction, and only `type_char`
     // and `backspace` change `filter_text`, so `cached_filters` stays valid.
-    all_candidates: Vec<Candidate>,
+    all_candidates: CandidateStorage,
     filtered_indices: Vec<usize>,
     // Unbounded; typical session produces few unique queries so no eviction needed
     cached_filters: HashMap<String, CachedFilter>,
@@ -349,6 +410,26 @@ impl App {
 
     pub(crate) fn new_with_initial_filter(
         candidates: Vec<Candidate>,
+        initial_filter: InitialFilter,
+        cursor_row: u16,
+        cursor_col: u16,
+        term_cols: u16,
+        term_rows: u16,
+        fuzzy: FuzzyMatcher,
+    ) -> Self {
+        Self::from_storage(
+            CandidateStorage::Owned(candidates),
+            initial_filter,
+            cursor_row,
+            cursor_col,
+            term_cols,
+            term_rows,
+            fuzzy,
+        )
+    }
+
+    fn from_storage(
+        candidates: CandidateStorage,
         initial_filter: InitialFilter,
         cursor_row: u16,
         cursor_col: u16,
@@ -1579,5 +1660,48 @@ mod tests {
                     assert!(viewport.is_valid(len, max_visible));
                 }
             });
+    }
+
+    #[test]
+    fn completion_set_from_shared_reuses_arc_when_unmerged_and_merges_with_files_or_abbrs() {
+        let mut config = Config::default();
+        let native: Arc<[Candidate]> = Arc::from(vec![Candidate::parse_line("git\t\tcommand")]);
+        let files: Arc<[Candidate]> = Arc::from(vec![Candidate::parse_line("README.md\t\tfile")]);
+
+        // Native-only without abbreviations shares the Arc directly.
+        let set_native =
+            CompletionSet::from_shared(&config, Arc::default(), Arc::clone(&native), true, None);
+        assert!(matches!(
+            set_native.candidates,
+            CandidateStorage::Shared(ref arc) if Arc::ptr_eq(arc, &native)
+        ));
+        assert!(!set_native.collected_files);
+
+        // Files-only without abbreviations shares the Arc directly.
+        let set_files =
+            CompletionSet::from_shared(&config, Arc::clone(&files), Arc::default(), false, None);
+        assert!(matches!(
+            set_files.candidates,
+            CandidateStorage::Shared(ref arc) if Arc::ptr_eq(arc, &files)
+        ));
+        assert!(set_files.collected_files);
+
+        // Merging files + native + abbreviations preserves order (files, native, abbrs).
+        config.abbreviations.push(crate::config::Abbreviation {
+            trigger: "gs".into(),
+            expansion: "git status".into(),
+            description: String::new(),
+            when: crate::config::AbbreviationWhen::default(),
+        });
+        let merged = CompletionSet::from_shared(
+            &config,
+            Arc::clone(&files),
+            Arc::clone(&native),
+            true,
+            None,
+        );
+        let texts: Vec<&str> = merged.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["README.md", "git", "gs"]);
+        assert!(merged.collected_files);
     }
 }
