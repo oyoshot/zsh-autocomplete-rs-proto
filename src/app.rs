@@ -400,8 +400,11 @@ impl App {
             self.fuzzy
                 .filter_with_mode(&self.all_candidates, &self.filter_text, fuzzy_scope);
         if collected_files {
-            self.fuzzy
-                .include_collected_files(&self.all_candidates, &mut result.matches);
+            self.fuzzy.include_collected_files(
+                &self.all_candidates,
+                &self.filter_text,
+                &mut result.matches,
+            );
         }
         self.filtered_indices = result
             .matches
@@ -764,6 +767,7 @@ mod tests {
                 insert_text: None,
                 cursor_offset: None,
                 source_group: Default::default(),
+                extras: None,
             })
             .collect()
     }

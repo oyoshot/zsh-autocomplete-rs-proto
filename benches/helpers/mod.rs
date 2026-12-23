@@ -147,6 +147,7 @@ pub fn generate_candidates(count: usize) -> Vec<Candidate> {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         });
     }
     candidates
@@ -178,6 +179,7 @@ pub fn generate_unicode_candidates(count: usize) -> Vec<Candidate> {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         });
     }
     candidates
@@ -193,6 +195,7 @@ pub fn generate_realistic_command_candidates(count: usize, rescue: bool) -> Vec<
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         },
         Candidate {
             literal_path: None,
@@ -202,6 +205,7 @@ pub fn generate_realistic_command_candidates(count: usize, rescue: bool) -> Vec<
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         },
         Candidate {
             literal_path: None,
@@ -211,6 +215,7 @@ pub fn generate_realistic_command_candidates(count: usize, rescue: bool) -> Vec<
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         },
         Candidate {
             literal_path: None,
@@ -220,6 +225,7 @@ pub fn generate_realistic_command_candidates(count: usize, rescue: bool) -> Vec<
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         },
     ];
 
@@ -238,6 +244,7 @@ pub fn generate_realistic_command_candidates(count: usize, rescue: bool) -> Vec<
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         });
     }
 
@@ -275,6 +282,7 @@ pub fn generate_prefixed_candidates(prefix: &str, count: usize) -> Vec<Candidate
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         });
     }
     candidates
@@ -329,6 +337,7 @@ pub fn generate_cjk_candidates(count: usize) -> Vec<Candidate> {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         });
     }
     candidates
@@ -351,6 +360,7 @@ pub fn generate_no_description_candidates(count: usize) -> Vec<Candidate> {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         });
     }
     candidates
@@ -379,6 +389,7 @@ pub fn generate_long_description_candidates(count: usize) -> Vec<Candidate> {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         });
     }
     candidates

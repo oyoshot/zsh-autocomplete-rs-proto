@@ -194,6 +194,7 @@ mod tests {
                 insert_text: None,
                 cursor_offset: None,
                 source_group: Default::default(),
+                ..Candidate::default()
             })
             .collect();
         App::new_with_term_size(

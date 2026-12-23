@@ -137,6 +137,7 @@ fn bench_layout_candidate(c: &mut Criterion) {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         };
         group.bench_with_input(
             BenchmarkId::from_parameter("ascii_with_desc"),
@@ -156,6 +157,7 @@ fn bench_layout_candidate(c: &mut Criterion) {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         };
         group.bench_with_input(
             BenchmarkId::from_parameter("ascii_no_desc"),
@@ -175,6 +177,7 @@ fn bench_layout_candidate(c: &mut Criterion) {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         };
         group.bench_with_input(
             BenchmarkId::from_parameter("cjk_with_desc"),
@@ -194,6 +197,7 @@ fn bench_layout_candidate(c: &mut Criterion) {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         };
         group.bench_with_input(
             BenchmarkId::from_parameter("cjk_no_desc"),
@@ -213,6 +217,7 @@ fn bench_layout_candidate(c: &mut Criterion) {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         };
         group.bench_with_input(
             BenchmarkId::from_parameter("mixed_with_desc"),
@@ -234,6 +239,7 @@ fn bench_layout_candidate(c: &mut Criterion) {
             insert_text: None,
             cursor_offset: None,
             source_group: Default::default(),
+            ..Candidate::default()
         };
         group.bench_with_input(
             BenchmarkId::from_parameter("long_desc_truncation"),

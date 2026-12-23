@@ -4458,6 +4458,7 @@ mod tests {
                 cursor_offset: None,
                 literal_path: None,
                 source_group: Default::default(),
+                extras: None,
             }],
             "g".to_string(),
             5,
