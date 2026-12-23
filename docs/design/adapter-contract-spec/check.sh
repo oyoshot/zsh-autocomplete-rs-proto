@@ -62,5 +62,10 @@ Asking AsksBorrowedSkipped AtRest
 Asking AsksBorrowedSkippedInsertions holds
 Asking AsksGrows AtRest
 Asking AsksResized AtRest
+StagedDialogue DialogueSafe holds
+StagedDialogue DialogueUninterruptible holds
+StagedDialogue DialogueNoSeqGuard Safe
+StagedDialogue DialogueNoPostSnapshot Safe
+StagedDialogue DialogueNoDirStamp Safe
 CONFIGS
 exit $status
