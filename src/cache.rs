@@ -1,11 +1,12 @@
 //! Pre-parsed `Arc<[Candidate]>` candidate cache with explicit `ReuseScope`,
-//! byte quotas, and composite `(session_id, context_key)` isolation.
+//! byte quotas, O(1) LRU tracking, and composite `(session_id, context_key)` isolation.
 //!
 //! Legacy Zsh text-protocol requests currently pass an empty `session_id` and
 //! `session_epoch = 0` (relying on the per-PID `context_key` emitted by the
 //! adapter), while multi-session dialogue callers supply explicit session IDs
 //! and epochs.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -100,6 +101,153 @@ pub fn estimate_payload_bytes(candidates: &[Candidate], filesystem: &[Candidate]
 }
 
 #[derive(Debug)]
+struct LruNode<T> {
+    value: T,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Index-backed doubly-linked list for O(1) LRU promotion, removal, and oldest eviction.
+#[derive(Debug)]
+struct LruSlab<T> {
+    slots: Vec<Option<LruNode<T>>>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    len: usize,
+}
+
+impl<T> Default for LruSlab<T> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            head: None,
+            tail: None,
+            len: 0,
+        }
+    }
+}
+
+impl<T> LruSlab<T> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn head(&self) -> Option<usize> {
+        self.head
+    }
+
+    fn get(&self, slot: usize) -> Option<&T> {
+        self.slots.get(slot)?.as_ref().map(|n| &n.value)
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = {
+            let Some(node) = self.slots[slot].as_mut() else {
+                return;
+            };
+            (node.prev.take(), node.next.take())
+        };
+        match prev {
+            Some(p) => {
+                if let Some(p_node) = self.slots[p].as_mut() {
+                    p_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(n_node) = self.slots[n].as_mut() {
+                    n_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn link_tail(&mut self, slot: usize) {
+        if let Some(old_tail) = self.tail {
+            if let Some(tail_node) = self.slots[old_tail].as_mut() {
+                tail_node.next = Some(slot);
+            }
+            if let Some(node) = self.slots[slot].as_mut() {
+                node.prev = Some(old_tail);
+                node.next = None;
+            }
+            self.tail = Some(slot);
+        } else {
+            self.head = Some(slot);
+            self.tail = Some(slot);
+        }
+    }
+
+    fn push_back(&mut self, value: T) -> usize {
+        let node = LruNode {
+            value,
+            prev: None,
+            next: None,
+        };
+        let slot = if let Some(reused) = self.free_slots.pop() {
+            self.slots[reused] = Some(node);
+            reused
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(node));
+            idx
+        };
+        self.link_tail(slot);
+        self.len += 1;
+        slot
+    }
+
+    fn touch(&mut self, slot: usize) {
+        if self.tail == Some(slot) {
+            return;
+        }
+        self.unlink(slot);
+        self.link_tail(slot);
+    }
+
+    fn remove(&mut self, slot: usize) -> Option<T> {
+        self.unlink(slot);
+        let node = self.slots[slot].take()?;
+        self.free_slots.push(slot);
+        self.len = self.len.saturating_sub(1);
+        Some(node.value)
+    }
+
+    fn iter_slots(&self) -> LruSlotIter<'_, T> {
+        LruSlotIter {
+            slab: self,
+            cur: self.head,
+        }
+    }
+}
+
+struct LruSlotIter<'a, T> {
+    slab: &'a LruSlab<T>,
+    cur: Option<usize>,
+}
+
+impl<'a, T> Iterator for LruSlotIter<'a, T> {
+    type Item = (usize, &'a T);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let slot = self.cur?;
+        let node = self.slab.slots[slot].as_ref()?;
+        self.cur = node.next;
+        Some((slot, &node.value))
+    }
+}
+
+#[derive(Debug)]
 pub struct CacheStoreEntry {
     pub session_id: String,
     pub session_epoch: u64,
@@ -121,8 +269,8 @@ pub struct CandidateCacheHit {
 
 #[derive(Clone, Debug)]
 pub struct CandidateCacheEntry {
-    context_key: String,
-    pub session_id: String,
+    context_key: Arc<str>,
+    pub session_id: Arc<str>,
     pub session_epoch: u64,
     pub source_prefix: String,
     pub candidates: Arc<[Candidate]>,
@@ -148,14 +296,11 @@ impl CandidateCacheEntry {
     }
 }
 
-/// Bounded, session-isolated LRU cache storing pre-parsed `Arc<[Candidate]>`.
-///
-/// Entries are ordered oldest-first (LRU at index 0, MRU at the back). With
-/// small default bounds (32 entries), a single `Vec` avoids key duplication,
-/// lookup allocations, and map/order drift.
+/// Bounded, session-isolated O(1) LRU cache storing pre-parsed `Arc<[Candidate]>`.
 #[derive(Debug)]
 pub struct CandidateCache {
-    entries: Vec<CandidateCacheEntry>,
+    by_session: HashMap<Arc<str>, HashMap<Arc<str>, usize>>,
+    lru: LruSlab<CandidateCacheEntry>,
     max_entries: usize,
     max_entries_per_session: usize,
     max_total_bytes: usize,
@@ -175,7 +320,8 @@ impl Default for CandidateCache {
 impl CandidateCache {
     pub fn new(max_entries: usize, max_entries_per_session: usize, max_total_bytes: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            by_session: HashMap::new(),
+            lru: LruSlab::default(),
             max_entries: max_entries.max(1),
             max_entries_per_session: max_entries_per_session.max(1),
             max_total_bytes: max_total_bytes.max(1),
@@ -185,72 +331,69 @@ impl CandidateCache {
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.lru.len()
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.lru.is_empty()
     }
 
     #[cfg(test)]
     pub fn contains_key(&self, session_id: &str, context_key: &str) -> bool {
-        self.find_index(session_id, context_key).is_some()
+        self.find_slot(session_id, context_key).is_some()
     }
 
     #[cfg(test)]
     pub fn get_raw(&self, session_id: &str, context_key: &str) -> Option<&CandidateCacheEntry> {
-        let idx = self.find_index(session_id, context_key)?;
-        self.entries.get(idx)
+        let slot = self.find_slot(session_id, context_key)?;
+        self.lru.get(slot)
     }
 
     #[cfg(test)]
     pub fn order_keys(&self) -> Vec<&str> {
-        self.entries
-            .iter()
-            .map(|e| e.context_key.as_str())
+        self.lru
+            .iter_slots()
+            .map(|(_, e)| e.context_key.as_ref())
             .collect()
     }
 
-    fn find_index(&self, session_id: &str, context_key: &str) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|e| e.session_id == session_id && e.context_key == context_key)
+    fn find_slot(&self, session_id: &str, context_key: &str) -> Option<usize> {
+        self.by_session.get(session_id)?.get(context_key).copied()
     }
 
-    fn remove_at(&mut self, idx: usize) {
-        let removed = self.entries.remove(idx);
+    fn remove_slot(&mut self, slot: usize) {
+        let Some(removed) = self.lru.remove(slot) else {
+            return;
+        };
         self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
-    }
-
-    fn promote(&mut self, idx: usize) {
-        self.entries[idx..].rotate_left(1);
+        if let Some(bucket) = self.by_session.get_mut(removed.session_id.as_ref()) {
+            bucket.remove(removed.context_key.as_ref());
+            if bucket.is_empty() {
+                self.by_session.remove(removed.session_id.as_ref());
+            }
+        }
     }
 
     pub fn remove(&mut self, session_id: &str, context_key: &str) {
-        if let Some(idx) = self.find_index(session_id, context_key) {
-            self.remove_at(idx);
+        if let Some(slot) = self.find_slot(session_id, context_key) {
+            self.remove_slot(slot);
         }
     }
 
     pub fn invalidate_session(&mut self, session_id: &str) {
-        let mut removed_bytes = 0usize;
-        self.entries.retain(|e| {
-            if e.session_id == session_id {
-                removed_bytes = removed_bytes.saturating_add(e.retained_bytes);
-                false
-            } else {
-                true
+        let Some(bucket) = self.by_session.remove(session_id) else {
+            return;
+        };
+        for slot in bucket.into_values() {
+            if let Some(removed) = self.lru.remove(slot) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
             }
-        });
-        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        }
     }
 
     fn session_entry_count(&self, session_id: &str) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.session_id == session_id)
-            .count()
+        self.by_session.get(session_id).map_or(0, HashMap::len)
     }
 
     pub fn store(&mut self, context_key: &str, input: CacheStoreEntry) -> usize {
@@ -285,41 +428,48 @@ impl CandidateCache {
         }
         self.remove(&input.session_id, context_key);
 
-        let session_limit = self.entries.len();
-        for _ in 0..session_limit {
-            if self.session_entry_count(&input.session_id) < self.max_entries_per_session {
-                break;
+        let session_count = self.session_entry_count(&input.session_id);
+        if session_count >= self.max_entries_per_session {
+            let to_evict = session_count - self.max_entries_per_session + 1;
+            let doomed: Vec<usize> = self
+                .lru
+                .iter_slots()
+                .filter(|(_, e)| e.session_id.as_ref() == input.session_id.as_str())
+                .take(to_evict)
+                .map(|(slot, _)| slot)
+                .collect();
+            for slot in doomed {
+                self.remove_slot(slot);
             }
-            let Some(oldest_idx) = self
-                .entries
-                .iter()
-                .position(|e| e.session_id == input.session_id)
-            else {
-                break;
-            };
-            self.remove_at(oldest_idx);
         }
 
-        let eviction_limit = self.entries.len();
+        let eviction_limit = self.lru.len();
         for _ in 0..eviction_limit {
-            if self.entries.len() < self.max_entries
+            if self.lru.len() < self.max_entries
                 && self.total_bytes.saturating_add(retained_bytes) <= self.max_total_bytes
             {
                 break;
             }
-            debug!(
-                evicted_key = self.entries[0].context_key.as_str(),
-                total_bytes = self.total_bytes,
-                retained_bytes,
-                max_total_bytes = self.max_total_bytes,
-                "evicting oldest candidate cache entry"
-            );
-            self.remove_at(0);
+            let Some(oldest) = self.lru.head() else {
+                break;
+            };
+            if let Some(evicted) = self.lru.get(oldest) {
+                debug!(
+                    evicted_key = evicted.context_key.as_ref(),
+                    total_bytes = self.total_bytes,
+                    retained_bytes,
+                    max_total_bytes = self.max_total_bytes,
+                    "evicting oldest candidate cache entry"
+                );
+            }
+            self.remove_slot(oldest);
         }
 
+        let key_arc: Arc<str> = Arc::from(context_key);
+        let session_arc: Arc<str> = Arc::from(input.session_id.as_str());
         let entry = CandidateCacheEntry {
-            context_key: context_key.to_string(),
-            session_id: input.session_id,
+            context_key: Arc::clone(&key_arc),
+            session_id: Arc::clone(&session_arc),
             session_epoch: input.session_epoch,
             source_prefix: input.source_prefix,
             candidates: input.candidates,
@@ -329,8 +479,12 @@ impl CandidateCache {
             payload_bytes,
             retained_bytes,
         };
+        let slot = self.lru.push_back(entry);
         self.total_bytes = self.total_bytes.saturating_add(retained_bytes);
-        self.entries.push(entry);
+        self.by_session
+            .entry(session_arc)
+            .or_default()
+            .insert(key_arc, slot);
     }
 
     /// Look up a cached entry with full soundness verification:
@@ -342,28 +496,36 @@ impl CandidateCache {
         current_prefix: &str,
         session_epoch: u64,
     ) -> Option<CandidateCacheHit> {
-        let idx = self.find_index(session_id, context_key)?;
-        if self.entries[idx].session_epoch != session_epoch {
-            self.remove_at(idx);
+        let slot = self.find_slot(session_id, context_key)?;
+        let (epoch_matches, reuse_check, hit) = {
+            let entry = self.lru.get(slot)?;
+            if entry.session_epoch != session_epoch {
+                (false, ReuseCheck::Denied, None)
+            } else {
+                let check = entry
+                    .reuse_scope
+                    .check_reuse(&entry.source_prefix, current_prefix);
+                let hit = (check == ReuseCheck::Permitted).then(|| CandidateCacheHit {
+                    candidates: Arc::clone(&entry.candidates),
+                    filesystem: Arc::clone(&entry.filesystem),
+                    reuse_hash: entry.reuse_hash,
+                    payload_bytes: entry.payload_bytes,
+                });
+                (true, check, hit)
+            }
+        };
+        if !epoch_matches {
+            self.remove_slot(slot);
             return None;
         }
-        match self.entries[idx]
-            .reuse_scope
-            .check_reuse(&self.entries[idx].source_prefix, current_prefix)
-        {
+        match reuse_check {
             ReuseCheck::Permitted => {
-                let hit = CandidateCacheHit {
-                    candidates: Arc::clone(&self.entries[idx].candidates),
-                    filesystem: Arc::clone(&self.entries[idx].filesystem),
-                    reuse_hash: self.entries[idx].reuse_hash,
-                    payload_bytes: self.entries[idx].payload_bytes,
-                };
-                self.promote(idx);
-                Some(hit)
+                self.lru.touch(slot);
+                hit
             }
             ReuseCheck::Denied => None,
             ReuseCheck::StaleEvict => {
-                self.remove_at(idx);
+                self.remove_slot(slot);
                 None
             }
         }
@@ -378,10 +540,12 @@ impl CandidateCache {
         current_prefix: &str,
         session_epoch: u64,
     ) -> Vec<Candidate> {
-        let Some(idx) = self.find_index(session_id, context_key) else {
+        let Some(slot) = self.find_slot(session_id, context_key) else {
             return Vec::new();
         };
-        let entry = &self.entries[idx];
+        let Some(entry) = self.lru.get(slot) else {
+            return Vec::new();
+        };
         if entry.session_epoch != session_epoch || !entry.reuse_scope.is_externally_fresh() {
             return Vec::new();
         }
@@ -398,7 +562,7 @@ pub struct ActivePopupHit {
 
 #[derive(Clone, Debug)]
 struct ActivePopupEntry {
-    popup_key: String,
+    popup_key: Arc<str>,
     prefix: String,
     candidates: Arc<[Candidate]>,
     filesystem: Arc<[Candidate]>,
@@ -407,7 +571,8 @@ struct ActivePopupEntry {
 
 #[derive(Debug)]
 pub struct ActivePopupCache {
-    entries: Vec<ActivePopupEntry>,
+    index: HashMap<Arc<str>, usize>,
+    lru: LruSlab<ActivePopupEntry>,
     max_entries: usize,
     max_total_bytes: usize,
     total_bytes: usize,
@@ -422,50 +587,51 @@ impl Default for ActivePopupCache {
 impl ActivePopupCache {
     pub fn new(max_entries: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            index: HashMap::new(),
+            lru: LruSlab::default(),
             max_entries: max_entries.max(1),
             max_total_bytes: DEFAULT_CACHE_MAX_TOTAL_BYTES,
             total_bytes: 0,
         }
     }
 
-    fn find_index(&self, popup_key: &str) -> Option<usize> {
-        self.entries.iter().position(|e| e.popup_key == popup_key)
-    }
-
-    fn remove_at(&mut self, idx: usize) {
-        let removed = self.entries.remove(idx);
-        self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
-    }
-
-    fn promote(&mut self, idx: usize) {
-        self.entries[idx..].rotate_left(1);
+    fn remove_slot(&mut self, slot: usize) {
+        if let Some(removed) = self.lru.remove(slot) {
+            self.index.remove(removed.popup_key.as_ref());
+            self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
+        }
     }
 
     pub fn remove(&mut self, popup_key: &str) {
-        if let Some(idx) = self.find_index(popup_key) {
-            self.remove_at(idx);
+        if let Some(&slot) = self.index.get(popup_key) {
+            self.remove_slot(slot);
         }
     }
 
     #[cfg(test)]
     pub fn contains_key(&self, popup_key: &str) -> bool {
-        self.find_index(popup_key).is_some()
+        self.index.contains_key(popup_key)
     }
 
     #[cfg(test)]
     pub fn order_keys(&self) -> Vec<&str> {
-        self.entries.iter().map(|e| e.popup_key.as_str()).collect()
+        self.lru
+            .iter_slots()
+            .map(|(_, e)| e.popup_key.as_ref())
+            .collect()
     }
 
     pub fn get(&mut self, popup_key: &str) -> Option<ActivePopupHit> {
-        let idx = self.find_index(popup_key)?;
-        let hit = ActivePopupHit {
-            prefix: self.entries[idx].prefix.clone(),
-            candidates: Arc::clone(&self.entries[idx].candidates),
-            filesystem: Arc::clone(&self.entries[idx].filesystem),
+        let slot = *self.index.get(popup_key)?;
+        let hit = {
+            let entry = self.lru.get(slot)?;
+            ActivePopupHit {
+                prefix: entry.prefix.clone(),
+                candidates: Arc::clone(&entry.candidates),
+                filesystem: Arc::clone(&entry.filesystem),
+            }
         };
-        self.promote(idx);
+        self.lru.touch(slot);
         Some(hit)
     }
 
@@ -502,31 +668,38 @@ impl ActivePopupCache {
             return;
         }
         self.remove(popup_key);
-        let eviction_limit = self.entries.len();
+        let eviction_limit = self.lru.len();
         for _ in 0..eviction_limit {
-            if self.entries.len() < self.max_entries
+            if self.lru.len() < self.max_entries
                 && self.total_bytes.saturating_add(retained_bytes) <= self.max_total_bytes
             {
                 break;
             }
-            debug!(
-                evicted_key = self.entries[0].popup_key.as_str(),
-                total_bytes = self.total_bytes,
-                retained_bytes,
-                max_total_bytes = self.max_total_bytes,
-                "evicting oldest active popup entry"
-            );
-            self.remove_at(0);
+            let Some(oldest) = self.lru.head() else {
+                break;
+            };
+            if let Some(evicted) = self.lru.get(oldest) {
+                debug!(
+                    evicted_key = evicted.popup_key.as_ref(),
+                    total_bytes = self.total_bytes,
+                    retained_bytes,
+                    max_total_bytes = self.max_total_bytes,
+                    "evicting oldest active popup entry"
+                );
+            }
+            self.remove_slot(oldest);
         }
+        let key_arc: Arc<str> = Arc::from(popup_key);
         let entry = ActivePopupEntry {
-            popup_key: popup_key.to_string(),
+            popup_key: Arc::clone(&key_arc),
             prefix,
             candidates,
             filesystem,
             retained_bytes,
         };
+        let slot = self.lru.push_back(entry);
         self.total_bytes = self.total_bytes.saturating_add(retained_bytes);
-        self.entries.push(entry);
+        self.index.insert(key_arc, slot);
     }
 }
 
@@ -632,7 +805,6 @@ mod tests {
         let mut cache = CandidateCache::default();
         let cands: Arc<[Candidate]> = Arc::from(vec![cand("alpha")]);
 
-        // Storing ReuseScope::Never into an empty cache inserts nothing.
         cache.store(
             "ctx1",
             CacheStoreEntry {
@@ -648,7 +820,6 @@ mod tests {
         assert!(cache.is_empty());
         assert_eq!(cache.total_bytes, 0);
 
-        // Storing ReuseScope::Never for an existing key removes it and frees bytes.
         store_exact(
             &mut cache,
             "ctx1",
@@ -698,12 +869,10 @@ mod tests {
         );
 
         assert!(cache.lookup("fs1", "sessA", "README", 1).is_some());
-        // Overshoot rescue only rescues native candidates, not filesystem snapshots.
         let rescued = cache.overshoot_rescue("fs1", "sessA", "README.mdx", 1);
         assert_eq!(rescued.len(), 1);
         assert_eq!(rescued[0].text, "README.md");
 
-        // Missing key and identical prefix return empty rescue sets.
         assert!(
             cache
                 .overshoot_rescue("missing", "sessA", "README.mdx", 1)
@@ -770,6 +939,9 @@ mod tests {
 
         assert!(cache.lookup("b1", "sessB", "x", 1).is_some());
         assert_eq!(cache.len(), 3);
+        assert_eq!(cache.order_keys(), ["a2", "a3", "b1"]);
+        // Slot pool stays bounded by max_entries due to free-slot reuse.
+        assert!(cache.lru.slots.len() <= 4);
     }
 
     #[test]
@@ -809,7 +981,6 @@ mod tests {
             + sess.capacity()
             + key.len();
 
-        // Exact fit at max_total_bytes succeeds; 1 byte over rejects and evicts existing key.
         let mut tight = CandidateCache::new(4, 4, exact_entry_bytes);
         store_exact(
             &mut tight,
@@ -846,7 +1017,6 @@ mod tests {
         assert!(too_small.is_empty());
         assert_eq!(too_small.total_bytes, 0);
 
-        // Byte-budget eviction keeps two exact entries and evicts oldest on the third.
         let mut two_cap = CandidateCache::new(4, 4, exact_entry_bytes * 2);
         store_exact(
             &mut two_cap,
@@ -869,11 +1039,9 @@ mod tests {
         assert_eq!(two_cap.len(), 2);
         assert_eq!(two_cap.total_bytes, exact_entry_bytes * 2);
 
-        // Non-MRU lookup promotes key1 above key2.
         assert!(two_cap.lookup("key1", &sess, &prefix, 1).is_some());
         assert_eq!(two_cap.order_keys(), ["key2", "key1"]);
 
-        // Storing a third entry evicts key2 (now oldest) to stay within byte cap.
         store_exact(
             &mut two_cap,
             "key3",
@@ -887,7 +1055,6 @@ mod tests {
         assert!(two_cap.contains_key(&sess, "key1"));
         assert!(two_cap.contains_key(&sess, "key3"));
 
-        // Multi-entry byte eviction: storing one larger entry evicts two smaller entries.
         let small: Arc<[Candidate]> = Arc::from(vec![cand("s")]);
         let large: Arc<[Candidate]> = Arc::from(vec![cand("l1"), cand("l2"), cand("l3")]);
         let large_bytes =
@@ -924,7 +1091,26 @@ mod tests {
         assert_eq!(multi.len(), 1);
         assert!(multi.contains_key(&sess, "big1"));
 
-        // max_entries cap strictly enforces entries.len() <= max_entries.
+        // Middle-node promotion and removal in O(1) LRU slab.
+        let mut mid = CandidateCache::new(4, 4, usize::MAX);
+        for k in ["m1", "m2", "m3"] {
+            store_exact(
+                &mut mid,
+                k,
+                &sess,
+                &prefix,
+                cands.clone(),
+                Arc::default(),
+                None,
+            );
+        }
+        assert!(mid.lookup("m2", &sess, &prefix, 1).is_some());
+        assert_eq!(mid.order_keys(), ["m1", "m3", "m2"]);
+        mid.remove(&sess, "m3");
+        assert_eq!(mid.order_keys(), ["m1", "m2"]);
+        mid.remove(&sess, "m2");
+        assert_eq!(mid.order_keys(), ["m1"]);
+
         let mut cap_cand = CandidateCache::new(2, 4, usize::MAX);
         for (k, s) in [("k1", "s1"), ("k2", "s2"), ("k3", "s3")] {
             cap_cand.store(
@@ -943,7 +1129,6 @@ mod tests {
         assert_eq!(cap_cand.len(), 2);
         assert!(!cap_cand.contains_key("s1", "k1"));
 
-        // Zero constructor bounds clamp to 1.
         let mut clamped = CandidateCache::new(0, 0, 0);
         assert_eq!(clamped.max_entries, 1);
         assert_eq!(clamped.max_entries_per_session, 1);
@@ -959,7 +1144,6 @@ mod tests {
         );
         assert!(clamped.is_empty());
 
-        // overshoot_rescue succeeds for matching session+epoch and rejects wrong session/epoch.
         assert_eq!(
             two_cap.overshoot_rescue("key1", &sess, "alphax", 1).len(),
             1
@@ -975,7 +1159,6 @@ mod tests {
                 .is_empty()
         );
 
-        // invalidate_session removes only target session's entries.
         two_cap.invalidate_session(&sess);
         assert!(two_cap.is_empty());
         assert_eq!(two_cap.total_bytes, 0);
@@ -983,7 +1166,6 @@ mod tests {
 
     #[test]
     fn default_byte_budget_retains_realistic_one_mib_tsv_payload() {
-        // ~1 MiB of short 12-byte unique TSV rows (~87k candidates).
         let mut tsv = String::with_capacity(1_048_576);
         let mut i = 0u32;
         while tsv.len() + 12 <= crate::daemon::MAX_CANDIDATE_BYTES {
@@ -1025,9 +1207,9 @@ mod tests {
         let entry_bytes =
             estimate_payload_bytes(&cands, &fs_cands) + prefix.capacity() + "pop1".len();
 
-        // Exact fit at max_total_bytes succeeds.
         let mut exact = ActivePopupCache {
-            entries: Vec::new(),
+            index: HashMap::new(),
+            lru: LruSlab::default(),
             max_entries: 4,
             max_total_bytes: entry_bytes,
             total_bytes: 0,
@@ -1037,7 +1219,8 @@ mod tests {
         assert_eq!(exact.total_bytes, entry_bytes);
 
         let mut cache = ActivePopupCache {
-            entries: Vec::new(),
+            index: HashMap::new(),
+            lru: LruSlab::default(),
             max_entries: 4,
             max_total_bytes: entry_bytes * 2,
             total_bytes: 0,
@@ -1047,12 +1230,10 @@ mod tests {
         assert_eq!(cache.order_keys(), ["pop1", "pop2"]);
         assert_eq!(cache.total_bytes, entry_bytes * 2);
 
-        // Overwriting an existing key keeps total_bytes accurate and moves it to MRU.
         cache.store("pop1", prefix.clone(), cands.clone(), fs_cands.clone());
         assert_eq!(cache.order_keys(), ["pop2", "pop1"]);
         assert_eq!(cache.total_bytes, entry_bytes * 2);
 
-        // MRU get preserves order; non-MRU get promotes pop2 above pop1.
         assert!(cache.get("pop1").is_some());
         assert_eq!(cache.order_keys(), ["pop2", "pop1"]);
         assert!(cache.get("pop2").is_some());
@@ -1064,9 +1245,9 @@ mod tests {
         assert!(cache.contains_key("pop3"));
         assert_eq!(cache.total_bytes, entry_bytes * 2);
 
-        // Oversized single entry (1 byte over budget) rejects and removes existing key.
         let mut tiny = ActivePopupCache {
-            entries: Vec::new(),
+            index: HashMap::new(),
+            lru: LruSlab::default(),
             max_entries: 4,
             max_total_bytes: entry_bytes - 1,
             total_bytes: 0,
@@ -1082,32 +1263,30 @@ mod tests {
         assert!(!tiny.contains_key("pop1"));
         assert_eq!(tiny.total_bytes, 0);
 
-        // Multi-entry eviction: one larger entry evicts two smaller entries.
         let small: Arc<[Candidate]> = Arc::from(vec![cand("s")]);
         let large: Arc<[Candidate]> = Arc::from(vec![cand("l1"), cand("l2"), cand("l3")]);
         let large_bytes = estimate_payload_bytes(&large, &[]) + prefix.capacity() + 4;
         let mut multi = ActivePopupCache {
-            entries: Vec::new(),
+            index: HashMap::new(),
+            lru: LruSlab::default(),
             max_entries: 4,
             max_total_bytes: large_bytes,
             total_bytes: 0,
         };
         multi.store("sm01", prefix.clone(), small.clone(), Arc::default());
         multi.store("sm02", prefix.clone(), small, Arc::default());
-        assert_eq!(multi.entries.len(), 2);
+        assert_eq!(multi.lru.len(), 2);
         multi.store("big1", prefix.clone(), large, Arc::default());
-        assert_eq!(multi.entries.len(), 1);
+        assert_eq!(multi.lru.len(), 1);
         assert!(multi.contains_key("big1"));
 
-        // max_entries cap strictly enforces entries.len() <= max_entries.
         let mut cap_popup = ActivePopupCache::new(2);
         cap_popup.store("pop1", prefix.clone(), cands.clone(), fs_cands.clone());
         cap_popup.store("pop2", prefix.clone(), cands.clone(), fs_cands.clone());
         cap_popup.store("pop3", prefix, cands, fs_cands);
-        assert_eq!(cap_popup.entries.len(), 2);
+        assert_eq!(cap_popup.lru.len(), 2);
         assert!(!cap_popup.contains_key("pop1"));
 
-        // Zero max_entries clamps to 1.
         let clamped = ActivePopupCache::new(0);
         assert_eq!(clamped.max_entries, 1);
     }
