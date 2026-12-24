@@ -2,7 +2,7 @@
 //! Shell syntax and display spelling remain adapter-supplied facts.
 use crate::candidate::{Candidate, LiteralPath};
 use crate::domain::{ContextSupport, LexicalFacts, QuoteState, TokenTopology};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf, is_separator};
 use std::sync::Arc;
 #[cfg(not(unix))]
@@ -31,6 +31,8 @@ pub struct FilesystemOptions {
 
 const MAX_SNAPSHOT_BYTES: usize = 1_048_576;
 const MAX_SCANNED_ENTRIES: usize = 65_536;
+const MAX_RESOLVED_DIRS: usize = 64;
+const MAX_PARENT_DIR_OPENS: usize = 128;
 const DEFAULT_LISTING_CACHE_MAX_DIRS: usize = 32;
 const DEFAULT_LISTING_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -39,440 +41,6 @@ pub enum CollectionError {
     LimitExceeded,
     ReadDirectory(io::Error),
     Cancelled,
-}
-
-/// Best-effort filesystem metadata stamp used to validate whether a cached
-/// directory listing still reflects the on-disk directory. Compares device,
-/// inode, mtime, ctime, and byte length on Unix (mtime and length elsewhere);
-/// same-tick external edits that preserve those fields or path swaps undone
-/// between `capture` and `read_dir` are outside value comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DirStamp {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    mtime_sec: i64,
-    #[cfg(unix)]
-    mtime_nsec: i64,
-    #[cfg(unix)]
-    ctime_sec: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-    #[cfg(not(unix))]
-    modified: SystemTime,
-    len: u64,
-}
-
-impl DirStamp {
-    pub fn capture(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
-        if !meta.is_dir() {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Some(Self {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                mtime_sec: meta.mtime(),
-                mtime_nsec: meta.mtime_nsec(),
-                ctime_sec: meta.ctime(),
-                ctime_nsec: meta.ctime_nsec(),
-                len: meta.len(),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            Some(Self {
-                modified: meta.modified().ok()?,
-                len: meta.len(),
-            })
-        }
-    }
-
-    pub fn still_matches(&self, path: &Path) -> bool {
-        Self::capture(path).is_some_and(|current| current == *self)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntryKind {
-    Directory,
-    NonDirectory,
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirectoryEntry {
-    pub name: String,
-    pub kind: EntryKind,
-}
-
-impl DirectoryEntry {
-    fn is_directory(&self, abs_dir: &Path) -> bool {
-        match self.kind {
-            EntryKind::Directory => true,
-            EntryKind::NonDirectory => false,
-            EntryKind::Unknown => abs_dir.join(&self.name).is_dir(),
-        }
-    }
-}
-
-/// Complete, query-independent snapshot of one directory's UTF-8 entries.
-/// Filtering by basename prefix, hidden flag, case sensitivity, and display
-/// spelling is performed separately at query time.
-#[derive(Debug, Clone)]
-pub struct DirectoryListing {
-    pub directory: PathBuf,
-    pub stamp: Option<DirStamp>,
-    pub entries: Arc<[DirectoryEntry]>,
-    pub scanned_entries: usize,
-    pub retained_bytes: usize,
-}
-
-impl DirectoryListing {
-    /// Enumerate `directory` once into a query-independent listing.
-    /// Returns `Ok(None)` when the directory does not exist or is not a directory.
-    pub fn read_cancellable(
-        directory: &Path,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<Self>, CollectionError> {
-        Self::read_with_limits(directory, MAX_SCANNED_ENTRIES, is_cancelled, &|path| {
-            fs::read_dir(path)
-        })
-    }
-
-    fn read_with_limits<I: Iterator<Item = io::Result<fs::DirEntry>>>(
-        directory: &Path,
-        max_entries: usize,
-        is_cancelled: &dyn Fn() -> bool,
-        read_directory: &impl Fn(&Path) -> io::Result<I>,
-    ) -> Result<Option<Self>, CollectionError> {
-        if is_cancelled() {
-            return Err(CollectionError::Cancelled);
-        }
-        let stamp_before = DirStamp::capture(directory);
-        let Some(iter) = open_directory(read_directory, directory)? else {
-            return Ok(None);
-        };
-        let mut entries = Vec::new();
-        let mut scanned_entries = 0usize;
-        let mut retained_bytes = 0usize;
-        for entry in iter {
-            if scanned_entries.is_multiple_of(64) && is_cancelled() {
-                return Err(CollectionError::Cancelled);
-            }
-            scanned_entries = scanned_entries.saturating_add(1);
-            if scanned_entries > max_entries {
-                return Err(CollectionError::LimitExceeded);
-            }
-            let entry = entry.map_err(CollectionError::ReadDirectory)?;
-            let Ok(owned) = entry.file_name().into_string() else {
-                continue;
-            };
-            let kind = match entry.file_type() {
-                Ok(ft) if ft.is_dir() => EntryKind::Directory,
-                Ok(ft) if ft.is_symlink() => EntryKind::Unknown,
-                Ok(_) => EntryKind::NonDirectory,
-                Err(_) => EntryKind::Unknown,
-            };
-            retained_bytes =
-                retained_bytes.saturating_add(size_of::<DirectoryEntry>() + owned.capacity());
-            entries.push(DirectoryEntry { name: owned, kind });
-        }
-        if is_cancelled() {
-            return Err(CollectionError::Cancelled);
-        }
-        let stamp_after = DirStamp::capture(directory);
-        let stamp = match (stamp_before, stamp_after) {
-            (Some(a), Some(b)) if a == b => Some(b),
-            _ => None,
-        };
-        Ok(Some(Self {
-            directory: directory.to_path_buf(),
-            stamp,
-            entries: Arc::from(entries),
-            scanned_entries,
-            retained_bytes,
-        }))
-    }
-
-    pub fn is_fresh(&self) -> bool {
-        self.stamp
-            .is_some_and(|stamp| stamp.still_matches(&self.directory))
-    }
-}
-
-/// Bounded LRU cache of query-independent `DirectoryListing`s with `DirStamp`
-/// freshness validation so external filesystem changes invalidate cached listings.
-#[derive(Debug)]
-pub struct DirectoryListingCache {
-    entries: HashMap<PathBuf, DirectoryListing>,
-    order: Vec<PathBuf>,
-    max_dirs: usize,
-    max_bytes: usize,
-    total_bytes: usize,
-    #[cfg(test)]
-    read_dir_count: usize,
-}
-
-impl Default for DirectoryListingCache {
-    fn default() -> Self {
-        Self::new(
-            DEFAULT_LISTING_CACHE_MAX_DIRS,
-            DEFAULT_LISTING_CACHE_MAX_BYTES,
-        )
-    }
-}
-
-fn cache_entry_bytes(listing: &DirectoryListing) -> usize {
-    listing
-        .retained_bytes
-        .saturating_add(listing.directory.capacity().saturating_mul(3))
-}
-
-impl DirectoryListingCache {
-    pub fn new(max_dirs: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: Vec::new(),
-            max_dirs: max_dirs.max(1),
-            max_bytes: max_bytes.max(1),
-            total_bytes: 0,
-            #[cfg(test)]
-            read_dir_count: 0,
-        }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn has_fresh(&self, directory: &Path) -> bool {
-        self.entries
-            .get(directory)
-            .is_some_and(DirectoryListing::is_fresh)
-    }
-
-    #[cfg(test)]
-    pub fn read_dir_count(&self) -> usize {
-        self.read_dir_count
-    }
-
-    fn touch(&mut self, key: &Path) {
-        if self.order.last().is_some_and(|p| p == key) {
-            return;
-        }
-        if let Some(pos) = self.order.iter().position(|p| p == key) {
-            let existing = self.order.remove(pos);
-            self.order.push(existing);
-        }
-    }
-
-    fn remove_entry(&mut self, key: &Path) {
-        if let Some(removed) = self.entries.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(cache_entry_bytes(&removed));
-            self.order.retain(|p| p != key);
-        }
-    }
-
-    fn insert(&mut self, listing: DirectoryListing) {
-        let entry_bytes = cache_entry_bytes(&listing);
-        if listing.stamp.is_none() || entry_bytes > self.max_bytes {
-            self.remove_entry(&listing.directory);
-            return;
-        }
-        self.remove_entry(&listing.directory);
-        let eviction_limit = self.order.len();
-        for _ in 0..eviction_limit {
-            if self.entries.len() < self.max_dirs
-                && self.total_bytes.saturating_add(entry_bytes) <= self.max_bytes
-            {
-                break;
-            }
-            let Some(oldest) = self.order.first().cloned() else {
-                break;
-            };
-            self.remove_entry(&oldest);
-        }
-        let key = listing.directory.clone();
-        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-        self.entries.insert(key.clone(), listing);
-        self.order.push(key);
-    }
-
-    /// Return a fresh `DirectoryListing` for `directory`, enumerating from disk
-    /// only on cache miss or when `DirStamp` indicates the directory changed.
-    pub fn get_or_read(
-        &mut self,
-        directory: &Path,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<DirectoryListing>, CollectionError> {
-        self.get_or_read_with_limit(directory, MAX_SCANNED_ENTRIES, is_cancelled)
-    }
-
-    fn get_or_read_with_limit(
-        &mut self,
-        directory: &Path,
-        max_entries: usize,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<DirectoryListing>, CollectionError> {
-        if is_cancelled() {
-            return Err(CollectionError::Cancelled);
-        }
-        if let Some(existing) = self.entries.get(directory).cloned() {
-            if existing.is_fresh() {
-                if existing.scanned_entries > max_entries {
-                    return Err(CollectionError::LimitExceeded);
-                }
-                self.touch(directory);
-                return Ok(Some(existing));
-            }
-            self.remove_entry(directory);
-        }
-        #[cfg(test)]
-        {
-            self.read_dir_count += 1;
-        }
-        let Some(listing) =
-            DirectoryListing::read_with_limits(directory, max_entries, is_cancelled, &|path| {
-                fs::read_dir(path)
-            })?
-        else {
-            return Ok(None);
-        };
-        let result = listing.clone();
-        self.insert(listing);
-        Ok(Some(result))
-    }
-}
-
-/// Outcome of a cached filesystem collection. Carries `(directory, stamp)` only
-/// when a single directory was listed with `ignore_parent_case` disabled.
-#[derive(Debug, Default)]
-pub struct FilesystemCollection {
-    pub candidates: Vec<Candidate>,
-    pub listed_directory: Option<(PathBuf, Option<DirStamp>)>,
-}
-
-type ListingProvider<'a> =
-    &'a mut dyn FnMut(&Path, usize) -> Result<Option<DirectoryListing>, CollectionError>;
-
-struct CandidateCollector<'a> {
-    query: &'a FilesystemQuery,
-    basename: &'a str,
-    folded_prefix: Vec<char>,
-    budget: usize,
-    retained_bytes: usize,
-    shared_query: Option<Arc<str>>,
-    candidates: Vec<Candidate>,
-}
-
-impl<'a> CandidateCollector<'a> {
-    fn new(query: &'a FilesystemQuery, basename: &'a str, budget: usize, bind_query: bool) -> Self {
-        let folded_prefix = if query.options.ignore_case {
-            fold(basename).collect()
-        } else {
-            Vec::new()
-        };
-        let shared_query = (bind_query && !query.insertion_prefix.is_empty())
-            .then(|| Arc::from(query.insertion_prefix.as_str()));
-        Self {
-            query,
-            basename,
-            folded_prefix,
-            budget,
-            retained_bytes: 0,
-            shared_query,
-            candidates: Vec::new(),
-        }
-    }
-
-    fn push_entry(
-        &mut self,
-        directory: &Path,
-        display_directory: &str,
-        insertion_directory: &str,
-        name_text: &str,
-        is_directory: impl FnOnce() -> bool,
-    ) -> Result<(), CollectionError> {
-        if !self.query.options.include_hidden
-            && name_text.starts_with('.')
-            && !self.basename.starts_with('.')
-        {
-            return Ok(());
-        }
-        if !name_text.starts_with(self.basename)
-            && !(self.query.options.ignore_case && {
-                let mut folded_name = fold(name_text);
-                self.folded_prefix
-                    .iter()
-                    .all(|&c| folded_name.next() == Some(c))
-            })
-        {
-            return Ok(());
-        }
-        let is_directory = is_directory();
-        let path = directory.join(name_text);
-        let path = if self.query.options.absolute_insertion {
-            self.query.cwd.join(path)
-        } else {
-            path
-        };
-        let mut text = String::with_capacity(
-            insertion_directory.len() + name_text.len() + usize::from(is_directory),
-        );
-        text.push_str(display_directory);
-        push_display(&mut text, name_text);
-        if is_directory {
-            text.push(MAIN_SEPARATOR);
-        }
-        let path_bytes = path.capacity();
-        let extras = self.shared_query.as_ref().map(|q| {
-            Box::new(crate::candidate::CandidateExtras {
-                prematched_for_query: Some(Arc::clone(q)),
-                ..Default::default()
-            })
-        });
-        let extras_bytes = extras
-            .as_deref()
-            .map_or(0, crate::candidate::CandidateExtras::retained_bytes);
-        let candidate = Candidate {
-            text,
-            description: if is_directory { "directory" } else { "file" }.into(),
-            kind: if is_directory { "directory" } else { "file" }.into(),
-            insert_text: None,
-            cursor_offset: None,
-            literal_path: Some(LiteralPath {
-                path,
-                ignore_case: self.query.options.ignore_case,
-            }),
-            source_group: Default::default(),
-            extras,
-        };
-        self.retained_bytes = self.retained_bytes.saturating_add(
-            size_of::<Candidate>()
-                + candidate.text.capacity()
-                + candidate.description.capacity()
-                + candidate.kind.capacity()
-                + path_bytes
-                + extras_bytes,
-        );
-        if self.retained_bytes > self.budget {
-            return Err(CollectionError::LimitExceeded);
-        }
-        self.candidates.push(candidate);
-        Ok(())
-    }
-
-    fn finish(mut self) -> Vec<Candidate> {
-        self.candidates.sort_by(|a, b| a.text.cmp(&b.text));
-        self.candidates
-    }
 }
 
 impl FilesystemQuery {
@@ -558,17 +126,18 @@ impl FilesystemQuery {
                 if precomputed.as_ref().is_some_and(|(p, _)| p == abs_dir) {
                     let (_, res) = precomputed.take().expect("checked Some");
                     let Some(listing) = res? else {
-                        return Ok(None);
+                        return Ok(CacheLookup::NotFound);
                     };
                     if listing.scanned_entries > max_entries {
                         return Err(CollectionError::LimitExceeded);
                     }
-                    if listing.directory == abs_dir {
-                        cache.insert(listing.clone());
+                    let shared = Arc::new(listing);
+                    if shared.directory == abs_dir {
+                        cache.insert(Arc::clone(&shared));
                     }
-                    return Ok(Some(listing));
+                    return Ok(CacheLookup::Listing(shared));
                 }
-                cache.get_or_read_with_limit(abs_dir, max_entries, is_cancelled)
+                cache.lookup_or_read(abs_dir, max_entries, is_cancelled)
             },
         )
     }
@@ -592,143 +161,15 @@ impl FilesystemQuery {
     fn collect_with_provider(
         &self,
         budget: usize,
-        mut remaining_entries: usize,
+        remaining_entries: usize,
         is_cancelled: &dyn Fn() -> bool,
-        get_listing: ListingProvider<'_>,
+        lookup: LookupProvider<'_>,
     ) -> Result<FilesystemCollection, CollectionError> {
-        if is_cancelled() {
-            return Err(CollectionError::Cancelled);
-        }
-        if !self.is_valid_lookup() {
-            return Ok(FilesystemCollection::default());
-        }
-        let (typed_directory, basename) = split_prefix(&self.path_prefix);
-        let directory = Path::new(typed_directory);
-        let (insertion_directory, _) = split_prefix(&self.insertion_prefix);
-        let (exact_directory, resolved_directories) = if self.options.ignore_parent_case {
-            (
-                None,
-                self.resolve_directories_with(
-                    directory,
-                    budget,
-                    &mut remaining_entries,
-                    is_cancelled,
-                    get_listing,
-                )?,
-            )
-        } else {
-            (Some(directory), Vec::new())
+        let mut source = CachedSource {
+            is_cancelled,
+            lookup,
         };
-        let display_anchor = if self.options.ignore_parent_case {
-            let Some(anchor) = self.insertion_prefix.strip_suffix(&self.path_prefix) else {
-                return Ok(FilesystemCollection::default());
-            };
-            anchor
-        } else {
-            ""
-        };
-        let mut collector = CandidateCollector::new(self, basename, budget, true);
-        let mut listed_directory: Option<(PathBuf, Option<DirStamp>)> = None;
-        for directory in exact_directory
-            .into_iter()
-            .chain(resolved_directories.iter().map(PathBuf::as_path))
-        {
-            let corrected_display;
-            let insertion_directory = if self.options.ignore_parent_case {
-                let Some(spelling) = corrected_directory_spelling(typed_directory, directory)
-                else {
-                    continue;
-                };
-                corrected_display = format!("{display_anchor}{spelling}");
-                &corrected_display
-            } else {
-                insertion_directory
-            };
-            let abs_dir = self.cwd.join(directory);
-            let Some(listing) = get_listing(&abs_dir, remaining_entries)? else {
-                continue;
-            };
-            remaining_entries = remaining_entries
-                .checked_sub(listing.scanned_entries)
-                .ok_or(CollectionError::LimitExceeded)?;
-            if !self.options.ignore_parent_case {
-                listed_directory = Some((listing.directory.clone(), listing.stamp));
-            }
-            let mut display_directory = String::with_capacity(insertion_directory.len());
-            push_display(&mut display_directory, insertion_directory);
-            for (idx, entry) in listing.entries.iter().enumerate() {
-                if idx.is_multiple_of(64) && is_cancelled() {
-                    return Err(CollectionError::Cancelled);
-                }
-                collector.push_entry(
-                    directory,
-                    &display_directory,
-                    insertion_directory,
-                    &entry.name,
-                    || entry.is_directory(&abs_dir),
-                )?;
-            }
-        }
-        Ok(FilesystemCollection {
-            candidates: collector.finish(),
-            listed_directory,
-        })
-    }
-
-    fn resolve_directories_with(
-        &self,
-        directory: &Path,
-        budget: usize,
-        remaining_entries: &mut usize,
-        is_cancelled: &dyn Fn() -> bool,
-        get_listing: ListingProvider<'_>,
-    ) -> Result<Vec<PathBuf>, CollectionError> {
-        let mut directories = vec![PathBuf::new()];
-        for component in directory.components() {
-            let Component::Normal(name) = component else {
-                let mut remaining_bytes = budget;
-                for path in &mut directories {
-                    path.push(component.as_os_str());
-                    remaining_bytes = remaining_bytes
-                        .checked_sub(size_of::<PathBuf>() + path.capacity())
-                        .ok_or(CollectionError::LimitExceeded)?;
-                }
-                continue;
-            };
-            let Some(name) = name.to_str() else {
-                return Ok(Vec::new());
-            };
-            let folded: Vec<_> = fold(name).collect();
-            let mut matches = Vec::new();
-            let mut remaining_bytes = budget;
-            for path in directories {
-                let abs_path = self.cwd.join(&path);
-                let Some(listing) = get_listing(&abs_path, *remaining_entries)? else {
-                    continue;
-                };
-                *remaining_entries = remaining_entries
-                    .checked_sub(listing.scanned_entries)
-                    .ok_or(CollectionError::LimitExceeded)?;
-                for (idx, entry) in listing.entries.iter().enumerate() {
-                    if idx.is_multiple_of(64) && is_cancelled() {
-                        return Err(CollectionError::Cancelled);
-                    }
-                    if fold(&entry.name).eq(folded.iter().copied()) && entry.is_directory(&abs_path)
-                    {
-                        let next = path.join(&entry.name);
-                        remaining_bytes = remaining_bytes
-                            .checked_sub(size_of::<PathBuf>() + next.capacity())
-                            .ok_or(CollectionError::LimitExceeded)?;
-                        matches.push(next);
-                    }
-                }
-            }
-            if matches.is_empty() {
-                return Ok(matches);
-            }
-            directories = matches;
-        }
-        Ok(directories)
+        self.collect_core(budget, remaining_entries, true, &mut source)
     }
 
     fn collect_with_budget(
@@ -742,41 +183,56 @@ impl FilesystemQuery {
     fn collect_from<I: Iterator<Item = io::Result<fs::DirEntry>>>(
         &self,
         budget: usize,
-        mut remaining_entries: usize,
+        remaining_entries: usize,
         read_directory: &impl Fn(&Path) -> io::Result<I>,
     ) -> Result<Vec<Candidate>, CollectionError> {
-        if !self.is_valid_lookup() {
-            return Ok(Vec::new());
+        let mut source = StreamingSource { read_directory };
+        Ok(self
+            .collect_core(budget, remaining_entries, false, &mut source)?
+            .candidates)
+    }
+
+    fn collect_core(
+        &self,
+        budget: usize,
+        mut remaining_entries: usize,
+        bind_query: bool,
+        source: &mut impl DirSource,
+    ) -> Result<FilesystemCollection, CollectionError> {
+        if source.is_cancelled() {
+            return Err(CollectionError::Cancelled);
         }
+        if !self.is_valid_lookup() {
+            return Ok(FilesystemCollection::default());
+        }
+        let display_anchor = if self.options.ignore_parent_case {
+            let Some(anchor) = self.insertion_prefix.strip_suffix(&self.path_prefix) else {
+                return Ok(FilesystemCollection::default());
+            };
+            anchor
+        } else {
+            ""
+        };
         let (typed_directory, basename) = split_prefix(&self.path_prefix);
         let directory = Path::new(typed_directory);
         let (insertion_directory, _) = split_prefix(&self.insertion_prefix);
         let (exact_directory, resolved_directories) = if self.options.ignore_parent_case {
             (
                 None,
-                self.resolve_directories(
-                    directory,
-                    budget,
-                    &mut remaining_entries,
-                    read_directory,
-                )?,
+                self.resolve_directories_core(directory, budget, &mut remaining_entries, source)?,
             )
         } else {
             (Some(directory), Vec::new())
         };
-        let display_anchor = if self.options.ignore_parent_case {
-            let Some(anchor) = self.insertion_prefix.strip_suffix(&self.path_prefix) else {
-                return Ok(Vec::new());
-            };
-            anchor
-        } else {
-            ""
-        };
-        let mut collector = CandidateCollector::new(self, basename, budget, false);
+        let mut collector = CandidateCollector::new(self, basename, budget, bind_query);
+        let mut listed_directory: Option<(PathBuf, Option<DirStamp>)> = None;
         for directory in exact_directory
             .into_iter()
             .chain(resolved_directories.iter().map(PathBuf::as_path))
         {
+            if source.is_cancelled() {
+                return Err(CollectionError::Cancelled);
+            }
             let corrected_display;
             let insertion_directory = if self.options.ignore_parent_case {
                 let Some(spelling) = corrected_directory_spelling(typed_directory, directory)
@@ -788,32 +244,27 @@ impl FilesystemQuery {
             } else {
                 insertion_directory
             };
-            let Some(entries) = open_directory(read_directory, &self.cwd.join(directory))? else {
-                continue;
-            };
+            let abs_dir = self.cwd.join(directory);
             let mut display_directory = String::with_capacity(insertion_directory.len());
             push_display(&mut display_directory, insertion_directory);
-            for entry in entries {
-                remaining_entries = remaining_entries
-                    .checked_sub(1)
-                    .ok_or(CollectionError::LimitExceeded)?;
-                let entry = entry.map_err(CollectionError::ReadDirectory)?;
-                let name = entry.file_name();
-                let Some(name_text) = name.to_str() else {
-                    continue;
-                };
-                collector.push_entry(
-                    directory,
-                    &display_directory,
-                    insertion_directory,
-                    name_text,
-                    || is_directory(&entry),
-                )?;
+            if !self.options.ignore_parent_case {
+                collector.common_display_prefix_len = display_directory.len();
+            }
+            let visited =
+                source.visit_dir(&abs_dir, &mut remaining_entries, &mut |name, is_dir| {
+                    collector.push_entry(directory, &abs_dir, &display_directory, name, is_dir)
+                })?;
+            if !self.options.ignore_parent_case && visited.is_some() {
+                listed_directory = visited;
             }
         }
-        Ok(collector.finish())
+        Ok(FilesystemCollection {
+            candidates: collector.finish(),
+            listed_directory,
+        })
     }
 
+    #[cfg(test)]
     fn resolve_directories<I: Iterator<Item = io::Result<fs::DirEntry>>>(
         &self,
         directory: &Path,
@@ -821,16 +272,40 @@ impl FilesystemQuery {
         remaining_entries: &mut usize,
         read_directory: &impl Fn(&Path) -> io::Result<I>,
     ) -> Result<Vec<PathBuf>, CollectionError> {
+        let mut source = StreamingSource { read_directory };
+        self.resolve_directories_core(directory, budget, remaining_entries, &mut source)
+    }
+
+    fn resolve_directories_core(
+        &self,
+        directory: &Path,
+        budget: usize,
+        remaining_entries: &mut usize,
+        source: &mut impl DirSource,
+    ) -> Result<Vec<PathBuf>, CollectionError> {
         let mut directories = vec![PathBuf::new()];
+        let mut remaining_dir_opens = MAX_PARENT_DIR_OPENS;
         for component in directory.components() {
+            if source.is_cancelled() {
+                return Err(CollectionError::Cancelled);
+            }
             let Component::Normal(name) = component else {
                 let mut remaining_bytes = budget;
-                for path in &mut directories {
+                let mut seen = HashSet::with_capacity(directories.len());
+                let mut deduped = Vec::with_capacity(directories.len());
+                for mut path in directories {
+                    if source.is_cancelled() {
+                        return Err(CollectionError::Cancelled);
+                    }
                     path.push(component.as_os_str());
                     remaining_bytes = remaining_bytes
                         .checked_sub(size_of::<PathBuf>() + path.capacity())
                         .ok_or(CollectionError::LimitExceeded)?;
+                    if seen.insert(dir_identity(&self.cwd.join(&path))) {
+                        deduped.push(path);
+                    }
                 }
+                directories = deduped;
                 continue;
             };
             let Some(name) = name.to_str() else {
@@ -838,28 +313,34 @@ impl FilesystemQuery {
             };
             let folded: Vec<_> = fold(name).collect();
             let mut matches = Vec::new();
+            let mut seen = HashSet::new();
             let mut remaining_bytes = budget;
             for path in directories {
-                let Some(entries) = open_directory(read_directory, &self.cwd.join(&path))? else {
-                    continue;
-                };
-                for entry in entries {
-                    *remaining_entries = remaining_entries
-                        .checked_sub(1)
-                        .ok_or(CollectionError::LimitExceeded)?;
-                    let entry = entry.map_err(CollectionError::ReadDirectory)?;
-                    let entry_name = entry.file_name();
-                    let Some(entry_text) = entry_name.to_str() else {
-                        continue;
-                    };
-                    if fold(entry_text).eq(folded.iter().copied()) && is_directory(&entry) {
-                        let next = path.join(entry_text);
-                        remaining_bytes = remaining_bytes
-                            .checked_sub(size_of::<PathBuf>() + next.capacity())
-                            .ok_or(CollectionError::LimitExceeded)?;
-                        matches.push(next);
-                    }
+                if source.is_cancelled() {
+                    return Err(CollectionError::Cancelled);
                 }
+                remaining_dir_opens = remaining_dir_opens
+                    .checked_sub(1)
+                    .ok_or(CollectionError::LimitExceeded)?;
+                let abs_path = self.cwd.join(&path);
+                let _ =
+                    source.visit_dir(&abs_path, remaining_entries, &mut |entry_name, is_dir| {
+                        if fold(entry_name).eq(folded.iter().copied()) && is_dir() {
+                            let next = path.join(entry_name);
+                            let abs_next = abs_path.join(entry_name);
+                            if !seen.insert(dir_identity(&abs_next)) {
+                                return Ok(());
+                            }
+                            if matches.len() >= MAX_RESOLVED_DIRS {
+                                return Err(CollectionError::LimitExceeded);
+                            }
+                            remaining_bytes = remaining_bytes
+                                .checked_sub(size_of::<PathBuf>() + next.capacity())
+                                .ok_or(CollectionError::LimitExceeded)?;
+                            matches.push(next);
+                        }
+                        Ok(())
+                    })?;
             }
             if matches.is_empty() {
                 return Ok(matches);
@@ -949,6 +430,759 @@ fn split_prefix(prefix: &str) -> (&str, &str) {
     prefix
         .rfind(is_separator)
         .map_or(("", prefix), |i| (&prefix[..=i], &prefix[i + 1..]))
+}
+
+/// Best-effort filesystem metadata stamp used to validate whether a cached
+/// directory listing still reflects the on-disk directory. Compares device,
+/// inode, mtime, ctime, and byte length on Unix (mtime and length elsewhere);
+/// same-tick external edits that preserve those fields or path swaps undone
+/// between `capture` and `read_dir` are outside value comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DirStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: SystemTime,
+    len: u64,
+}
+
+impl DirStamp {
+    pub fn capture(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                len: meta.len(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                modified: meta.modified().ok()?,
+                len: meta.len(),
+            })
+        }
+    }
+
+    pub fn still_matches(&self, path: &Path) -> bool {
+        Self::capture(path).is_some_and(|current| current == *self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Directory,
+    NonDirectory,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub kind: EntryKind,
+}
+
+impl DirectoryEntry {
+    fn is_directory_with_scratch(&self, scratch_dir: &mut PathBuf) -> bool {
+        match self.kind {
+            EntryKind::Directory => true,
+            EntryKind::NonDirectory => false,
+            EntryKind::Unknown => {
+                scratch_dir.push(&self.name);
+                let is_dir = scratch_dir.is_dir();
+                scratch_dir.pop();
+                is_dir
+            }
+        }
+    }
+}
+
+/// Result of reading a single directory with an optional byte cap.
+enum ListingRead {
+    NotFound,
+    TooLarge,
+    Listing(DirectoryListing),
+}
+
+/// Complete, query-independent snapshot of one directory's UTF-8 entries.
+/// Filtering by basename prefix, hidden flag, case sensitivity, and display
+/// spelling is performed separately at query time.
+#[derive(Debug, Clone)]
+pub struct DirectoryListing {
+    pub directory: PathBuf,
+    pub stamp: Option<DirStamp>,
+    pub entries: Arc<[DirectoryEntry]>,
+    pub scanned_entries: usize,
+    pub retained_bytes: usize,
+}
+
+impl DirectoryListing {
+    /// Enumerate `directory` once into a query-independent listing.
+    /// Returns `Ok(None)` when the directory does not exist or is not a directory.
+    pub fn read_cancellable(
+        directory: &Path,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, CollectionError> {
+        Self::read_with_limits(directory, MAX_SCANNED_ENTRIES, is_cancelled, &|path| {
+            fs::read_dir(path)
+        })
+    }
+
+    fn read_with_limits<I: Iterator<Item = io::Result<fs::DirEntry>>>(
+        directory: &Path,
+        max_entries: usize,
+        is_cancelled: &dyn Fn() -> bool,
+        read_directory: &impl Fn(&Path) -> io::Result<I>,
+    ) -> Result<Option<Self>, CollectionError> {
+        match Self::read_with_byte_limit(
+            directory,
+            max_entries,
+            usize::MAX,
+            is_cancelled,
+            read_directory,
+        )? {
+            ListingRead::Listing(listing) => Ok(Some(listing)),
+            ListingRead::NotFound | ListingRead::TooLarge => Ok(None),
+        }
+    }
+
+    fn read_with_byte_limit<I: Iterator<Item = io::Result<fs::DirEntry>>>(
+        directory: &Path,
+        max_entries: usize,
+        max_bytes: usize,
+        is_cancelled: &dyn Fn() -> bool,
+        read_directory: &impl Fn(&Path) -> io::Result<I>,
+    ) -> Result<ListingRead, CollectionError> {
+        if is_cancelled() {
+            return Err(CollectionError::Cancelled);
+        }
+        let stamp_before = DirStamp::capture(directory);
+        let Some(iter) = open_directory(read_directory, directory)? else {
+            return Ok(ListingRead::NotFound);
+        };
+        let dir_overhead = directory.as_os_str().len().saturating_mul(2);
+        let mut entries = Vec::new();
+        let mut scanned_entries = 0usize;
+        let mut retained_bytes = 0usize;
+        for entry in iter {
+            if scanned_entries.is_multiple_of(64) && is_cancelled() {
+                return Err(CollectionError::Cancelled);
+            }
+            scanned_entries = scanned_entries.saturating_add(1);
+            if scanned_entries > max_entries {
+                return Err(CollectionError::LimitExceeded);
+            }
+            let entry = entry.map_err(CollectionError::ReadDirectory)?;
+            let Ok(owned) = entry.file_name().into_string() else {
+                continue;
+            };
+            let kind = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => EntryKind::Directory,
+                Ok(ft) if ft.is_symlink() => EntryKind::Unknown,
+                Ok(_) => EntryKind::NonDirectory,
+                Err(_) => EntryKind::Unknown,
+            };
+            retained_bytes =
+                retained_bytes.saturating_add(size_of::<DirectoryEntry>() + owned.capacity());
+            if retained_bytes.saturating_add(dir_overhead) > max_bytes {
+                return Ok(ListingRead::TooLarge);
+            }
+            entries.push(DirectoryEntry { name: owned, kind });
+        }
+        if is_cancelled() {
+            return Err(CollectionError::Cancelled);
+        }
+        let stamp_after = DirStamp::capture(directory);
+        let stamp = match (stamp_before, stamp_after) {
+            (Some(a), Some(b)) if a == b => Some(b),
+            _ => None,
+        };
+        Ok(ListingRead::Listing(Self {
+            directory: directory.to_path_buf(),
+            stamp,
+            entries: Arc::from(entries),
+            scanned_entries,
+            retained_bytes,
+        }))
+    }
+
+    pub fn is_fresh(&self) -> bool {
+        self.stamp
+            .is_some_and(|stamp| stamp.still_matches(&self.directory))
+    }
+}
+
+#[derive(Debug)]
+struct LruNode {
+    key: Arc<Path>,
+    listing: Arc<DirectoryListing>,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Result of a bounded directory cache lookup.
+enum CacheLookup {
+    NotFound,
+    TooLarge,
+    Listing(Arc<DirectoryListing>),
+}
+
+/// Bounded O(1) LRU cache of query-independent `DirectoryListing`s with `DirStamp`
+/// freshness validation so external filesystem changes invalidate cached listings.
+#[derive(Debug)]
+pub struct DirectoryListingCache {
+    index: HashMap<Arc<Path>, usize>,
+    slots: Vec<Option<LruNode>>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    max_dirs: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    #[cfg(test)]
+    read_dir_count: usize,
+}
+
+impl Default for DirectoryListingCache {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_LISTING_CACHE_MAX_DIRS,
+            DEFAULT_LISTING_CACHE_MAX_BYTES,
+        )
+    }
+}
+
+fn cache_entry_bytes(listing: &DirectoryListing) -> usize {
+    listing
+        .retained_bytes
+        .saturating_add(listing.directory.capacity().saturating_mul(2))
+}
+
+impl DirectoryListingCache {
+    pub fn new(max_dirs: usize, max_bytes: usize) -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            head: None,
+            tail: None,
+            max_dirs: max_dirs.max(1),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+            #[cfg(test)]
+            read_dir_count: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    fn order_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(self.index.len());
+        let mut cur = self.head;
+        while let Some(slot) = cur {
+            let Some(node) = self.slots[slot].as_ref() else {
+                break;
+            };
+            out.push(node.key.to_path_buf());
+            cur = node.next;
+        }
+        out
+    }
+
+    pub fn has_fresh(&self, directory: &Path) -> bool {
+        self.index
+            .get(directory)
+            .and_then(|&slot| self.slots[slot].as_ref())
+            .is_some_and(|node| node.listing.is_fresh())
+    }
+
+    #[cfg(test)]
+    pub fn read_dir_count(&self) -> usize {
+        self.read_dir_count
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = {
+            let Some(node) = self.slots[slot].as_mut() else {
+                return;
+            };
+            (node.prev.take(), node.next.take())
+        };
+        match prev {
+            Some(p) => {
+                if let Some(p_node) = self.slots[p].as_mut() {
+                    p_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(n_node) = self.slots[n].as_mut() {
+                    n_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_tail(&mut self, slot: usize) {
+        if let Some(old_tail) = self.tail {
+            if let Some(tail_node) = self.slots[old_tail].as_mut() {
+                tail_node.next = Some(slot);
+            }
+            if let Some(node) = self.slots[slot].as_mut() {
+                node.prev = Some(old_tail);
+                node.next = None;
+            }
+            self.tail = Some(slot);
+        } else {
+            self.head = Some(slot);
+            self.tail = Some(slot);
+        }
+    }
+
+    fn touch_slot(&mut self, slot: usize) {
+        if self.tail == Some(slot) {
+            return;
+        }
+        self.unlink(slot);
+        self.push_tail(slot);
+    }
+
+    fn remove_slot(&mut self, slot: usize) {
+        self.unlink(slot);
+        if let Some(node) = self.slots[slot].take() {
+            self.index.remove(&node.key);
+            self.total_bytes = self.total_bytes.saturating_sub(node.bytes);
+            self.free_slots.push(slot);
+        }
+    }
+
+    fn remove_entry(&mut self, key: &Path) {
+        if let Some(&slot) = self.index.get(key) {
+            self.remove_slot(slot);
+        }
+    }
+
+    fn insert(&mut self, listing: Arc<DirectoryListing>) {
+        let entry_bytes = cache_entry_bytes(&listing);
+        if listing.stamp.is_none() || entry_bytes > self.max_bytes {
+            self.remove_entry(&listing.directory);
+            return;
+        }
+        self.remove_entry(&listing.directory);
+        let eviction_limit = self.index.len();
+        for _ in 0..eviction_limit {
+            if self.index.len() < self.max_dirs
+                && self.total_bytes.saturating_add(entry_bytes) <= self.max_bytes
+            {
+                break;
+            }
+            let Some(oldest) = self.head else {
+                break;
+            };
+            self.remove_slot(oldest);
+        }
+        let key: Arc<Path> = Arc::from(listing.directory.as_path());
+        let node = LruNode {
+            key: Arc::clone(&key),
+            listing,
+            bytes: entry_bytes,
+            prev: None,
+            next: None,
+        };
+        let slot = if let Some(reused) = self.free_slots.pop() {
+            self.slots[reused] = Some(node);
+            reused
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(node));
+            idx
+        };
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.index.insert(key, slot);
+        self.push_tail(slot);
+    }
+
+    /// Return a fresh `DirectoryListing` for `directory`, enumerating from disk
+    /// only on cache miss or when `DirStamp` indicates the directory changed.
+    /// Returns `Ok(None)` when the directory does not exist or exceeds the cache byte cap.
+    pub fn get_or_read(
+        &mut self,
+        directory: &Path,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Arc<DirectoryListing>>, CollectionError> {
+        match self.lookup_or_read(directory, MAX_SCANNED_ENTRIES, is_cancelled)? {
+            CacheLookup::Listing(listing) => Ok(Some(listing)),
+            CacheLookup::NotFound | CacheLookup::TooLarge => Ok(None),
+        }
+    }
+
+    fn lookup_or_read(
+        &mut self,
+        directory: &Path,
+        max_entries: usize,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<CacheLookup, CollectionError> {
+        if is_cancelled() {
+            return Err(CollectionError::Cancelled);
+        }
+        if let Some(&slot) = self.index.get(directory) {
+            if let Some(node) = self.slots[slot].as_ref()
+                && node.listing.is_fresh()
+            {
+                if node.listing.scanned_entries > max_entries {
+                    return Err(CollectionError::LimitExceeded);
+                }
+                let hit = Arc::clone(&node.listing);
+                self.touch_slot(slot);
+                return Ok(CacheLookup::Listing(hit));
+            }
+            self.remove_slot(slot);
+        }
+        #[cfg(test)]
+        {
+            self.read_dir_count += 1;
+        }
+        match DirectoryListing::read_with_byte_limit(
+            directory,
+            max_entries,
+            self.max_bytes,
+            is_cancelled,
+            &|path| fs::read_dir(path),
+        )? {
+            ListingRead::NotFound => Ok(CacheLookup::NotFound),
+            ListingRead::TooLarge => Ok(CacheLookup::TooLarge),
+            ListingRead::Listing(listing) => {
+                let shared = Arc::new(listing);
+                self.insert(Arc::clone(&shared));
+                Ok(CacheLookup::Listing(shared))
+            }
+        }
+    }
+}
+
+/// Outcome of a cached filesystem collection. Carries `(directory, stamp)` only
+/// when a single directory was listed with `ignore_parent_case` disabled.
+#[derive(Debug, Default)]
+pub struct FilesystemCollection {
+    pub candidates: Vec<Candidate>,
+    pub listed_directory: Option<(PathBuf, Option<DirStamp>)>,
+}
+
+type LookupProvider<'a> = &'a mut dyn FnMut(&Path, usize) -> Result<CacheLookup, CollectionError>;
+
+struct CandidateCollector<'a> {
+    query: &'a FilesystemQuery,
+    basename: &'a str,
+    folded_prefix: Vec<char>,
+    budget: usize,
+    retained_bytes: usize,
+    shared_query: Option<Arc<str>>,
+    common_display_prefix_len: usize,
+    candidates: Vec<Candidate>,
+}
+
+impl<'a> CandidateCollector<'a> {
+    fn new(query: &'a FilesystemQuery, basename: &'a str, budget: usize, bind_query: bool) -> Self {
+        let folded_prefix = if query.options.ignore_case {
+            fold(basename).collect()
+        } else {
+            Vec::new()
+        };
+        let shared_query = (bind_query && !query.insertion_prefix.is_empty())
+            .then(|| Arc::from(query.insertion_prefix.as_str()));
+        Self {
+            query,
+            basename,
+            folded_prefix,
+            budget,
+            retained_bytes: 0,
+            shared_query,
+            common_display_prefix_len: 0,
+            candidates: Vec::new(),
+        }
+    }
+
+    fn push_entry(
+        &mut self,
+        directory: &Path,
+        abs_dir: &Path,
+        display_directory: &str,
+        name_text: &str,
+        is_directory: impl FnOnce() -> bool,
+    ) -> Result<(), CollectionError> {
+        if !self.query.options.include_hidden
+            && name_text.starts_with('.')
+            && !self.basename.starts_with('.')
+        {
+            return Ok(());
+        }
+        if !name_text.starts_with(self.basename)
+            && !(self.query.options.ignore_case && {
+                let mut folded_name = fold(name_text);
+                self.folded_prefix
+                    .iter()
+                    .all(|&c| folded_name.next() == Some(c))
+            })
+        {
+            return Ok(());
+        }
+        let is_directory = is_directory();
+        let path = if self.query.options.absolute_insertion {
+            abs_dir.join(name_text)
+        } else {
+            directory.join(name_text)
+        };
+        let mut text = String::with_capacity(
+            display_directory.len() + name_text.len() + usize::from(is_directory),
+        );
+        text.push_str(display_directory);
+        push_display(&mut text, name_text);
+        if is_directory {
+            text.push(MAIN_SEPARATOR);
+        }
+        let path_bytes = path.capacity();
+        let extras = self.shared_query.as_ref().map(|q| {
+            Box::new(crate::candidate::CandidateExtras {
+                prematched_for_query: Some(Arc::clone(q)),
+                ..Default::default()
+            })
+        });
+        let extras_bytes = extras
+            .as_deref()
+            .map_or(0, crate::candidate::CandidateExtras::retained_bytes);
+        let candidate = Candidate {
+            text,
+            description: if is_directory { "directory" } else { "file" }.into(),
+            kind: if is_directory { "directory" } else { "file" }.into(),
+            insert_text: None,
+            cursor_offset: None,
+            literal_path: Some(LiteralPath {
+                path,
+                ignore_case: self.query.options.ignore_case,
+            }),
+            source_group: Default::default(),
+            extras,
+        };
+        self.retained_bytes = self.retained_bytes.saturating_add(
+            size_of::<Candidate>()
+                + candidate.text.capacity()
+                + candidate.description.capacity()
+                + candidate.kind.capacity()
+                + path_bytes
+                + extras_bytes,
+        );
+        if self.retained_bytes > self.budget {
+            return Err(CollectionError::LimitExceeded);
+        }
+        self.candidates.push(candidate);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<Candidate> {
+        let skip = self.common_display_prefix_len;
+        self.candidates
+            .sort_by(|a, b| a.text.as_bytes()[skip..].cmp(&b.text.as_bytes()[skip..]));
+        self.candidates
+    }
+}
+
+type EntryVisitor<'a> =
+    &'a mut dyn FnMut(&str, &mut dyn FnMut() -> bool) -> Result<(), CollectionError>;
+
+trait DirSource {
+    fn is_cancelled(&self) -> bool;
+
+    fn visit_dir(
+        &mut self,
+        abs_dir: &Path,
+        remaining_entries: &mut usize,
+        visitor: EntryVisitor<'_>,
+    ) -> Result<Option<(PathBuf, Option<DirStamp>)>, CollectionError>;
+}
+
+struct StreamingSource<'a, F> {
+    read_directory: &'a F,
+}
+
+impl<I, F> DirSource for StreamingSource<'_, F>
+where
+    I: Iterator<Item = io::Result<fs::DirEntry>>,
+    F: Fn(&Path) -> io::Result<I>,
+{
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    fn visit_dir(
+        &mut self,
+        abs_dir: &Path,
+        remaining_entries: &mut usize,
+        visitor: EntryVisitor<'_>,
+    ) -> Result<Option<(PathBuf, Option<DirStamp>)>, CollectionError> {
+        let Some(entries) = open_directory(self.read_directory, abs_dir)? else {
+            return Ok(None);
+        };
+        for entry in entries {
+            *remaining_entries = remaining_entries
+                .checked_sub(1)
+                .ok_or(CollectionError::LimitExceeded)?;
+            let entry = entry.map_err(CollectionError::ReadDirectory)?;
+            let name = entry.file_name();
+            let Some(name_text) = name.to_str() else {
+                continue;
+            };
+            visitor(name_text, &mut || is_directory(&entry))?;
+        }
+        Ok(None)
+    }
+}
+
+fn stream_dir_cancellable(
+    abs_dir: &Path,
+    remaining_entries: &mut usize,
+    is_cancelled: &dyn Fn() -> bool,
+    visitor: EntryVisitor<'_>,
+) -> Result<(), CollectionError> {
+    if is_cancelled() {
+        return Err(CollectionError::Cancelled);
+    }
+    let Some(entries) = open_directory(&|p| fs::read_dir(p), abs_dir)? else {
+        return Ok(());
+    };
+    let mut seen = 0usize;
+    for entry in entries {
+        if seen.is_multiple_of(64) && is_cancelled() {
+            return Err(CollectionError::Cancelled);
+        }
+        seen = seen.saturating_add(1);
+        *remaining_entries = remaining_entries
+            .checked_sub(1)
+            .ok_or(CollectionError::LimitExceeded)?;
+        let entry = entry.map_err(CollectionError::ReadDirectory)?;
+        let name = entry.file_name();
+        let Some(name_text) = name.to_str() else {
+            continue;
+        };
+        visitor(name_text, &mut || is_directory(&entry))?;
+    }
+    Ok(())
+}
+
+struct CachedSource<'a> {
+    is_cancelled: &'a dyn Fn() -> bool,
+    lookup: LookupProvider<'a>,
+}
+
+impl DirSource for CachedSource<'_> {
+    fn is_cancelled(&self) -> bool {
+        (self.is_cancelled)()
+    }
+
+    fn visit_dir(
+        &mut self,
+        abs_dir: &Path,
+        remaining_entries: &mut usize,
+        visitor: EntryVisitor<'_>,
+    ) -> Result<Option<(PathBuf, Option<DirStamp>)>, CollectionError> {
+        if (self.is_cancelled)() {
+            return Err(CollectionError::Cancelled);
+        }
+        // Unnormalized `..` paths would pollute the LRU cache under duplicate
+        // aliases for the same physical directory; stream them directly instead.
+        if abs_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            stream_dir_cancellable(abs_dir, remaining_entries, self.is_cancelled, visitor)?;
+            return Ok(None);
+        }
+        match (self.lookup)(abs_dir, *remaining_entries)? {
+            CacheLookup::NotFound => Ok(None),
+            CacheLookup::TooLarge => {
+                stream_dir_cancellable(abs_dir, remaining_entries, self.is_cancelled, visitor)?;
+                Ok(None)
+            }
+            CacheLookup::Listing(listing) => {
+                *remaining_entries = remaining_entries
+                    .checked_sub(listing.scanned_entries)
+                    .ok_or(CollectionError::LimitExceeded)?;
+                let mut scratch = abs_dir.to_path_buf();
+                for (idx, entry) in listing.entries.iter().enumerate() {
+                    if idx.is_multiple_of(64) && (self.is_cancelled)() {
+                        return Err(CollectionError::Cancelled);
+                    }
+                    let mut stat_cancelled = false;
+                    visitor(&entry.name, &mut || {
+                        if entry.kind == EntryKind::Unknown && (self.is_cancelled)() {
+                            stat_cancelled = true;
+                            return false;
+                        }
+                        entry.is_directory_with_scratch(&mut scratch)
+                    })?;
+                    if stat_cancelled {
+                        return Err(CollectionError::Cancelled);
+                    }
+                }
+                Ok(Some((listing.directory.clone(), listing.stamp)))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum DirIdentity {
+    #[cfg(unix)]
+    DeviceInode(u64, u64),
+    Path(PathBuf),
+}
+
+fn dir_identity(abs_path: &Path) -> DirIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata(abs_path) {
+            return DirIdentity::DeviceInode(meta.dev(), meta.ino());
+        }
+    }
+    let mut normalized = PathBuf::new();
+    for comp in abs_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    DirIdentity::Path(normalized)
 }
 
 #[cfg(test)]
@@ -1770,7 +2004,7 @@ mod tests {
                     exact_cached_bytes,
                     MAX_SCANNED_ENTRIES,
                     &|| false,
-                    &mut |d, limit| cache.get_or_read_with_limit(d, limit, &|| false),
+                    &mut |d, limit| cache.lookup_or_read(d, limit, &|| false),
                 )
                 .is_ok()
         );
@@ -1779,7 +2013,7 @@ mod tests {
                 exact_cached_bytes - 1,
                 MAX_SCANNED_ENTRIES,
                 &|| false,
-                &mut |d, limit| cache.get_or_read_with_limit(d, limit, &|| false),
+                &mut |d, limit| cache.lookup_or_read(d, limit, &|| false),
             ),
             Err(CollectionError::LimitExceeded)
         ));
@@ -1839,8 +2073,17 @@ mod tests {
         ));
         let l2_bytes = cache_entry_bytes(&l2);
         let mut exact_fit = DirectoryListingCache::new(4, l2_bytes);
-        exact_fit.insert(l2.clone());
+        exact_fit.insert(Arc::new(l2.clone()));
         assert!(exact_fit.has_fresh(d2.path()));
+        // Reading directly into a cache with exact byte fit succeeds (`>` not `>=`).
+        let mut exact_read_cache = DirectoryListingCache::new(4, l2_bytes);
+        assert!(
+            exact_read_cache
+                .get_or_read(d2.path(), &|| false)
+                .unwrap()
+                .is_some()
+        );
+        assert!(exact_read_cache.has_fresh(d2.path()));
 
         let race_dir = tempfile::tempdir().unwrap();
         std::fs::write(race_dir.path().join("init.txt"), "").unwrap();
@@ -1864,52 +2107,89 @@ mod tests {
         let l3_bytes = cache_entry_bytes(&l3);
         let mut too_small = DirectoryListingCache::new(4, l2_bytes - 1);
         assert!(!too_small.has_fresh(d2.path()));
-        too_small.insert(l2.clone());
+        too_small.insert(Arc::new(l2.clone()));
         assert_eq!(too_small.len(), 0);
         assert!(!too_small.has_fresh(d2.path()));
 
         let mut cache = DirectoryListingCache::new(4, l2_bytes + l3_bytes);
-        cache.insert(l2.clone());
-        cache.insert(l3.clone());
+        cache.insert(Arc::new(l2.clone()));
+        cache.insert(Arc::new(l3.clone()));
         assert!(cache.has_fresh(d2.path()));
         assert!(cache.has_fresh(d3.path()));
         assert_eq!(cache.total_bytes, l2_bytes + l3_bytes);
 
         assert!(
             cache
-                .get_or_read_with_limit(d2.path(), l2.scanned_entries, &|| false)
+                .lookup_or_read(d2.path(), l2.scanned_entries, &|| false)
                 .is_ok()
         );
         // Repeated read on already-MRU entry hits fast path without altering order.
         assert!(
             cache
-                .get_or_read_with_limit(d2.path(), l2.scanned_entries, &|| false)
+                .lookup_or_read(d2.path(), l2.scanned_entries, &|| false)
                 .is_ok()
         );
         assert!(matches!(
-            cache.get_or_read_with_limit(d2.path(), l2.scanned_entries - 1, &|| false),
+            cache.lookup_or_read(d2.path(), l2.scanned_entries - 1, &|| false),
             Err(CollectionError::LimitExceeded)
         ));
         assert_eq!(
-            cache.order,
+            cache.order_paths(),
             vec![d3.path().to_path_buf(), d2.path().to_path_buf()]
         );
 
         let mut l3_dup = l3.clone();
         l3_dup.directory = d1.path().to_path_buf();
-        cache.insert(l3_dup);
+        let l3_dup_bytes = cache_entry_bytes(&l3_dup);
+        cache.insert(Arc::new(l3_dup));
         assert!(!cache.has_fresh(d3.path()));
         assert!(cache.has_fresh(d2.path()));
+        assert_eq!(cache.total_bytes, l2_bytes + l3_dup_bytes);
         assert_eq!(
-            cache.order,
+            cache.order_paths(),
             vec![d2.path().to_path_buf(), d1.path().to_path_buf()]
         );
 
         let mut unstamped = l2.clone();
         unstamped.stamp = None;
-        cache.insert(unstamped);
+        cache.insert(Arc::new(unstamped));
         assert!(!cache.has_fresh(d2.path()));
-        assert_eq!(cache.order, vec![d1.path().to_path_buf()]);
+        assert_eq!(cache.order_paths(), vec![d1.path().to_path_buf()]);
+
+        // Exercise O(1) LRU middle-node unlink, tail unlink, and slot reuse.
+        let mut lru = DirectoryListingCache::new(3, 1024 * 1024);
+        lru.insert(Arc::new(l1.clone()));
+        lru.insert(Arc::new(l2.clone()));
+        lru.insert(Arc::new(l3.clone()));
+        assert_eq!(
+            lru.order_paths(),
+            vec![
+                d1.path().to_path_buf(),
+                d2.path().to_path_buf(),
+                d3.path().to_path_buf()
+            ]
+        );
+        // Touch middle node (d2 -> MRU) then remove middle node (d3) and tail (d2).
+        assert!(lru.get_or_read(d2.path(), &|| false).unwrap().is_some());
+        assert_eq!(
+            lru.order_paths(),
+            vec![
+                d1.path().to_path_buf(),
+                d3.path().to_path_buf(),
+                d2.path().to_path_buf()
+            ]
+        );
+        lru.remove_entry(d3.path());
+        assert_eq!(
+            lru.order_paths(),
+            vec![d1.path().to_path_buf(), d2.path().to_path_buf()]
+        );
+        lru.remove_entry(d2.path());
+        assert_eq!(lru.order_paths(), vec![d1.path().to_path_buf()]);
+        // Reinserting reuses freed slots without growing slots past max_dirs.
+        lru.insert(Arc::new(l2));
+        lru.insert(Arc::new(l3));
+        assert!(lru.slots.len() <= 3);
     }
 
     #[test]
@@ -2130,15 +2410,24 @@ mod tests {
         let dot_budget = size_of::<PathBuf>() + dot_path.capacity();
         let plain_sub = PathBuf::new().join("sub");
         let sub_budget = size_of::<PathBuf>() + plain_sub.capacity();
+        let mut lookup_plain = |d: &Path, limit: usize| match DirectoryListing::read_with_limits(
+            d,
+            limit,
+            &|| false,
+            &|p| fs::read_dir(p),
+        )? {
+            Some(l) => Ok(CacheLookup::Listing(Arc::new(l))),
+            None => Ok(CacheLookup::NotFound),
+        };
         let mut rem_dot_fail = MAX_SCANNED_ENTRIES;
         assert!(matches!(
-            case_query.resolve_directories_with(
+            case_query.resolve_directories_core(
                 Path::new("."),
                 dot_budget - 1,
                 &mut rem_dot_fail,
-                &|| false,
-                &mut |d, limit| {
-                    DirectoryListing::read_with_limits(d, limit, &|| false, &|p| fs::read_dir(p))
+                &mut CachedSource {
+                    is_cancelled: &|| false,
+                    lookup: &mut lookup_plain,
                 },
             ),
             Err(CollectionError::LimitExceeded)
@@ -2146,15 +2435,13 @@ mod tests {
         let mut rem_dot_ok = MAX_SCANNED_ENTRIES;
         assert_eq!(
             case_query
-                .resolve_directories_with(
+                .resolve_directories_core(
                     Path::new("."),
                     dot_budget,
                     &mut rem_dot_ok,
-                    &|| false,
-                    &mut |d, limit| {
-                        DirectoryListing::read_with_limits(d, limit, &|| false, &|p| {
-                            fs::read_dir(p)
-                        })
+                    &mut CachedSource {
+                        is_cancelled: &|| false,
+                        lookup: &mut lookup_plain,
                     },
                 )
                 .unwrap(),
@@ -2162,26 +2449,26 @@ mod tests {
         );
         let mut rem_sub_fail = MAX_SCANNED_ENTRIES;
         assert!(matches!(
-            case_query.resolve_directories_with(
+            case_query.resolve_directories_core(
                 Path::new("SUB"),
                 sub_budget - 1,
                 &mut rem_sub_fail,
-                &|| false,
-                &mut |d, limit| {
-                    DirectoryListing::read_with_limits(d, limit, &|| false, &|p| fs::read_dir(p))
+                &mut CachedSource {
+                    is_cancelled: &|| false,
+                    lookup: &mut lookup_plain,
                 },
             ),
             Err(CollectionError::LimitExceeded)
         ));
         let mut rem_sub_ok = MAX_SCANNED_ENTRIES;
         let resolved_sub = case_query
-            .resolve_directories_with(
+            .resolve_directories_core(
                 Path::new("SUB"),
                 sub_budget,
                 &mut rem_sub_ok,
-                &|| false,
-                &mut |d, limit| {
-                    DirectoryListing::read_with_limits(d, limit, &|| false, &|p| fs::read_dir(p))
+                &mut CachedSource {
+                    is_cancelled: &|| false,
+                    lookup: &mut lookup_plain,
                 },
             )
             .unwrap();
@@ -2189,19 +2476,19 @@ mod tests {
 
         let mut remaining_entries = MAX_SCANNED_ENTRIES;
         let resolved_file = case_query
-            .resolve_directories_with(
+            .resolve_directories_core(
                 Path::new("FILEONLY"),
                 64 * 1024,
                 &mut remaining_entries,
-                &|| false,
-                &mut |d, limit| {
-                    DirectoryListing::read_with_limits(d, limit, &|| false, &|p| fs::read_dir(p))
+                &mut CachedSource {
+                    is_cancelled: &|| false,
+                    lookup: &mut lookup_plain,
                 },
             )
             .unwrap();
         assert!(resolved_file.is_empty());
 
-        // Cancel during resolve_directories_with entry loop.
+        // Cancel during resolve_directories_core.
         let mut rem_cancel = MAX_SCANNED_ENTRIES;
         let res_calls = std::cell::Cell::new(0usize);
         let cancel_in_resolve = || {
@@ -2210,16 +2497,212 @@ mod tests {
             n >= 1
         };
         assert!(matches!(
-            case_query.resolve_directories_with(
+            case_query.resolve_directories_core(
                 Path::new("SUB"),
                 64 * 1024,
                 &mut rem_cancel,
-                &cancel_in_resolve,
-                &mut |d, limit| {
-                    DirectoryListing::read_with_limits(d, limit, &|| false, &|p| fs::read_dir(p))
+                &mut CachedSource {
+                    is_cancelled: &cancel_in_resolve,
+                    lookup: &mut lookup_plain,
                 },
             ),
             Err(CollectionError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn parent_resolution_bounds_branching_deduplicates_loops_and_falls_back_on_oversized_dir() {
+        // 1. Repeated `a/../` over case-colliding dirs deduplicates physical dirs
+        //    instead of branching 2^12 times, and never pollutes the listing cache.
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("a")).unwrap();
+        let _ = std::fs::create_dir(root.path().join("A"));
+        let deep_prefix = format!(
+            "{}a{MAIN_SEPARATOR}z",
+            format!("a{MAIN_SEPARATOR}..{MAIN_SEPARATOR}").repeat(12)
+        );
+        let deep_query = FilesystemQuery {
+            cwd: root.path().into(),
+            path_prefix: deep_prefix.clone(),
+            insertion_prefix: deep_prefix,
+            options: FilesystemOptions {
+                ignore_parent_case: true,
+                ..Default::default()
+            },
+        };
+        let mut cache = DirectoryListingCache::default();
+        let out = deep_query.collect_cached(&mut cache, &|| false).unwrap();
+        assert!(out.candidates.is_empty());
+        assert!(cache.read_dir_count() <= 4);
+
+        // 2. Symlink cycles collapse to one physical directory and respect MAX_PARENT_DIR_OPENS.
+        #[cfg(unix)]
+        {
+            let sym_root = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(".", sym_root.path().join("a")).unwrap();
+            let _ = std::os::unix::fs::symlink(".", sym_root.path().join("A"));
+            let cyc_prefix = format!("{}z", format!("a{MAIN_SEPARATOR}").repeat(14));
+            let cyc_query = FilesystemQuery {
+                cwd: sym_root.path().into(),
+                path_prefix: cyc_prefix.clone(),
+                insertion_prefix: cyc_prefix,
+                options: FilesystemOptions {
+                    ignore_parent_case: true,
+                    ..Default::default()
+                },
+            };
+            let mut sym_cache = DirectoryListingCache::default();
+            let sym_out = cyc_query.collect_cached(&mut sym_cache, &|| false).unwrap();
+            assert!(sym_out.candidates.is_empty());
+            assert!(sym_cache.read_dir_count() <= 16);
+
+            let too_deep = format!(
+                "{}z",
+                format!("a{MAIN_SEPARATOR}..{MAIN_SEPARATOR}").repeat(MAX_PARENT_DIR_OPENS + 1)
+            );
+            let too_deep_query = FilesystemQuery {
+                cwd: root.path().into(),
+                path_prefix: too_deep.clone(),
+                insertion_prefix: too_deep,
+                options: FilesystemOptions {
+                    ignore_parent_case: true,
+                    ..Default::default()
+                },
+            };
+            assert!(matches!(
+                too_deep_query.collect_cached(&mut cache, &|| false),
+                Err(CollectionError::LimitExceeded)
+            ));
+        }
+
+        // 3. More than MAX_RESOLVED_DIRS distinct case-colliding dirs fail closed.
+        #[cfg(target_os = "linux")]
+        {
+            let fanout_root = tempfile::tempdir().unwrap();
+            for mask in 0..(MAX_RESOLVED_DIRS + 1) {
+                let mut name = String::with_capacity(7);
+                for bit in 0..7 {
+                    name.push(if (mask & (1 << bit)) != 0 { 'A' } else { 'a' });
+                }
+                std::fs::create_dir(fanout_root.path().join(&name)).unwrap();
+            }
+            let fanout_query = FilesystemQuery {
+                cwd: fanout_root.path().into(),
+                path_prefix: "aaaaaaa/z".into(),
+                insertion_prefix: "aaaaaaa/z".into(),
+                options: FilesystemOptions {
+                    ignore_parent_case: true,
+                    ..Default::default()
+                },
+            };
+            let mut fanout_cache = DirectoryListingCache::default();
+            assert!(matches!(
+                fanout_query.collect_cached(&mut fanout_cache, &|| false),
+                Err(CollectionError::LimitExceeded)
+            ));
+        }
+
+        // 4. Directory exceeding cache byte cap aborts caching early and falls back
+        //    to streaming so matching candidates still succeed without caching.
+        let big_dir = tempfile::tempdir().unwrap();
+        for i in 0..40 {
+            std::fs::write(
+                big_dir
+                    .path()
+                    .join(format!("padding_entry_name_{i:04}.txt")),
+                "",
+            )
+            .unwrap();
+        }
+        std::fs::write(big_dir.path().join("needle.txt"), "").unwrap();
+        let mut tiny_cache = DirectoryListingCache::new(4, 256);
+        let big_query = FilesystemQuery {
+            cwd: big_dir.path().into(),
+            path_prefix: "needle".into(),
+            insertion_prefix: "needle".into(),
+            options: FilesystemOptions::default(),
+        };
+        let big_out = big_query
+            .collect_cached(&mut tiny_cache, &|| false)
+            .unwrap();
+        assert_eq!(big_out.candidates.len(), 1);
+        assert_eq!(big_out.candidates[0].text, "needle.txt");
+        assert!(big_out.listed_directory.is_none());
+        assert_eq!(tiny_cache.len(), 0);
+
+        // 5. Cancellation before lookup (invalid query) hits CachedSource::is_cancelled directly.
+        let invalid_query = FilesystemQuery {
+            cwd: PathBuf::from("relative/not/absolute"),
+            path_prefix: "a".into(),
+            insertion_prefix: "a".into(),
+            options: FilesystemOptions::default(),
+        };
+        assert!(matches!(
+            invalid_query.collect_cached(&mut tiny_cache, &|| true),
+            Err(CollectionError::Cancelled)
+        ));
+
+        // 6. Cancellation right before stat'ing a cached Unknown (symlink) entry.
+        #[cfg(unix)]
+        {
+            let link_dir = tempfile::tempdir().unwrap();
+            let target = link_dir.path().join("target_dir");
+            std::fs::create_dir(&target).unwrap();
+            std::os::unix::fs::symlink(&target, link_dir.path().join("z_link")).unwrap();
+            let mut link_cache = DirectoryListingCache::default();
+            let link_query = FilesystemQuery {
+                cwd: link_dir.path().into(),
+                path_prefix: "z_".into(),
+                insertion_prefix: "z_".into(),
+                options: FilesystemOptions::default(),
+            };
+            // Warm the cache first so the next call hits the cached listing path.
+            assert_eq!(
+                link_query
+                    .collect_cached(&mut link_cache, &|| false)
+                    .unwrap()
+                    .candidates
+                    .len(),
+                1
+            );
+            // Calls in cached hit: collect_core(1), loop(2), visit_dir(3),
+            // lookup_or_read(4), idx==0(5), Unknown stat guard(6).
+            let calls = std::cell::Cell::new(0usize);
+            let cancel_at_stat = || {
+                let n = calls.get() + 1;
+                calls.set(n);
+                n >= 6
+            };
+            assert!(matches!(
+                link_query.collect_cached(&mut link_cache, &cancel_at_stat),
+                Err(CollectionError::Cancelled)
+            ));
+        }
+
+        // 7. ignore_parent_case sorts by full path including differing parent case
+        //    ("A/z.txt" < "a/a.txt"), not by stripped basename.
+        #[cfg(target_os = "linux")]
+        {
+            let order_root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(order_root.path().join("A")).unwrap();
+            std::fs::create_dir(order_root.path().join("a")).unwrap();
+            std::fs::write(order_root.path().join("A/z.txt"), "").unwrap();
+            std::fs::write(order_root.path().join("a/a.txt"), "").unwrap();
+            let order_query = FilesystemQuery {
+                cwd: order_root.path().into(),
+                path_prefix: "a/".into(),
+                insertion_prefix: "a/".into(),
+                options: FilesystemOptions {
+                    ignore_parent_case: true,
+                    ..Default::default()
+                },
+            };
+            let mut order_cache = DirectoryListingCache::default();
+            let ordered = order_query
+                .collect_cached(&mut order_cache, &|| false)
+                .unwrap();
+            let names: Vec<&str> = ordered.candidates.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(names, ["A/z.txt", "a/a.txt"]);
+        }
     }
 }
