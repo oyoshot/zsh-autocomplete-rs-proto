@@ -110,6 +110,68 @@ pub enum Command {
     },
 }
 
+#[derive(Subcommand)]
+pub enum DaemonAction {
+    /// Start a missing daemon; print shell capabilities
+    Ensure,
+    /// Alias for stop (kept for older update hooks)
+    Retire,
+    /// Start daemon in foreground
+    Start,
+    /// Stop running daemon
+    Stop,
+    /// Check if daemon is running (exit 0 = running, 1 = not)
+    Status,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct FilesystemArgs {
+    #[arg(long, requires_all=["filesystem_prefix", "filesystem_insertion_prefix"])]
+    pub filesystem_cwd: Option<String>,
+    #[arg(long, requires = "filesystem_cwd", allow_hyphen_values = true)]
+    pub filesystem_prefix: Option<String>,
+    #[arg(long, requires = "filesystem_cwd", allow_hyphen_values = true)]
+    pub filesystem_insertion_prefix: Option<String>,
+    #[arg(long, requires = "filesystem_cwd")]
+    pub filesystem_ignore_case: bool,
+    #[arg(long, requires = "filesystem_cwd")]
+    pub filesystem_ignore_parent_case: bool,
+    #[arg(long, requires = "filesystem_cwd")]
+    pub filesystem_include_hidden: bool,
+    #[arg(long, requires = "filesystem_cwd")]
+    pub filesystem_absolute_insertion: bool,
+}
+impl FilesystemArgs {
+    pub fn query(self) -> std::io::Result<Option<FilesystemQuery>> {
+        match (
+            self.filesystem_cwd,
+            self.filesystem_prefix,
+            self.filesystem_insertion_prefix,
+        ) {
+            (None, None, None) => Ok(None),
+            (Some(cwd), Some(path_prefix), Some(insertion_prefix))
+                if std::path::Path::new(&cwd).is_absolute() =>
+            {
+                Ok(Some(FilesystemQuery {
+                    cwd: cwd.into(),
+                    path_prefix,
+                    insertion_prefix,
+                    options: FilesystemOptions {
+                        ignore_case: self.filesystem_ignore_case,
+                        ignore_parent_case: self.filesystem_ignore_parent_case,
+                        include_hidden: self.filesystem_include_hidden,
+                        absolute_insertion: self.filesystem_absolute_insertion,
+                    },
+                }))
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid filesystem query",
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,66 +241,60 @@ mod tests {
             _ => panic!("unexpected command"),
         }
     }
-}
 
-#[derive(Subcommand)]
-pub enum DaemonAction {
-    /// Start a missing daemon; print shell capabilities
-    Ensure,
-    /// Alias for stop (kept for older update hooks)
-    Retire,
-    /// Start daemon in foreground
-    Start,
-    /// Stop running daemon
-    Stop,
-    /// Check if daemon is running (exit 0 = running, 1 = not)
-    Status,
-}
+    #[test]
+    fn filesystem_args_query_returns_none_when_unset() {
+        let query = FilesystemArgs::default().query().expect("empty args");
+        assert!(query.is_none());
+    }
 
-#[derive(Args, Debug, Clone, Default)]
-pub struct FilesystemArgs {
-    #[arg(long, requires_all=["filesystem_prefix", "filesystem_insertion_prefix"])]
-    pub filesystem_cwd: Option<String>,
-    #[arg(long, requires = "filesystem_cwd", allow_hyphen_values = true)]
-    pub filesystem_prefix: Option<String>,
-    #[arg(long, requires = "filesystem_cwd", allow_hyphen_values = true)]
-    pub filesystem_insertion_prefix: Option<String>,
-    #[arg(long, requires = "filesystem_cwd")]
-    pub filesystem_ignore_case: bool,
-    #[arg(long, requires = "filesystem_cwd")]
-    pub filesystem_ignore_parent_case: bool,
-    #[arg(long, requires = "filesystem_cwd")]
-    pub filesystem_include_hidden: bool,
-    #[arg(long, requires = "filesystem_cwd")]
-    pub filesystem_absolute_insertion: bool,
-}
-impl FilesystemArgs {
-    pub fn query(self) -> std::io::Result<Option<FilesystemQuery>> {
-        match (
-            self.filesystem_cwd,
-            self.filesystem_prefix,
-            self.filesystem_insertion_prefix,
-        ) {
-            (None, None, None) => Ok(None),
-            (Some(cwd), Some(path_prefix), Some(insertion_prefix))
-                if std::path::Path::new(&cwd).is_absolute() =>
-            {
-                Ok(Some(FilesystemQuery {
-                    cwd: cwd.into(),
-                    path_prefix,
-                    insertion_prefix,
-                    options: FilesystemOptions {
-                        ignore_case: self.filesystem_ignore_case,
-                        ignore_parent_case: self.filesystem_ignore_parent_case,
-                        include_hidden: self.filesystem_include_hidden,
-                        absolute_insertion: self.filesystem_absolute_insertion,
-                    },
-                }))
-            }
-            _ => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid filesystem query",
-            )),
-        }
+    #[test]
+    fn filesystem_args_query_builds_query_for_absolute_cwd() {
+        let abs_cwd = std::env::temp_dir();
+        let abs_cwd_str = abs_cwd.to_string_lossy().into_owned();
+        let args = FilesystemArgs {
+            filesystem_cwd: Some(abs_cwd_str),
+            filesystem_prefix: Some("src/".to_string()),
+            filesystem_insertion_prefix: Some("src/".to_string()),
+            filesystem_ignore_case: true,
+            filesystem_ignore_parent_case: true,
+            filesystem_include_hidden: true,
+            filesystem_absolute_insertion: true,
+        };
+
+        let query = args
+            .query()
+            .expect("valid absolute filesystem query")
+            .expect("some query");
+        assert_eq!(query.cwd, abs_cwd);
+        assert_eq!(query.path_prefix, "src/");
+        assert_eq!(query.insertion_prefix, "src/");
+        assert!(query.options.ignore_case);
+        assert!(query.options.ignore_parent_case);
+        assert!(query.options.include_hidden);
+        assert!(query.options.absolute_insertion);
+    }
+
+    #[test]
+    fn filesystem_args_query_rejects_relative_or_incomplete_args() {
+        let relative = FilesystemArgs {
+            filesystem_cwd: Some("relative/dir".to_string()),
+            filesystem_prefix: Some("foo".to_string()),
+            filesystem_insertion_prefix: Some("foo".to_string()),
+            ..FilesystemArgs::default()
+        };
+        let err = relative
+            .query()
+            .expect_err("relative cwd should be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let incomplete = FilesystemArgs {
+            filesystem_cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+            ..FilesystemArgs::default()
+        };
+        let err = incomplete
+            .query()
+            .expect_err("incomplete filesystem args should be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
