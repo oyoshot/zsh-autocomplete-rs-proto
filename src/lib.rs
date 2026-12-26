@@ -15,3 +15,4 @@ pub mod lifecycle;
 pub mod protocol;
 pub mod tty;
 pub mod ui;
+pub mod worker;
