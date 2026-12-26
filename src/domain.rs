@@ -175,6 +175,15 @@ impl OffsetEncoding {
         let end = self.from_utf8_byte_offset(text, span.end)?;
         Ok((start, end))
     }
+
+    pub fn encode_span(self, text: &str, span: EditSpan) -> Result<EncodedSpan, SpanError> {
+        let (start, end) = self.denormalize_span(text, span)?;
+        Ok(EncodedSpan {
+            start,
+            end,
+            encoding: self,
+        })
+    }
 }
 
 /// Normalized UTF-8 byte span `[start, end)` within the edit buffer.
@@ -182,6 +191,14 @@ impl OffsetEncoding {
 pub struct EditSpan {
     pub start: usize,
     pub end: usize,
+}
+
+/// Edit span `[start, end)` already converted into an adapter's `encoding`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct EncodedSpan {
+    pub start: usize,
+    pub end: usize,
+    pub encoding: OffsetEncoding,
 }
 
 impl EditSpan {
@@ -451,6 +468,61 @@ impl PayloadSpelling {
     }
 }
 
+/// Stage 1 dialogue trigger kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DialogueAction {
+    #[default]
+    Popup,
+    Tab,
+}
+
+impl DialogueAction {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Popup => "popup",
+            Self::Tab => "tab",
+        }
+    }
+
+    pub fn parse_wire(token: &str) -> Option<Self> {
+        match token {
+            "popup" => Some(Self::Popup),
+            "tab" => Some(Self::Tab),
+            _ => None,
+        }
+    }
+}
+
+/// Raw shell symbol returned when `Gather { fallback_cmd_prefix: Some(..) }`
+/// is fulfilled after native completion yielded zero candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackSymbol {
+    pub name: String,
+    pub kind: String,
+}
+
+/// Engine instructions returned to an adapter from a dialogue request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineInstruction {
+    Draw {
+        tty_bytes: Vec<u8>,
+        metadata: String,
+    },
+    Clear,
+    Nothing,
+    UseNative,
+    Gather {
+        seq: u64,
+        fallback_cmd_prefix: Option<String>,
+    },
+    Edit {
+        span: EncodedSpan,
+        payload: InsertionPayload,
+        chain: bool,
+        execute: bool,
+    },
+}
+
 macro_rules! impl_wire_from_str {
     ($($ty:ty => $label:literal),+ $(,)?) => {
         $(
@@ -472,6 +544,7 @@ impl_wire_from_str!(
     TokenTopology => "token_topology",
     ContextSupport => "context_support",
     PayloadSpelling => "payload_kind",
+    DialogueAction => "action",
 );
 
 #[cfg(test)]
@@ -518,6 +591,16 @@ mod tests {
                 .denormalize_span(buf, utf8)
                 .unwrap(),
             (5, 9)
+        );
+        assert_eq!(
+            OffsetEncoding::Utf16CodeUnits
+                .encode_span(buf, utf8)
+                .unwrap(),
+            EncodedSpan {
+                start: 5,
+                end: 9,
+                encoding: OffsetEncoding::Utf16CodeUnits,
+            }
         );
     }
 
@@ -699,6 +782,17 @@ mod tests {
         }
         assert_eq!(PayloadSpelling::parse_wire("bad"), None);
         assert!("bad".parse::<PayloadSpelling>().is_err());
+
+        for (v, s) in [
+            (DialogueAction::Popup, "popup"),
+            (DialogueAction::Tab, "tab"),
+        ] {
+            assert_eq!(v.as_wire_str(), s);
+            assert_eq!(DialogueAction::parse_wire(s), Some(v));
+            assert_eq!(s.parse::<DialogueAction>(), Ok(v));
+        }
+        assert_eq!(DialogueAction::parse_wire("bad"), None);
+        assert!("bad".parse::<DialogueAction>().is_err());
     }
 
     #[test]
