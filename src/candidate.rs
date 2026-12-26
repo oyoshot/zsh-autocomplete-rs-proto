@@ -140,9 +140,13 @@ impl Candidate {
     }
 
     pub fn prematched_for_query(&self) -> Option<&str> {
+        self.prematched_for_query_arc().map(Arc::as_ref)
+    }
+
+    pub(crate) fn prematched_for_query_arc(&self) -> Option<&Arc<str>> {
         self.extras
             .as_deref()
-            .and_then(|e| e.prematched_for_query.as_deref())
+            .and_then(|e| e.prematched_for_query.as_ref())
     }
 
     pub fn set_prematched_for_query(&mut self, query: Option<Arc<str>>) {
@@ -881,11 +885,14 @@ mod tests {
         assert_eq!(c.replace_span(), Some(span));
         c.set_prematched_for_query(Some(Arc::from("gi")));
         assert_eq!(c.prematched_for_query(), Some("gi"));
+        assert!(c.is_prematched_for("gi"));
+        assert!(!c.is_prematched_for("g"));
         c.set_replace_span(None);
         assert_eq!(c.replace_span(), None);
         assert!(c.extras.is_some());
         c.set_prematched_for_query(None);
         assert_eq!(c.prematched_for_query(), None);
+        assert!(!c.is_prematched_for("gi"));
         assert!(c.extras.is_none());
     }
 

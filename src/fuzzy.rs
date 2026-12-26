@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::Arc;
 use std::{borrow::Cow, cmp::Ordering};
 
 use crate::candidate::Candidate;
@@ -132,15 +133,20 @@ impl FuzzyMatcher {
                 .map(|i| i as usize..i as usize + 1)
                 .collect();
         }
-        graphemes
-            .into_iter()
-            .filter(|g| {
-                indices
-                    .iter()
-                    .any(|&i| g.normalized.contains(&(i as usize)))
-            })
-            .map(|g| g.original)
-            .collect()
+        let mut ranges = Vec::new();
+        let mut idx = indices.iter().copied().peekable();
+        for g in graphemes {
+            while idx
+                .peek()
+                .is_some_and(|&i| (i as usize) < g.normalized.start)
+            {
+                idx.next();
+            }
+            if idx.peek().is_some_and(|&i| (i as usize) < g.normalized.end) {
+                ranges.push(g.original);
+            }
+        }
+        ranges
     }
 
     pub fn new() -> Self {
@@ -319,20 +325,21 @@ impl FuzzyMatcher {
             matched[row.candidate_idx] = true;
         }
         let previous_len = matches.len();
+        let mut prematched_cache = PrematchedQueryCache::new(query);
         matches.extend(
             candidates
                 .iter()
                 .enumerate()
                 .filter_map(|(index, candidate)| {
-                    (candidate.literal_path.is_some()
+                    (!matched[index]
+                        && candidate.literal_path.is_some()
                         && candidate
-                            .prematched_for_query()
-                            .is_none_or(|bound| bound == query)
-                        && !matched[index])
-                        .then_some(ScoredMatch {
-                            candidate_idx: index,
-                            score: 0,
-                        })
+                            .prematched_for_query_arc()
+                            .is_none_or(|bound| prematched_cache.matches(bound)))
+                    .then_some(ScoredMatch {
+                        candidate_idx: index,
+                        score: 0,
+                    })
                 }),
         );
         if matches.len() != previous_len {
@@ -371,6 +378,7 @@ impl FuzzyMatcher {
         // filesystem rows use a second batch with the folded query.
         let mut has_folded_files = false;
         let mut prematched_indices = Vec::new();
+        let mut prematched_cache = PrematchedQueryCache::new(query);
         for folded_files in [false, true] {
             if folded_files && !has_folded_files {
                 break;
@@ -382,7 +390,11 @@ impl FuzzyMatcher {
             let mut haystacks = Vec::new();
             for candidate_idx in indices.clone() {
                 let candidate = &candidates[candidate_idx];
-                if !folded_files && candidate.is_prematched_for(query) {
+                if !folded_files
+                    && candidate
+                        .prematched_for_query_arc()
+                        .is_some_and(|bound| prematched_cache.matches(bound))
+                {
                     prematched_indices.push(candidate_idx);
                 }
                 if smart_case {
@@ -451,12 +463,40 @@ impl FuzzyMatcher {
     }
 }
 
+/// Caches the last checked `Arc<str>` pointer for one query so candidates
+/// sharing a single query-bound `Arc<str>` avoid repeated O(Q) comparisons.
+struct PrematchedQueryCache<'q, 'c> {
+    query: &'q str,
+    last: Option<(&'c Arc<str>, bool)>,
+}
+
+impl<'q, 'c> PrematchedQueryCache<'q, 'c> {
+    fn new(query: &'q str) -> Self {
+        Self { query, last: None }
+    }
+
+    fn matches(&mut self, bound: &'c Arc<str>) -> bool {
+        if let Some((prev, matched)) = self.last
+            && Arc::ptr_eq(prev, bound)
+        {
+            return matched;
+        }
+        let matched = bound.as_ref() == self.query;
+        self.last = Some((bound, matched));
+        matched
+    }
+}
+
 /// Recognizes candidates that a query extends, using the same case and Latin
 /// folding as ordinary matching so `readme.mdx` still reaches `README.md`.
 pub(crate) struct OvershootQuery<'a> {
     query: Cow<'a, str>,
     normalize: bool,
     fold_case: bool,
+    /// Byte offset in `query` right after the last non-name character (0 if all
+    /// characters are name characters). A candidate matched as a prefix of
+    /// `query` was typed past with name characters iff `text.len() > name_tail_start`.
+    name_tail_start: usize,
 }
 
 impl<'a> OvershootQuery<'a> {
@@ -465,10 +505,16 @@ impl<'a> OvershootQuery<'a> {
     pub(crate) fn new(query: &'a str, typo_rescue: bool) -> Self {
         let normalize = normalize_for_matching(query) == query;
         let fold_case = typo_rescue || !query.chars().any(char::is_uppercase);
+        let query = normalize_case_for_matching(query, fold_case);
+        let name_tail_start = query
+            .char_indices()
+            .rfind(|&(_, c)| !is_name_char(c))
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
         Self {
-            query: normalize_case_for_matching(query, fold_case),
+            query,
             normalize,
             fold_case,
+            name_tail_start,
         }
     }
 
@@ -476,6 +522,9 @@ impl<'a> OvershootQuery<'a> {
     /// it and continues past it with name characters only, so a longer, closer
     /// candidate scores higher.
     pub(crate) fn score(&self, text: &str) -> Option<u32> {
+        if self.name_tail_start == self.query.len() {
+            return None;
+        }
         // Reject most candidates before normalizing all of them. ASCII
         // normalizes to itself, and normalizing the first character alone
         // yields the first normalized character, since combining marks only
@@ -512,19 +561,24 @@ impl<'a> OvershootQuery<'a> {
         if text.len() >= self.query.len() {
             return None;
         }
+        // Only a name extended by more of a name was typed past. A separator
+        // or shell syntax means the user went on to something else: a path
+        // inside a directory (`dir/file`), an option value (`of=file`), or a
+        // glob or brace expansion that Tab must still expand (`log*`).
+        // Since `query[name_tail_start..]` consists solely of name characters
+        // and any character ending at `name_tail_start` is a non-name character,
+        // `text.len() > name_tail_start` is equivalent to `text` ending with a
+        // name character and `query[text.len()..]` containing only name chars.
+        if text.len() <= self.name_tail_start {
+            return None;
+        }
         let head = self.query.get(..text.len())?;
         let matches = if self.fold_case {
             head.eq_ignore_ascii_case(&text)
         } else {
             head == text
         };
-        // Only a name extended by more of a name was typed past. A separator
-        // or shell syntax means the user went on to something else: a path
-        // inside a directory (`dir/file`), an option value (`of=file`), or a
-        // glob or brace expansion that Tab must still expand (`log*`).
-        let typed_past = text.chars().next_back().is_some_and(is_name_char)
-            && self.query[text.len()..].chars().all(is_name_char);
-        if !matches || !typed_past {
+        if !matches {
             return None;
         }
         Some(u32::try_from(text.chars().count()).unwrap_or(u32::MAX))
@@ -1892,5 +1946,81 @@ mod tests {
         m.include_collected_files(&candidates, "al", &mut matches);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].candidate_idx, 0);
+    }
+
+    #[test]
+    fn overshoot_tracks_multibyte_non_name_separator_boundary() {
+        let query = OvershootQuery::new("a§bc", false);
+        assert_eq!(query.score("a"), None);
+        assert_eq!(query.score("a§"), None);
+        assert_eq!(query.score("a§b"), Some(3));
+        assert_eq!(query.score("a§bc"), None);
+
+        let trailing_sep = OvershootQuery::new("abc§", false);
+        assert_eq!(trailing_sep.score("abc"), None);
+    }
+
+    #[test]
+    fn highlight_ranges_two_pointer_skips_empty_normalized_graphemes() {
+        let mut matcher = FuzzyMatcher::new();
+        // Whole-grapheme highlighting preserves combining marks on matched base characters.
+        let candidate = Candidate::parse_line("a\u{0301}b\u{0301}é\t\tfile");
+        let ranges = matcher.highlight_ranges(&candidate, "be", MatchMode::default());
+        let highlighted: Vec<&str> = ranges.iter().map(|r| &candidate.text[r.clone()]).collect();
+        assert_eq!(highlighted, vec!["b\u{0301}", "é"]);
+
+        // Leading standalone combining mark produces an empty `normalized` range at offset 0.
+        let leading = Candidate::parse_line("\u{0301}cafe\t\tfile");
+        let ranges = matcher.highlight_ranges(&leading, "cf", MatchMode::default());
+        let highlighted: Vec<&str> = ranges.iter().map(|r| &leading.text[r.clone()]).collect();
+        assert_eq!(highlighted, vec!["c", "f"]);
+
+        // Control character before a combining mark creates an interior empty `normalized` range.
+        let interior = Candidate::parse_line("a\n\u{0301}é\t\tfile");
+        let ranges = matcher.highlight_ranges(&interior, "ae", MatchMode::default());
+        let highlighted: Vec<&str> = ranges.iter().map(|r| &interior.text[r.clone()]).collect();
+        assert_eq!(highlighted, vec!["a", "é"]);
+    }
+
+    #[test]
+    fn prematched_shared_and_distinct_arc_queries_switch_cleanly() {
+        let shared_match: Arc<str> = Arc::from("sub/long-query");
+        let shared_other: Arc<str> = Arc::from("sub/different");
+        let distinct_match: Arc<str> = Arc::from("sub/long-query");
+
+        let make_file = |name: &str, bound: Option<Arc<str>>| {
+            let mut c = Candidate::parse_line(&format!("{name}\tfile\tfile"));
+            c.literal_path = Some(crate::candidate::LiteralPath {
+                path: std::path::PathBuf::from(name),
+                ignore_case: false,
+            });
+            c.set_prematched_for_query(bound);
+            c
+        };
+
+        let candidates = vec![
+            make_file("first_unmatched", Some(Arc::clone(&shared_match))),
+            make_file("second_shared_match", Some(Arc::clone(&shared_match))),
+            make_file("third_other", Some(Arc::clone(&shared_other))),
+            make_file("fourth_other_shared", Some(Arc::clone(&shared_other))),
+            make_file("fifth_distinct_match", Some(distinct_match)),
+        ];
+
+        let mut matcher = FuzzyMatcher::new();
+        let filtered = matcher.filter_matches(&candidates, "sub/long-query", None);
+        let idxs: Vec<usize> = filtered.iter().map(|m| m.candidate_idx).collect();
+        assert_eq!(idxs.len(), 3);
+        assert!(idxs.contains(&0) && idxs.contains(&1) && idxs.contains(&4));
+
+        // Pre-populate index 0 as already matched so `include_collected_files` skips it first.
+        let mut collected = vec![ScoredMatch {
+            candidate_idx: 0,
+            score: 100,
+        }];
+        matcher.include_collected_files(&candidates, "sub/long-query", &mut collected);
+        let idxs: Vec<usize> = collected.iter().map(|m| m.candidate_idx).collect();
+        assert_eq!(idxs.len(), 3);
+        assert_eq!(idxs.iter().filter(|&&i| i == 0).count(), 1);
+        assert!(idxs.contains(&1) && idxs.contains(&4));
     }
 }
