@@ -662,12 +662,10 @@ impl DirectoryListing {
 }
 
 #[derive(Debug)]
-struct LruNode {
+struct CachedListingEntry {
     key: Arc<Path>,
     listing: Arc<DirectoryListing>,
     bytes: usize,
-    prev: Option<usize>,
-    next: Option<usize>,
 }
 
 /// Result of a bounded directory cache lookup.
@@ -686,10 +684,7 @@ fn has_parent_dir(path: &Path) -> bool {
 #[derive(Debug)]
 pub struct DirectoryListingCache {
     index: HashMap<Arc<Path>, usize>,
-    slots: Vec<Option<LruNode>>,
-    free_slots: Vec<usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
+    lru: crate::cache::LruSlab<CachedListingEntry>,
     max_dirs: usize,
     max_bytes: usize,
     total_bytes: usize,
@@ -716,10 +711,7 @@ impl DirectoryListingCache {
     pub fn new(max_dirs: usize, max_bytes: usize) -> Self {
         Self {
             index: HashMap::new(),
-            slots: Vec::new(),
-            free_slots: Vec::new(),
-            head: None,
-            tail: None,
+            lru: crate::cache::LruSlab::default(),
             max_dirs: max_dirs.max(1),
             max_bytes: max_bytes.max(1),
             total_bytes: 0,
@@ -730,28 +722,22 @@ impl DirectoryListingCache {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.index.len()
+        self.lru.len()
     }
 
     #[cfg(test)]
     fn order_paths(&self) -> Vec<PathBuf> {
-        let mut out = Vec::with_capacity(self.index.len());
-        let mut cur = self.head;
-        while let Some(slot) = cur {
-            let Some(node) = self.slots[slot].as_ref() else {
-                break;
-            };
-            out.push(node.key.to_path_buf());
-            cur = node.next;
-        }
-        out
+        self.lru
+            .iter_slots()
+            .map(|(_, entry)| entry.key.to_path_buf())
+            .collect()
     }
 
     pub fn has_fresh(&self, directory: &Path) -> bool {
         self.index
             .get(directory)
-            .and_then(|&slot| self.slots[slot].as_ref())
-            .is_some_and(|node| node.listing.is_fresh())
+            .and_then(|&slot| self.lru.get(slot))
+            .is_some_and(|entry| entry.listing.is_fresh())
     }
 
     #[cfg(test)]
@@ -759,61 +745,10 @@ impl DirectoryListingCache {
         self.read_dir_count
     }
 
-    fn unlink(&mut self, slot: usize) {
-        let (prev, next) = {
-            let Some(node) = self.slots[slot].as_mut() else {
-                return;
-            };
-            (node.prev.take(), node.next.take())
-        };
-        match prev {
-            Some(p) => {
-                if let Some(p_node) = self.slots[p].as_mut() {
-                    p_node.next = next;
-                }
-            }
-            None => self.head = next,
-        }
-        match next {
-            Some(n) => {
-                if let Some(n_node) = self.slots[n].as_mut() {
-                    n_node.prev = prev;
-                }
-            }
-            None => self.tail = prev,
-        }
-    }
-
-    fn push_tail(&mut self, slot: usize) {
-        if let Some(old_tail) = self.tail {
-            if let Some(tail_node) = self.slots[old_tail].as_mut() {
-                tail_node.next = Some(slot);
-            }
-            if let Some(node) = self.slots[slot].as_mut() {
-                node.prev = Some(old_tail);
-                node.next = None;
-            }
-            self.tail = Some(slot);
-        } else {
-            self.head = Some(slot);
-            self.tail = Some(slot);
-        }
-    }
-
-    fn touch_slot(&mut self, slot: usize) {
-        if self.tail == Some(slot) {
-            return;
-        }
-        self.unlink(slot);
-        self.push_tail(slot);
-    }
-
     fn remove_slot(&mut self, slot: usize) {
-        self.unlink(slot);
-        if let Some(node) = self.slots[slot].take() {
-            self.index.remove(&node.key);
-            self.total_bytes = self.total_bytes.saturating_sub(node.bytes);
-            self.free_slots.push(slot);
+        if let Some(entry) = self.lru.remove(slot) {
+            self.index.remove(&entry.key);
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
         }
     }
 
@@ -832,9 +767,9 @@ impl DirectoryListingCache {
         {
             return;
         }
-        let eviction_limit = self.index.len();
+        let eviction_limit = self.lru.len();
         for _ in 0..eviction_limit {
-            if self.index.len() < self.max_dirs
+            if self.lru.len() < self.max_dirs
                 && self
                     .total_bytes
                     .checked_add(entry_bytes)
@@ -842,30 +777,19 @@ impl DirectoryListingCache {
             {
                 break;
             }
-            let Some(oldest) = self.head else {
+            let Some(oldest) = self.lru.head() else {
                 break;
             };
             self.remove_slot(oldest);
         }
         let key: Arc<Path> = Arc::from(listing.directory.as_path());
-        let node = LruNode {
+        let slot = self.lru.push_back(CachedListingEntry {
             key: Arc::clone(&key),
             listing,
             bytes: entry_bytes,
-            prev: None,
-            next: None,
-        };
-        let slot = if let Some(reused) = self.free_slots.pop() {
-            self.slots[reused] = Some(node);
-            reused
-        } else {
-            let idx = self.slots.len();
-            self.slots.push(Some(node));
-            idx
-        };
+        });
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.index.insert(key, slot);
-        self.push_tail(slot);
     }
 
     /// Return a fresh `DirectoryListing` for `directory`, enumerating from disk
@@ -897,14 +821,14 @@ impl DirectoryListingCache {
             return Ok(CacheLookup::StreamDirect);
         }
         if let Some(&slot) = self.index.get(directory) {
-            if let Some(node) = self.slots[slot].as_ref()
-                && node.listing.is_fresh()
+            if let Some(entry) = self.lru.get(slot)
+                && entry.listing.is_fresh()
             {
-                if node.listing.scanned_entries > max_entries {
+                if entry.listing.scanned_entries > max_entries {
                     return Err(CollectionError::LimitExceeded);
                 }
-                let hit = Arc::clone(&node.listing);
-                self.touch_slot(slot);
+                let hit = Arc::clone(&entry.listing);
+                self.lru.touch(slot);
                 return Ok(CacheLookup::Listing(hit));
             }
             self.remove_slot(slot);
@@ -2218,7 +2142,7 @@ mod tests {
         // Reinserting reuses freed slots without growing slots past max_dirs.
         lru.insert(Arc::new(l2));
         lru.insert(Arc::new(l3));
-        assert!(lru.slots.len() <= 3);
+        assert!(lru.lru.slot_capacity() <= 3);
     }
 
     #[test]

@@ -109,7 +109,7 @@ struct LruNode<T> {
 
 /// Index-backed doubly-linked list for O(1) LRU promotion, removal, and oldest eviction.
 #[derive(Debug)]
-struct LruSlab<T> {
+pub(crate) struct LruSlab<T> {
     slots: Vec<Option<LruNode<T>>>,
     free_slots: Vec<usize>,
     head: Option<usize>,
@@ -130,20 +130,25 @@ impl<T> Default for LruSlab<T> {
 }
 
 impl<T> LruSlab<T> {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.len
     }
 
     #[cfg(test)]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    fn head(&self) -> Option<usize> {
+    #[cfg(test)]
+    pub(crate) fn slot_capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(crate) fn head(&self) -> Option<usize> {
         self.head
     }
 
-    fn get(&self, slot: usize) -> Option<&T> {
+    pub(crate) fn get(&self, slot: usize) -> Option<&T> {
         self.slots.get(slot)?.as_ref().map(|n| &n.value)
     }
 
@@ -188,7 +193,7 @@ impl<T> LruSlab<T> {
         }
     }
 
-    fn push_back(&mut self, value: T) -> usize {
+    pub(crate) fn push_back(&mut self, value: T) -> usize {
         let node = LruNode {
             value,
             prev: None,
@@ -207,7 +212,7 @@ impl<T> LruSlab<T> {
         slot
     }
 
-    fn touch(&mut self, slot: usize) {
+    pub(crate) fn touch(&mut self, slot: usize) {
         if self.tail == Some(slot) {
             return;
         }
@@ -215,7 +220,7 @@ impl<T> LruSlab<T> {
         self.link_tail(slot);
     }
 
-    fn remove(&mut self, slot: usize) -> Option<T> {
+    pub(crate) fn remove(&mut self, slot: usize) -> Option<T> {
         self.unlink(slot);
         let node = self.slots[slot].take()?;
         self.free_slots.push(slot);
@@ -223,7 +228,7 @@ impl<T> LruSlab<T> {
         Some(node.value)
     }
 
-    fn iter_slots(&self) -> LruSlotIter<'_, T> {
+    pub(crate) fn iter_slots(&self) -> LruSlotIter<'_, T> {
         LruSlotIter {
             slab: self,
             cur: self.head,
@@ -231,7 +236,7 @@ impl<T> LruSlab<T> {
     }
 }
 
-struct LruSlotIter<'a, T> {
+pub(crate) struct LruSlotIter<'a, T> {
     slab: &'a LruSlab<T>,
     cur: Option<usize>,
 }
