@@ -72,6 +72,9 @@ impl FilesystemQuery {
             TokenTopology::OsPath => {}
         }
         let prefix = lexical.prefix_to_cursor.as_str();
+        if prefix.starts_with('~') {
+            return None;
+        }
         Some(Self {
             cwd: cwd.to_path_buf(),
             path_prefix: prefix.to_string(),
@@ -128,14 +131,11 @@ impl FilesystemQuery {
                     let Some(listing) = res? else {
                         return Ok(CacheLookup::NotFound);
                     };
-                    if listing.scanned_entries > max_entries {
-                        return Err(CollectionError::LimitExceeded);
-                    }
-                    let shared = Arc::new(listing);
-                    if shared.directory == abs_dir {
+                    if listing.directory == abs_dir {
+                        let shared = Arc::new(listing);
                         cache.insert(Arc::clone(&shared));
+                        return Ok(CacheLookup::Listing(shared));
                     }
-                    return Ok(CacheLookup::Listing(shared));
                 }
                 cache.lookup_or_read(abs_dir, max_entries, is_cancelled)
             },
@@ -247,9 +247,6 @@ impl FilesystemQuery {
             let abs_dir = self.cwd.join(directory);
             let mut display_directory = String::with_capacity(insertion_directory.len());
             push_display(&mut display_directory, insertion_directory);
-            if !self.options.ignore_parent_case {
-                collector.common_display_prefix_len = display_directory.len();
-            }
             let visited =
                 source.visit_dir(&abs_dir, &mut remaining_entries, &mut |name, is_dir| {
                     collector.push_entry(directory, &abs_dir, &display_directory, name, is_dir)
@@ -290,13 +287,25 @@ impl FilesystemQuery {
                 return Err(CollectionError::Cancelled);
             }
             let Component::Normal(name) = component else {
+                if directories.len() <= 1 {
+                    if let Some(path) = directories.first_mut() {
+                        path.push(component.as_os_str());
+                        budget
+                            .checked_sub(size_of::<PathBuf>() + path.capacity())
+                            .ok_or(CollectionError::LimitExceeded)?;
+                    }
+                    continue;
+                }
                 let mut remaining_bytes = budget;
-                let mut seen = HashSet::with_capacity(directories.len());
+                let mut seen: HashSet<DirIdentity> = HashSet::with_capacity(directories.len());
                 let mut deduped = Vec::with_capacity(directories.len());
                 for mut path in directories {
                     if source.is_cancelled() {
                         return Err(CollectionError::Cancelled);
                     }
+                    remaining_dir_opens = remaining_dir_opens
+                        .checked_sub(1)
+                        .ok_or(CollectionError::LimitExceeded)?;
                     path.push(component.as_os_str());
                     remaining_bytes = remaining_bytes
                         .checked_sub(size_of::<PathBuf>() + path.capacity())
@@ -312,8 +321,8 @@ impl FilesystemQuery {
                 return Ok(Vec::new());
             };
             let folded: Vec<_> = fold(name).collect();
-            let mut matches = Vec::new();
-            let mut seen = HashSet::new();
+            let mut matches: Vec<PathBuf> = Vec::new();
+            let mut seen: HashMap<DirIdentity, (usize, bool)> = HashMap::new();
             let mut remaining_bytes = budget;
             for path in directories {
                 if source.is_cancelled() {
@@ -325,10 +334,25 @@ impl FilesystemQuery {
                 let abs_path = self.cwd.join(&path);
                 let _ =
                     source.visit_dir(&abs_path, remaining_entries, &mut |entry_name, is_dir| {
-                        if fold(entry_name).eq(folded.iter().copied()) && is_dir() {
+                        if fold(entry_name).eq(folded.iter().copied()) && is_dir()? {
                             let next = path.join(entry_name);
                             let abs_next = abs_path.join(entry_name);
-                            if !seen.insert(dir_identity(&abs_next)) {
+                            let identity = dir_identity(&abs_next);
+                            let exact = entry_name == name;
+                            if let Some(&(existing_idx, existing_exact)) = seen.get(&identity) {
+                                let prefer_new = (!exact, next.as_os_str())
+                                    .cmp(&(!existing_exact, matches[existing_idx].as_os_str()))
+                                    .is_lt();
+                                if prefer_new {
+                                    let extra = next
+                                        .capacity()
+                                        .saturating_sub(matches[existing_idx].capacity());
+                                    remaining_bytes = remaining_bytes
+                                        .checked_sub(extra)
+                                        .ok_or(CollectionError::LimitExceeded)?;
+                                    matches[existing_idx] = next;
+                                    seen.insert(identity, (existing_idx, exact));
+                                }
                                 return Ok(());
                             }
                             if matches.len() >= MAX_RESOLVED_DIRS {
@@ -337,7 +361,9 @@ impl FilesystemQuery {
                             remaining_bytes = remaining_bytes
                                 .checked_sub(size_of::<PathBuf>() + next.capacity())
                                 .ok_or(CollectionError::LimitExceeded)?;
+                            let idx = matches.len();
                             matches.push(next);
+                            seen.insert(identity, (idx, exact));
                         }
                         Ok(())
                     })?;
@@ -529,11 +555,11 @@ enum ListingRead {
 /// spelling is performed separately at query time.
 #[derive(Debug, Clone)]
 pub struct DirectoryListing {
-    pub directory: PathBuf,
-    pub stamp: Option<DirStamp>,
-    pub entries: Arc<[DirectoryEntry]>,
-    pub scanned_entries: usize,
-    pub retained_bytes: usize,
+    pub(crate) directory: PathBuf,
+    pub(crate) stamp: Option<DirStamp>,
+    pub(crate) entries: Arc<[DirectoryEntry]>,
+    pub(crate) scanned_entries: usize,
+    pub(crate) retained_bytes: usize,
 }
 
 impl DirectoryListing {
@@ -581,6 +607,9 @@ impl DirectoryListing {
             return Ok(ListingRead::NotFound);
         };
         let dir_overhead = directory.as_os_str().len().saturating_mul(2);
+        if dir_overhead > max_bytes {
+            return Ok(ListingRead::TooLarge);
+        }
         let mut entries = Vec::new();
         let mut scanned_entries = 0usize;
         let mut retained_bytes = 0usize;
@@ -644,8 +673,12 @@ struct LruNode {
 /// Result of a bounded directory cache lookup.
 enum CacheLookup {
     NotFound,
-    TooLarge,
+    StreamDirect,
     Listing(Arc<DirectoryListing>),
+}
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 /// Bounded O(1) LRU cache of query-independent `DirectoryListing`s with `DirStamp`
@@ -791,16 +824,21 @@ impl DirectoryListingCache {
     }
 
     fn insert(&mut self, listing: Arc<DirectoryListing>) {
+        self.remove_entry(&listing.directory);
         let entry_bytes = cache_entry_bytes(&listing);
-        if listing.stamp.is_none() || entry_bytes > self.max_bytes {
-            self.remove_entry(&listing.directory);
+        if listing.stamp.is_none()
+            || has_parent_dir(&listing.directory)
+            || entry_bytes > self.max_bytes
+        {
             return;
         }
-        self.remove_entry(&listing.directory);
         let eviction_limit = self.index.len();
         for _ in 0..eviction_limit {
             if self.index.len() < self.max_dirs
-                && self.total_bytes.saturating_add(entry_bytes) <= self.max_bytes
+                && self
+                    .total_bytes
+                    .checked_add(entry_bytes)
+                    .is_some_and(|total| total <= self.max_bytes)
             {
                 break;
             }
@@ -840,7 +878,7 @@ impl DirectoryListingCache {
     ) -> Result<Option<Arc<DirectoryListing>>, CollectionError> {
         match self.lookup_or_read(directory, MAX_SCANNED_ENTRIES, is_cancelled)? {
             CacheLookup::Listing(listing) => Ok(Some(listing)),
-            CacheLookup::NotFound | CacheLookup::TooLarge => Ok(None),
+            CacheLookup::NotFound | CacheLookup::StreamDirect => Ok(None),
         }
     }
 
@@ -852,6 +890,11 @@ impl DirectoryListingCache {
     ) -> Result<CacheLookup, CollectionError> {
         if is_cancelled() {
             return Err(CollectionError::Cancelled);
+        }
+        // Unnormalized `..` paths would pollute the LRU cache under duplicate
+        // aliases for the same physical directory; stream them directly instead.
+        if has_parent_dir(directory) {
+            return Ok(CacheLookup::StreamDirect);
         }
         if let Some(&slot) = self.index.get(directory) {
             if let Some(node) = self.slots[slot].as_ref()
@@ -878,7 +921,7 @@ impl DirectoryListingCache {
             &|path| fs::read_dir(path),
         )? {
             ListingRead::NotFound => Ok(CacheLookup::NotFound),
-            ListingRead::TooLarge => Ok(CacheLookup::TooLarge),
+            ListingRead::TooLarge => Ok(CacheLookup::StreamDirect),
             ListingRead::Listing(listing) => {
                 let shared = Arc::new(listing);
                 self.insert(Arc::clone(&shared));
@@ -905,7 +948,6 @@ struct CandidateCollector<'a> {
     budget: usize,
     retained_bytes: usize,
     shared_query: Option<Arc<str>>,
-    common_display_prefix_len: usize,
     candidates: Vec<Candidate>,
 }
 
@@ -916,8 +958,7 @@ impl<'a> CandidateCollector<'a> {
         } else {
             Vec::new()
         };
-        let shared_query = (bind_query && !query.insertion_prefix.is_empty())
-            .then(|| Arc::from(query.insertion_prefix.as_str()));
+        let shared_query = bind_query.then(|| Arc::from(query.insertion_prefix.as_str()));
         Self {
             query,
             basename,
@@ -925,7 +966,6 @@ impl<'a> CandidateCollector<'a> {
             budget,
             retained_bytes: 0,
             shared_query,
-            common_display_prefix_len: 0,
             candidates: Vec::new(),
         }
     }
@@ -936,7 +976,7 @@ impl<'a> CandidateCollector<'a> {
         abs_dir: &Path,
         display_directory: &str,
         name_text: &str,
-        is_directory: impl FnOnce() -> bool,
+        is_directory: impl FnOnce() -> Result<bool, CollectionError>,
     ) -> Result<(), CollectionError> {
         if !self.query.options.include_hidden
             && name_text.starts_with('.')
@@ -954,7 +994,7 @@ impl<'a> CandidateCollector<'a> {
         {
             return Ok(());
         }
-        let is_directory = is_directory();
+        let is_directory = is_directory()?;
         let path = if self.query.options.absolute_insertion {
             abs_dir.join(name_text)
         } else {
@@ -1007,15 +1047,15 @@ impl<'a> CandidateCollector<'a> {
     }
 
     fn finish(mut self) -> Vec<Candidate> {
-        let skip = self.common_display_prefix_len;
-        self.candidates
-            .sort_by(|a, b| a.text.as_bytes()[skip..].cmp(&b.text.as_bytes()[skip..]));
+        self.candidates.sort_by(|a, b| a.text.cmp(&b.text));
         self.candidates
     }
 }
 
-type EntryVisitor<'a> =
-    &'a mut dyn FnMut(&str, &mut dyn FnMut() -> bool) -> Result<(), CollectionError>;
+type EntryVisitor<'a> = &'a mut dyn FnMut(
+    &str,
+    &mut dyn FnMut() -> Result<bool, CollectionError>,
+) -> Result<(), CollectionError>;
 
 trait DirSource {
     fn is_cancelled(&self) -> bool;
@@ -1026,6 +1066,35 @@ trait DirSource {
         remaining_entries: &mut usize,
         visitor: EntryVisitor<'_>,
     ) -> Result<Option<(PathBuf, Option<DirStamp>)>, CollectionError>;
+}
+
+fn stream_dir<I: Iterator<Item = io::Result<fs::DirEntry>>>(
+    read_directory: &impl Fn(&Path) -> io::Result<I>,
+    abs_dir: &Path,
+    remaining_entries: &mut usize,
+    is_cancelled: &dyn Fn() -> bool,
+    visitor: EntryVisitor<'_>,
+) -> Result<(), CollectionError> {
+    let Some(entries) = open_directory(read_directory, abs_dir)? else {
+        return Ok(());
+    };
+    let mut seen = 0usize;
+    for entry in entries {
+        if seen.is_multiple_of(64) && is_cancelled() {
+            return Err(CollectionError::Cancelled);
+        }
+        seen = seen.saturating_add(1);
+        *remaining_entries = remaining_entries
+            .checked_sub(1)
+            .ok_or(CollectionError::LimitExceeded)?;
+        let entry = entry.map_err(CollectionError::ReadDirectory)?;
+        let name = entry.file_name();
+        let Some(name_text) = name.to_str() else {
+            continue;
+        };
+        visitor(name_text, &mut || Ok(is_directory(&entry)))?;
+    }
+    Ok(())
 }
 
 struct StreamingSource<'a, F> {
@@ -1047,53 +1116,15 @@ where
         remaining_entries: &mut usize,
         visitor: EntryVisitor<'_>,
     ) -> Result<Option<(PathBuf, Option<DirStamp>)>, CollectionError> {
-        let Some(entries) = open_directory(self.read_directory, abs_dir)? else {
-            return Ok(None);
-        };
-        for entry in entries {
-            *remaining_entries = remaining_entries
-                .checked_sub(1)
-                .ok_or(CollectionError::LimitExceeded)?;
-            let entry = entry.map_err(CollectionError::ReadDirectory)?;
-            let name = entry.file_name();
-            let Some(name_text) = name.to_str() else {
-                continue;
-            };
-            visitor(name_text, &mut || is_directory(&entry))?;
-        }
+        stream_dir(
+            self.read_directory,
+            abs_dir,
+            remaining_entries,
+            &|| false,
+            visitor,
+        )?;
         Ok(None)
     }
-}
-
-fn stream_dir_cancellable(
-    abs_dir: &Path,
-    remaining_entries: &mut usize,
-    is_cancelled: &dyn Fn() -> bool,
-    visitor: EntryVisitor<'_>,
-) -> Result<(), CollectionError> {
-    if is_cancelled() {
-        return Err(CollectionError::Cancelled);
-    }
-    let Some(entries) = open_directory(&|p| fs::read_dir(p), abs_dir)? else {
-        return Ok(());
-    };
-    let mut seen = 0usize;
-    for entry in entries {
-        if seen.is_multiple_of(64) && is_cancelled() {
-            return Err(CollectionError::Cancelled);
-        }
-        seen = seen.saturating_add(1);
-        *remaining_entries = remaining_entries
-            .checked_sub(1)
-            .ok_or(CollectionError::LimitExceeded)?;
-        let entry = entry.map_err(CollectionError::ReadDirectory)?;
-        let name = entry.file_name();
-        let Some(name_text) = name.to_str() else {
-            continue;
-        };
-        visitor(name_text, &mut || is_directory(&entry))?;
-    }
-    Ok(())
 }
 
 struct CachedSource<'a> {
@@ -1115,19 +1146,16 @@ impl DirSource for CachedSource<'_> {
         if (self.is_cancelled)() {
             return Err(CollectionError::Cancelled);
         }
-        // Unnormalized `..` paths would pollute the LRU cache under duplicate
-        // aliases for the same physical directory; stream them directly instead.
-        if abs_dir
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            stream_dir_cancellable(abs_dir, remaining_entries, self.is_cancelled, visitor)?;
-            return Ok(None);
-        }
         match (self.lookup)(abs_dir, *remaining_entries)? {
             CacheLookup::NotFound => Ok(None),
-            CacheLookup::TooLarge => {
-                stream_dir_cancellable(abs_dir, remaining_entries, self.is_cancelled, visitor)?;
+            CacheLookup::StreamDirect => {
+                stream_dir(
+                    &|p| fs::read_dir(p),
+                    abs_dir,
+                    remaining_entries,
+                    self.is_cancelled,
+                    visitor,
+                )?;
                 Ok(None)
             }
             CacheLookup::Listing(listing) => {
@@ -1139,17 +1167,12 @@ impl DirSource for CachedSource<'_> {
                     if idx.is_multiple_of(64) && (self.is_cancelled)() {
                         return Err(CollectionError::Cancelled);
                     }
-                    let mut stat_cancelled = false;
                     visitor(&entry.name, &mut || {
                         if entry.kind == EntryKind::Unknown && (self.is_cancelled)() {
-                            stat_cancelled = true;
-                            return false;
+                            return Err(CollectionError::Cancelled);
                         }
-                        entry.is_directory_with_scratch(&mut scratch)
+                        Ok(entry.is_directory_with_scratch(&mut scratch))
                     })?;
-                    if stat_cancelled {
-                        return Err(CollectionError::Cancelled);
-                    }
                 }
                 Ok(Some((listing.directory.clone(), listing.stamp)))
             }
@@ -1782,8 +1805,14 @@ mod tests {
         let r4 = q4.collect_cached(&mut cache, &never_cancel).unwrap();
         assert_eq!(cache.read_dir_count(), 1);
         assert!(r4.candidates.iter().any(|c| c.text == ".hidden"));
-        // Empty insertion_prefix skips per-candidate Box<CandidateExtras> allocation.
-        assert!(r4.candidates.iter().all(|c| c.extras.is_none()));
+        // Even an empty insertion_prefix binds `prematched_for_query` to `Some("")`
+        // so reusing this cached set under a non-empty query cannot resurrect
+        // non-matching entries via `is_none_or`.
+        assert!(
+            r4.candidates
+                .iter()
+                .all(|c| c.prematched_for_query() == Some(""))
+        );
 
         // Streaming collect() leaves extras as None, matching legacy uncached behavior.
         let uncached = q1.collect().unwrap();
@@ -2350,19 +2379,32 @@ mod tests {
         assert!(col_none.candidates.is_empty());
         assert_eq!(cache_none.read_dir_count(), 0);
 
-        // Precomputed listing whose inner directory disagrees with abs_dir is not cached.
+        // Precomputed listing whose inner directory disagrees with abs_dir is ignored
+        // and falls back to reading the requested directory (never leaking foreign entries).
         let mut cache_mismatch = DirectoryListingCache::default();
         let other_dir = tempfile::tempdir().unwrap();
-        let mut bad_dir_listing = listing;
-        bad_dir_listing.directory = other_dir.path().to_path_buf();
-        let _ = query
+        std::fs::write(other_dir.path().join("foreign.txt"), "").unwrap();
+        let foreign_listing = DirectoryListing::read_cancellable(other_dir.path(), &|| false)
+            .unwrap()
+            .unwrap();
+        let col_mismatch = query
             .collect_cached_with_precomputed(
                 &mut cache_mismatch,
-                Some((dir.path().to_path_buf(), Ok(Some(bad_dir_listing)))),
+                Some((dir.path().to_path_buf(), Ok(Some(foreign_listing)))),
                 &|| false,
             )
             .unwrap();
-        assert_eq!(cache_mismatch.len(), 0);
+        assert_eq!(cache_mismatch.read_dir_count(), 1);
+        assert_eq!(col_mismatch.candidates.len(), 1);
+        assert_eq!(col_mismatch.candidates[0].text, "alpha.txt");
+        assert_eq!(
+            col_mismatch
+                .listed_directory
+                .as_ref()
+                .map(|(p, _)| p.as_path()),
+            Some(dir.path())
+        );
+        let _ = listing;
 
         // Precomputed listing for a different directory falls back to reading target dir.
         let mut cache2 = DirectoryListingCache::default();
@@ -2704,5 +2746,176 @@ mod tests {
             let names: Vec<&str> = ordered.candidates.iter().map(|c| c.text.as_str()).collect();
             assert_eq!(names, ["A/z.txt", "a/a.txt"]);
         }
+
+        // 8. `from_lexical` rejects tilde prefixes (`~/...`) because tilde expansion
+        //    belongs to the shell adapter rather than probing `$cwd/~/...`.
+        let tilde_lex = LexicalFacts {
+            buffer: "ls ~/Doc".into(),
+            cursor_byte: "ls ~/Doc".len(),
+            offset_encoding: crate::domain::OffsetEncoding::Utf8Bytes,
+            word_span: crate::domain::EditSpan { start: 3, end: 8 },
+            prefix_to_cursor: "~/Doc".into(),
+            quote_state: QuoteState::Unquoted,
+            command_position: crate::domain::CommandPosition::Argument,
+            command_context: Some("ls".into()),
+            token_topology: TokenTopology::OsPath,
+            context_support: ContextSupport::Verified,
+        };
+        assert!(
+            FilesystemQuery::from_lexical(&tilde_lex, root.path(), FilesystemOptions::default())
+                .is_none()
+        );
+
+        // 9. `..` paths consume matching precomputed worker listings without re-reading
+        //    disk, while still refusing to insert `..` aliases into the LRU cache.
+        let parent_root = tempfile::tempdir().unwrap();
+        let child_dir = parent_root.path().join("child");
+        let sibling_dir = parent_root.path().join("sibling");
+        std::fs::create_dir(&child_dir).unwrap();
+        std::fs::create_dir(&sibling_dir).unwrap();
+        std::fs::write(sibling_dir.join("greet.txt"), "").unwrap();
+        let rel_query = FilesystemQuery {
+            cwd: child_dir.clone(),
+            path_prefix: format!("..{MAIN_SEPARATOR}sibling{MAIN_SEPARATOR}gr"),
+            insertion_prefix: format!("..{MAIN_SEPARATOR}sibling{MAIN_SEPARATOR}gr"),
+            options: FilesystemOptions::default(),
+        };
+        let target_dir = rel_query.single_target_directory().unwrap();
+        let pre_listing = DirectoryListing::read_cancellable(&target_dir, &|| false)
+            .unwrap()
+            .unwrap();
+        let mut rel_cache = DirectoryListingCache::default();
+        let rel_out = rel_query
+            .collect_cached_with_precomputed(
+                &mut rel_cache,
+                Some((target_dir, Ok(Some(pre_listing)))),
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(rel_out.candidates.len(), 1);
+        assert_eq!(rel_cache.read_dir_count(), 0);
+        assert_eq!(rel_cache.len(), 0);
+
+        // 10. Repeated `../` on a single path does not trip MAX_PARENT_DIR_OPENS or
+        //     run per-step metadata, while branched distinct `../` chains remain bounded.
+        let linear_up = format!("{}z", format!("..{MAIN_SEPARATOR}").repeat(200));
+        let linear_query = FilesystemQuery {
+            cwd: child_dir.clone(),
+            path_prefix: linear_up.clone(),
+            insertion_prefix: linear_up,
+            options: FilesystemOptions {
+                ignore_parent_case: true,
+                ..Default::default()
+            },
+        };
+        let mut linear_cache = DirectoryListingCache::default();
+        assert!(
+            linear_query
+                .collect_cached(&mut linear_cache, &|| false)
+                .is_ok()
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            // Distinct symlink targets `d` and `D` pointing to different nested trees
+            // stay branched across `..` steps and hit MAX_PARENT_DIR_OPENS.
+            let branch_root = tempfile::tempdir().unwrap();
+            let mut p1 = branch_root.path().join("t1");
+            let mut p2 = branch_root.path().join("t2");
+            for i in 0..70 {
+                p1 = p1.join(format!("l{i}"));
+                p2 = p2.join(format!("l{i}"));
+            }
+            std::fs::create_dir_all(&p1).unwrap();
+            std::fs::create_dir_all(&p2).unwrap();
+            std::os::unix::fs::symlink(&p1, branch_root.path().join("d")).unwrap();
+            std::os::unix::fs::symlink(&p2, branch_root.path().join("D")).unwrap();
+            let up_prefix = format!(
+                "d{MAIN_SEPARATOR}{}z",
+                format!("..{MAIN_SEPARATOR}").repeat(70)
+            );
+            let branch_query = FilesystemQuery {
+                cwd: branch_root.path().into(),
+                path_prefix: up_prefix.clone(),
+                insertion_prefix: up_prefix,
+                options: FilesystemOptions {
+                    ignore_parent_case: true,
+                    ..Default::default()
+                },
+            };
+            let mut branch_cache = DirectoryListingCache::default();
+            assert!(matches!(
+                branch_query.collect_cached(&mut branch_cache, &|| false),
+                Err(CollectionError::LimitExceeded)
+            ));
+
+            // 11. Exact case spelling deterministically beats a physical-dir alias.
+            let alias_root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(alias_root.path().join("Foo")).unwrap();
+            std::fs::write(alias_root.path().join("Foo/bar.txt"), "").unwrap();
+            std::os::unix::fs::symlink("Foo", alias_root.path().join("foo")).unwrap();
+            let mut alias_cache = DirectoryListingCache::default();
+            for (typed, expected) in [
+                ("foo/b", "foo/bar.txt"),
+                ("Foo/b", "Foo/bar.txt"),
+                ("FOO/b", "Foo/bar.txt"),
+            ] {
+                let q = FilesystemQuery {
+                    cwd: alias_root.path().into(),
+                    path_prefix: typed.into(),
+                    insertion_prefix: typed.into(),
+                    options: FilesystemOptions {
+                        ignore_parent_case: true,
+                        ..Default::default()
+                    },
+                };
+                let res = q.collect_cached(&mut alias_cache, &|| false).unwrap();
+                assert_eq!(res.candidates.len(), 1);
+                assert_eq!(res.candidates[0].text, expected);
+            }
+        }
+
+        // 12. Empty directory whose path overhead exceeds cache max_bytes returns Ok(None)
+        //     from `get_or_read`, while exact-fit `max_bytes == dir_overhead` succeeds.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let exact_overhead = empty_dir.path().as_os_str().len().saturating_mul(2);
+        let mut microscopic_cache = DirectoryListingCache::new(4, exact_overhead.saturating_sub(1));
+        assert!(
+            microscopic_cache
+                .get_or_read(empty_dir.path(), &|| false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(microscopic_cache.len(), 0);
+        let mut exact_fit_cache = DirectoryListingCache::new(4, exact_overhead);
+        assert!(
+            exact_fit_cache
+                .get_or_read(empty_dir.path(), &|| false)
+                .unwrap()
+                .is_some()
+        );
+
+        // 13. Streaming fallback with >64 entries respects cancellation mid-enumeration.
+        let large_stream = tempfile::tempdir().unwrap();
+        for i in 0..80 {
+            std::fs::write(large_stream.path().join(format!("entry_{i:03}.txt")), "").unwrap();
+        }
+        let stream_query = FilesystemQuery {
+            cwd: large_stream.path().into(),
+            path_prefix: "entry_".into(),
+            insertion_prefix: "entry_".into(),
+            options: FilesystemOptions::default(),
+        };
+        let mut tiny_stream_cache = DirectoryListingCache::new(4, 1);
+        let stream_calls = std::cell::Cell::new(0usize);
+        let cancel_mid_stream = || {
+            let n = stream_calls.get() + 1;
+            stream_calls.set(n);
+            n >= 6
+        };
+        assert!(matches!(
+            stream_query.collect_cached(&mut tiny_stream_cache, &cancel_mid_stream),
+            Err(CollectionError::Cancelled)
+        ));
     }
 }
