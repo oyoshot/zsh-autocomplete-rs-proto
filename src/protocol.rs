@@ -1159,7 +1159,7 @@ impl Snapshot {
     pub const FIELDS: usize = 7;
     /// A longer field is still read, so the request is served, but its
     /// snapshot names no cache entry.
-    const MAX_KEYED_FIELD_BYTES: usize = 65536;
+    pub(crate) const MAX_KEYED_FIELD_BYTES: usize = 65536;
     /// A length beyond this is not a field the adapter sent.
     const MAX_FIELD_BYTES: usize = 1024 * 1024;
 
@@ -1209,15 +1209,10 @@ impl Snapshot {
     /// much of the last word is typed. There is none on the first word.
     pub fn cache_key(&self) -> Option<String> {
         let space = self.before_cursor.iter().rposition(|&byte| byte == b' ')?;
-        if self
-            .fields()
-            .iter()
-            .any(|field| field.len() > Self::MAX_KEYED_FIELD_BYTES)
-        {
+        if self.before_cursor.len() > Self::MAX_KEYED_FIELD_BYTES {
             return None;
         }
-        let mut key = String::new();
-        for field in [
+        encode_length_prefixed_key(&[
             &self.shell,
             &self.session,
             &self.cwd,
@@ -1225,14 +1220,7 @@ impl Snapshot {
             &self.after_cursor,
             &self.home,
             &self.options,
-        ] {
-            // Lengths keep the fields apart; one char per byte keeps any
-            // bytes, valid UTF-8 or not, distinct.
-            key.push_str(&field.len().to_string());
-            key.push(':');
-            key.extend(field.iter().map(|&byte| char::from(byte)));
-        }
-        Some(key)
+        ])
     }
 
     pub fn write_to(&self, mut writer: impl Write) -> io::Result<()> {
@@ -1272,6 +1260,27 @@ impl Snapshot {
         }
         Ok(Self::from_fields(fields))
     }
+}
+
+/// Encode an ordered slice of raw byte fields into a collision-free cache key.
+/// Returns `None` if any field exceeds `Snapshot::MAX_KEYED_FIELD_BYTES`.
+pub fn encode_length_prefixed_key(fields: &[&[u8]]) -> Option<String> {
+    use std::fmt::Write as _;
+
+    if fields
+        .iter()
+        .any(|field| field.len() > Snapshot::MAX_KEYED_FIELD_BYTES)
+    {
+        return None;
+    }
+    let mut key = String::new();
+    for field in fields {
+        // Lengths keep the fields apart; one char per byte keeps any bytes,
+        // valid UTF-8 or not, distinct.
+        let _ = write!(key, "{}:", field.len());
+        key.extend(field.iter().map(|&byte| char::from(byte)));
+    }
+    Some(key)
 }
 
 pub fn write_filesystem_query(mut writer: impl Write, query: &FilesystemQuery) -> io::Result<()> {
@@ -2366,5 +2375,43 @@ mod tests {
         assert!(!result.execute);
         assert!(!result.selection_applied);
         assert_eq!(result.restore_text, "--foo=chain=1 execute=1");
+    }
+
+    #[test]
+    fn encode_length_prefixed_key_and_snapshot_cache_key_enforce_exact_field_limit() {
+        let exact = vec![b'a'; Snapshot::MAX_KEYED_FIELD_BYTES];
+        let over_one = vec![b'a'; Snapshot::MAX_KEYED_FIELD_BYTES + 1];
+        assert!(encode_length_prefixed_key(&[&exact]).is_some());
+        assert!(encode_length_prefixed_key(&[&over_one]).is_none());
+
+        // Short prefix before the last space, long final word pushing before_cursor to exact/over limit.
+        let make_snap = |total_len: usize| {
+            let mut before = b"git ".to_vec();
+            before.resize(total_len, b'x');
+            Snapshot::from_fields([
+                b"zsh".to_vec(),
+                b"1".to_vec(),
+                b"/tmp".to_vec(),
+                b"/home/u".to_vec(),
+                b"on".to_vec(),
+                before,
+                Vec::new(),
+            ])
+        };
+        assert!(
+            make_snap(Snapshot::MAX_KEYED_FIELD_BYTES)
+                .cache_key()
+                .is_some()
+        );
+        assert!(
+            make_snap(Snapshot::MAX_KEYED_FIELD_BYTES + 1)
+                .cache_key()
+                .is_none()
+        );
+        assert!(
+            make_snap(Snapshot::MAX_KEYED_FIELD_BYTES + 2)
+                .cache_key()
+                .is_none()
+        );
     }
 }

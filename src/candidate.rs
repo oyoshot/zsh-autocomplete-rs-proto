@@ -394,6 +394,85 @@ impl Candidate {
         }
     }
 
+    /// Deduplicate candidates in-place while preserving first-occurrence order
+    /// and filling missing descriptions or query-bound `prematched` metadata
+    /// from merged duplicates.
+    pub fn dedup_in_place(candidates: &mut Vec<Self>) {
+        use std::collections::hash_map::Entry;
+
+        if candidates.len() <= 1 {
+            return;
+        }
+
+        #[derive(Hash, PartialEq, Eq)]
+        struct DedupKey<'a> {
+            text: &'a str,
+            kind: &'a str,
+            insert_text: Option<&'a str>,
+            cursor_offset: Option<usize>,
+            literal_path: Option<&'a Path>,
+            replace_span: Option<EditSpan>,
+            spelling: PayloadSpelling,
+            explicit_suffix: Option<&'a str>,
+        }
+
+        let mut indices_by_identity: HashMap<DedupKey<'_>, usize> =
+            HashMap::with_capacity(candidates.len());
+        let mut merges: Vec<(usize, usize)> = Vec::new();
+        for (idx, candidate) in candidates.iter().enumerate() {
+            let (replace_span, spelling, explicit_suffix) =
+                candidate
+                    .extras
+                    .as_deref()
+                    .map_or((None, PayloadSpelling::PreQuoted, None), |e| {
+                        (
+                            e.replace_span,
+                            e.spelling.unwrap_or(PayloadSpelling::PreQuoted),
+                            e.explicit_suffix.as_deref(),
+                        )
+                    });
+            let identity = DedupKey {
+                text: candidate.text.as_str(),
+                kind: candidate.kind.as_str(),
+                insert_text: candidate.insert_text.as_deref(),
+                cursor_offset: candidate.cursor_offset,
+                literal_path: candidate.literal_path.as_deref(),
+                replace_span,
+                spelling,
+                explicit_suffix,
+            };
+            match indices_by_identity.entry(identity) {
+                Entry::Occupied(existing) => merges.push((*existing.get(), idx)),
+                Entry::Vacant(slot) => {
+                    slot.insert(idx);
+                }
+            }
+        }
+        drop(indices_by_identity);
+
+        if merges.is_empty() {
+            return;
+        }
+
+        let mut keep = vec![true; candidates.len()];
+        for (dst, src) in merges {
+            keep[src] = false;
+            if candidates[dst].description.is_empty() {
+                candidates[dst].description = std::mem::take(&mut candidates[src].description);
+            }
+            if candidates[dst].prematched_for_query().is_none()
+                && let Some(query) = candidates[src]
+                    .extras
+                    .as_deref_mut()
+                    .and_then(|e| e.prematched_for_query.take())
+            {
+                candidates[dst].set_prematched_for_query(Some(query));
+            }
+        }
+        let mut keep_iter = keep.into_iter();
+        candidates.retain(|_| keep_iter.next().unwrap_or(true));
+    }
+
     pub fn parse_lines_dedup(input: &str) -> Vec<Self> {
         let mut candidates: Vec<Self> = Vec::new();
         let mut indices_by_identity: HashMap<(String, String), usize> = HashMap::new();
@@ -1141,5 +1220,112 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn dedup_in_place_normalizes_spelling_fills_metadata_and_keeps_distinct_semantics() {
+        let mut implicit_prequoted = Candidate::parse_line("status\t\t");
+        let mut explicit_prequoted = Candidate::parse_line("status\tshow tree\t");
+        explicit_prequoted.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::PreQuoted),
+            prematched_for_query: Some(Arc::from("st")),
+            ..Default::default()
+        }));
+
+        let mut distinct_span = Candidate::parse_line("status\tpartial\t");
+        distinct_span.set_replace_span(Some(EditSpan { start: 4, end: 6 }));
+
+        let mut distinct_unquoted = Candidate::parse_line("status\tunquoted\t");
+        distinct_unquoted.extras = Some(Box::new(CandidateExtras {
+            spelling: Some(PayloadSpelling::Unquoted),
+            ..Default::default()
+        }));
+
+        let mut distinct_suffix = Candidate::parse_line("status\tcolon\t");
+        distinct_suffix.extras = Some(Box::new(CandidateExtras {
+            explicit_suffix: Some(":".into()),
+            ..Default::default()
+        }));
+
+        // First candidate already has description and prematched; duplicate must not overwrite them.
+        let mut keep_first = Candidate::parse_line("commit\trecord changes\t");
+        keep_first.set_prematched_for_query(Some(Arc::from("co")));
+        let mut dup_second = Candidate::parse_line("commit\tignored\t");
+        dup_second.set_prematched_for_query(Some(Arc::from("com")));
+
+        // Distinct insert_text, cursor_offset, and literal_path stay separate.
+        let mut abbr_a = Candidate::parse_line("gs\t\tabbreviation");
+        abbr_a.insert_text = Some("git status".into());
+        let mut abbr_b = Candidate::parse_line("gs\t\tabbreviation");
+        abbr_b.insert_text = Some("git stash".into());
+        let mut abbr_c = Candidate::parse_line("gs\t\tabbreviation");
+        abbr_c.insert_text = Some("git status".into());
+        abbr_c.cursor_offset = Some(3);
+        let mut path_a = Candidate::parse_line("file\t\tfile");
+        path_a.literal_path = Some(PathBuf::from("a/file").into());
+        let mut path_b = Candidate::parse_line("file\t\tfile");
+        path_b.literal_path = Some(PathBuf::from("b/file").into());
+
+        // Single-element and all-unique fast paths preserve input unchanged.
+        let mut single = vec![Candidate::parse_line("only\tdesc\t")];
+        Candidate::dedup_in_place(&mut single);
+        assert_eq!(single.len(), 1);
+        let mut all_unique = vec![
+            Candidate::parse_line("alpha\t\t"),
+            Candidate::parse_line("beta\t\t"),
+        ];
+        Candidate::dedup_in_place(&mut all_unique);
+        assert_eq!(all_unique.len(), 2);
+
+        implicit_prequoted.source_group = SourceGroup::default();
+        let mut candidates = vec![
+            implicit_prequoted,
+            explicit_prequoted,
+            distinct_span,
+            distinct_unquoted,
+            distinct_suffix,
+            keep_first,
+            dup_second,
+            abbr_a,
+            abbr_b,
+            abbr_c,
+            path_a,
+            path_b,
+        ];
+        Candidate::dedup_in_place(&mut candidates);
+
+        assert_eq!(candidates.len(), 10);
+        assert_eq!(candidates[0].text, "status");
+        assert_eq!(candidates[0].description, "show tree");
+        assert_eq!(candidates[0].prematched_for_query(), Some("st"));
+        assert_eq!(
+            candidates[1].replace_span(),
+            Some(EditSpan { start: 4, end: 6 })
+        );
+        assert_eq!(
+            candidates[2].extras.as_deref().and_then(|e| e.spelling),
+            Some(PayloadSpelling::Unquoted)
+        );
+        assert_eq!(
+            candidates[3]
+                .extras
+                .as_deref()
+                .and_then(|e| e.explicit_suffix.as_deref()),
+            Some(":")
+        );
+        assert_eq!(candidates[4].text, "commit");
+        assert_eq!(candidates[4].description, "record changes");
+        assert_eq!(candidates[4].prematched_for_query(), Some("co"));
+        assert_eq!(candidates[5].insert_text.as_deref(), Some("git status"));
+        assert_eq!(candidates[6].insert_text.as_deref(), Some("git stash"));
+        assert_eq!(candidates[7].cursor_offset, Some(3));
+        assert_eq!(
+            candidates[8].literal_path.as_deref(),
+            Some(Path::new("a/file"))
+        );
+        assert_eq!(
+            candidates[9].literal_path.as_deref(),
+            Some(Path::new("b/file"))
+        );
     }
 }
