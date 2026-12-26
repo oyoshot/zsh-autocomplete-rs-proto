@@ -397,25 +397,35 @@ impl CandidateCache {
     }
 
     pub fn store(&mut self, context_key: &str, input: CacheStoreEntry) -> usize {
+        if let Some(slot) = self.find_slot(&input.session_id, context_key)
+            && self
+                .lru
+                .get(slot)
+                .is_some_and(|existing| existing.session_epoch > input.session_epoch)
+        {
+            debug!(
+                context_key,
+                incoming_epoch = input.session_epoch,
+                "skipping stale candidate cache store from older session epoch"
+            );
+            return 0;
+        }
         let payload_bytes = estimate_payload_bytes(&input.candidates, &input.filesystem);
-        self.store_with_payload_bytes(context_key, input, payload_bytes);
-        payload_bytes
-    }
-
-    pub fn store_with_payload_bytes(
-        &mut self,
-        context_key: &str,
-        input: CacheStoreEntry,
-        payload_bytes: usize,
-    ) {
         if matches!(input.reuse_scope, ReuseScope::Never) {
             self.remove(&input.session_id, context_key);
-            return;
+            return payload_bytes;
         }
+        let scope_bytes = match &input.reuse_scope {
+            ReuseScope::ExactSnapshotOnly {
+                external_dir: Some((path, _)),
+            } => path.as_os_str().len(),
+            _ => 0,
+        };
         let retained_bytes = payload_bytes
             .saturating_add(input.source_prefix.capacity())
-            .saturating_add(input.session_id.capacity())
-            .saturating_add(context_key.len());
+            .saturating_add(input.session_id.len())
+            .saturating_add(context_key.len())
+            .saturating_add(scope_bytes);
         if retained_bytes > self.max_total_bytes {
             debug!(
                 context_key,
@@ -424,7 +434,7 @@ impl CandidateCache {
                 "skipping candidate cache store: entry exceeds byte budget"
             );
             self.remove(&input.session_id, context_key);
-            return;
+            return payload_bytes;
         }
         self.remove(&input.session_id, context_key);
 
@@ -446,7 +456,10 @@ impl CandidateCache {
         let eviction_limit = self.lru.len();
         for _ in 0..eviction_limit {
             if self.lru.len() < self.max_entries
-                && self.total_bytes.saturating_add(retained_bytes) <= self.max_total_bytes
+                && self
+                    .total_bytes
+                    .checked_add(retained_bytes)
+                    .is_some_and(|total| total <= self.max_total_bytes)
             {
                 break;
             }
@@ -485,6 +498,7 @@ impl CandidateCache {
             .entry(session_arc)
             .or_default()
             .insert(key_arc, slot);
+        payload_bytes
     }
 
     /// Look up a cached entry with full soundness verification:
@@ -497,27 +511,25 @@ impl CandidateCache {
         session_epoch: u64,
     ) -> Option<CandidateCacheHit> {
         let slot = self.find_slot(session_id, context_key)?;
-        let (epoch_matches, reuse_check, hit) = {
+        let (reuse_check, hit) = {
             let entry = self.lru.get(slot)?;
-            if entry.session_epoch != session_epoch {
-                (false, ReuseCheck::Denied, None)
-            } else {
-                let check = entry
-                    .reuse_scope
-                    .check_reuse(&entry.source_prefix, current_prefix);
-                let hit = (check == ReuseCheck::Permitted).then(|| CandidateCacheHit {
-                    candidates: Arc::clone(&entry.candidates),
-                    filesystem: Arc::clone(&entry.filesystem),
-                    reuse_hash: entry.reuse_hash,
-                    payload_bytes: entry.payload_bytes,
-                });
-                (true, check, hit)
+            match entry.session_epoch.cmp(&session_epoch) {
+                std::cmp::Ordering::Less => (ReuseCheck::StaleEvict, None),
+                std::cmp::Ordering::Greater => (ReuseCheck::Denied, None),
+                std::cmp::Ordering::Equal => {
+                    let check = entry
+                        .reuse_scope
+                        .check_reuse(&entry.source_prefix, current_prefix);
+                    let hit = (check == ReuseCheck::Permitted).then(|| CandidateCacheHit {
+                        candidates: Arc::clone(&entry.candidates),
+                        filesystem: Arc::clone(&entry.filesystem),
+                        reuse_hash: entry.reuse_hash,
+                        payload_bytes: entry.payload_bytes,
+                    });
+                    (check, hit)
+                }
             }
         };
-        if !epoch_matches {
-            self.remove_slot(slot);
-            return None;
-        }
         match reuse_check {
             ReuseCheck::Permitted => {
                 self.lru.touch(slot);
@@ -533,6 +545,12 @@ impl CandidateCache {
 
     /// Inspect an entry for overshoot rescue (typing past a candidate name).
     /// Enforces session identity, session epoch, and external directory freshness.
+    ///
+    /// Unlike `lookup`, overshoot rescue intentionally reads an entry under a
+    /// strictly longer `current_prefix` than `source_prefix`. Because rescued
+    /// candidates were not confirmed by a fresh gather for `current_prefix`,
+    /// callers must present them for explicit user selection rather than
+    /// auto-applying them.
     pub fn overshoot_rescue(
         &self,
         context_key: &str,
@@ -646,7 +664,7 @@ impl ActivePopupCache {
         self.store_with_payload_bytes(popup_key, prefix, candidates, filesystem, payload_bytes);
     }
 
-    pub fn store_with_payload_bytes(
+    pub(crate) fn store_with_payload_bytes(
         &mut self,
         popup_key: &str,
         prefix: String,
@@ -671,7 +689,10 @@ impl ActivePopupCache {
         let eviction_limit = self.lru.len();
         for _ in 0..eviction_limit {
             if self.lru.len() < self.max_entries
-                && self.total_bytes.saturating_add(retained_bytes) <= self.max_total_bytes
+                && self
+                    .total_bytes
+                    .checked_add(retained_bytes)
+                    .is_some_and(|total| total <= self.max_total_bytes)
             {
                 break;
             }
@@ -1289,5 +1310,55 @@ mod tests {
 
         let clamped = ActivePopupCache::new(0);
         assert_eq!(clamped.max_entries, 1);
+    }
+
+    #[test]
+    fn monotonic_epoch_protects_newer_entries_and_accounts_for_external_dir_bytes() {
+        let mut cache = CandidateCache::new(8, 4, 1024 * 1024);
+        let mk = |epoch: u64, name: &str| CacheStoreEntry {
+            session_id: "sess".into(),
+            session_epoch: epoch,
+            source_prefix: "gi".into(),
+            candidates: Arc::from(vec![cand(name)]),
+            filesystem: Arc::default(),
+            reuse_hash: epoch,
+            reuse_scope: ReuseScope::ExactSnapshotOnly { external_dir: None },
+        };
+        cache.store("ctx", mk(5, "git"));
+        // Stale lookup from an older epoch misses without evicting the newer entry.
+        assert!(cache.lookup("ctx", "sess", "gi", 4).is_none());
+        assert!(cache.contains_key("sess", "ctx"));
+        // Stale store from an older epoch does not overwrite the newer entry.
+        assert_eq!(cache.store("ctx", mk(4, "stale")), 0);
+        let hit = cache
+            .lookup("ctx", "sess", "gi", 5)
+            .expect("newer entry intact");
+        assert_eq!(hit.candidates[0].text, "git");
+        // Newer epoch lookup evicts the stale older entry.
+        assert!(cache.lookup("ctx", "sess", "gi", 6).is_none());
+        assert!(!cache.contains_key("sess", "ctx"));
+
+        // External dir path bytes are counted in retained_bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = DirStamp::capture(dir.path()).unwrap();
+        let cands: Arc<[Candidate]> = Arc::from(vec![cand("a")]);
+        let payload = estimate_payload_bytes(&cands, &[]);
+        let base_bytes = payload + "gi".len() + "s".len() + "k".len();
+        let mut tight = CandidateCache::new(4, 4, base_bytes);
+        tight.store(
+            "k",
+            CacheStoreEntry {
+                session_id: "s".into(),
+                session_epoch: 0,
+                source_prefix: "gi".into(),
+                candidates: cands,
+                filesystem: Arc::default(),
+                reuse_hash: 1,
+                reuse_scope: ReuseScope::ExactSnapshotOnly {
+                    external_dir: Some((dir.path().to_path_buf(), stamp)),
+                },
+            },
+        );
+        assert!(!tight.contains_key("s", "k"));
     }
 }

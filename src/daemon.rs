@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::app::{App, CompletionSet};
@@ -875,9 +875,53 @@ fn stable_hash_candidates(candidates: &[Candidate]) -> u64 {
     hasher.finish()
 }
 
+struct PendingCacheStore {
+    seq: u64,
+    context_key: String,
+    entry: CacheStoreEntry,
+}
+
+#[derive(Default)]
+struct PendingCacheQueue {
+    next_seq: u64,
+    min_valid_seq: u64,
+    channel: Option<(
+        mpsc::Sender<PendingCacheStore>,
+        mpsc::Receiver<PendingCacheStore>,
+    )>,
+}
+
+impl PendingCacheQueue {
+    fn reserve_store(&mut self) -> (u64, mpsc::Sender<PendingCacheStore>) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let (tx, _) = self.channel.get_or_insert_with(mpsc::channel);
+        (self.next_seq, tx.clone())
+    }
+
+    fn drain_into(&mut self, cache: &mut CandidateCache) {
+        let Some((_, rx)) = self.channel.as_ref() else {
+            return;
+        };
+        while let Ok(pending) = rx.try_recv() {
+            if pending.seq >= self.min_valid_seq {
+                cache.store(&pending.context_key, pending.entry);
+            }
+        }
+    }
+
+    fn invalidate_pending(&mut self, cache: &mut CandidateCache) {
+        self.drain_into(cache);
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.min_valid_seq = self.next_seq;
+    }
+}
+
 enum CompleteInput {
     Parsed(Arc<[Candidate]>),
-    RawTsv(String),
+    RawTsv {
+        tsv: String,
+        cache_store: Option<(u64, String, mpsc::Sender<PendingCacheStore>)>,
+    },
 }
 
 struct DaemonServer {
@@ -888,6 +932,7 @@ struct DaemonServer {
     socket_path: PathBuf,
     fuzzy: Option<FuzzyMatcher>,
     candidate_cache: CandidateCache,
+    pending_cache: PendingCacheQueue,
     active_popups: ActivePopupCache,
     abbreviation_sessions: HashMap<String, crate::abbreviation::EditingSession>,
     workers: Vec<std::thread::JoinHandle<()>>,
@@ -906,6 +951,7 @@ impl DaemonServer {
             socket_path,
             fuzzy: Some(FuzzyMatcher::new()),
             candidate_cache: CandidateCache::default(),
+            pending_cache: PendingCacheQueue::default(),
             active_popups: ActivePopupCache::default(),
             abbreviation_sessions: HashMap::new(),
             workers: Vec::new(),
@@ -948,6 +994,7 @@ pub fn run_stdio_complete<R: BufRead, W: Write>(
         socket_path: PathBuf::new(),
         fuzzy: Some(FuzzyMatcher::new()),
         candidate_cache: CandidateCache::default(),
+        pending_cache: PendingCacheQueue::default(),
         active_popups: ActivePopupCache::default(),
         abbreviation_sessions: HashMap::new(),
         workers: Vec::new(),
@@ -1021,6 +1068,8 @@ pub fn status() -> bool {
 
 impl DaemonServer {
     fn invalidate_snapshots(&mut self, context_key: Option<&str>, popup_key: Option<&str>) {
+        self.pending_cache
+            .invalidate_pending(&mut self.candidate_cache);
         if let Some(key) = context_key {
             self.candidate_cache.remove(LEGACY_SESSION_ID, key);
         }
@@ -1034,16 +1083,18 @@ impl DaemonServer {
         context_key: &str,
         current_prefix: &str,
     ) -> Option<CandidateCacheHit> {
+        self.pending_cache.drain_into(&mut self.candidate_cache);
         self.candidate_cache
             .lookup(context_key, LEGACY_SESSION_ID, current_prefix, 0)
     }
 
     /// Rescues candidates when the user typed past a name (`README.mdx` for `README.md`).
     fn overshoot_rescue_candidates(
-        &self,
+        &mut self,
         context_key: &str,
         current_prefix: &str,
     ) -> Arc<[Candidate]> {
+        self.pending_cache.drain_into(&mut self.candidate_cache);
         let rescued = self.candidate_cache.overshoot_rescue(
             context_key,
             LEGACY_SESSION_ID,
@@ -1946,6 +1997,8 @@ impl DaemonServer {
                         let parsed: Arc<[Candidate]> =
                             Arc::from(Candidate::parse_lines_dedup(&tsv));
                         let stored_bytes = context_key.as_deref().map(|key| {
+                            self.pending_cache
+                                .invalidate_pending(&mut self.candidate_cache);
                             self.candidate_cache.store(
                                 key,
                                 CacheStoreEntry {
@@ -2139,28 +2192,13 @@ impl DaemonServer {
                         }
                     }
                     Some(tsv) => {
-                        if let Some(ref key) = context_key {
-                            let reuse_hash = stable_hash_text(&tsv);
-                            let parsed: Arc<[Candidate]> =
-                                Arc::from(Candidate::parse_lines_dedup(&tsv));
-                            self.candidate_cache.store(
-                                key,
-                                CacheStoreEntry {
-                                    session_id: LEGACY_SESSION_ID.to_string(),
-                                    session_epoch: 0,
-                                    source_prefix: prefix.clone(),
-                                    candidates: Arc::clone(&parsed),
-                                    filesystem: Arc::clone(&file_candidates),
-                                    reuse_hash,
-                                    reuse_scope: ReuseScope::ExactSnapshotOnly {
-                                        external_dir: None,
-                                    },
-                                },
-                            );
-                            CompleteInput::Parsed(parsed)
-                        } else {
-                            CompleteInput::RawTsv(tsv)
-                        }
+                        // Parse fresh TSV inside the `zacrs-complete` worker thread so
+                        // large payloads never stall the single-threaded daemon poll loop.
+                        let cache_store = context_key.map(|key| {
+                            let (seq, tx) = self.pending_cache.reserve_store();
+                            (seq, key, tx)
+                        });
+                        CompleteInput::RawTsv { tsv, cache_store }
                     }
                 };
 
@@ -2213,6 +2251,7 @@ impl DaemonServer {
                     socket_path: self.socket_path.clone(),
                     fuzzy: None,
                     candidate_cache: CandidateCache::default(),
+                    pending_cache: PendingCacheQueue::default(),
                     active_popups: ActivePopupCache::default(),
                     abbreviation_sessions: HashMap::new(),
                     workers: Vec::new(),
@@ -2248,8 +2287,35 @@ impl DaemonServer {
                                     parsed,
                                 );
                             }
-                            CompleteInput::RawTsv(tsv) => {
-                                session.handle_complete(&mut reader, &mut writer, params, &tsv);
+                            CompleteInput::RawTsv { tsv, cache_store } => {
+                                if let Some((seq, context_key, tx)) = cache_store {
+                                    let reuse_hash = stable_hash_text(&tsv);
+                                    let parsed: Arc<[Candidate]> =
+                                        Arc::from(Candidate::parse_lines_dedup(&tsv));
+                                    let _ = tx.send(PendingCacheStore {
+                                        seq,
+                                        context_key,
+                                        entry: CacheStoreEntry {
+                                            session_id: LEGACY_SESSION_ID.to_string(),
+                                            session_epoch: 0,
+                                            source_prefix: params.prefix.clone(),
+                                            candidates: Arc::clone(&parsed),
+                                            filesystem: Arc::clone(&params.filesystem),
+                                            reuse_hash,
+                                            reuse_scope: ReuseScope::ExactSnapshotOnly {
+                                                external_dir: None,
+                                            },
+                                        },
+                                    });
+                                    session.handle_complete_parsed(
+                                        &mut reader,
+                                        &mut writer,
+                                        params,
+                                        parsed,
+                                    );
+                                } else {
+                                    session.handle_complete(&mut reader, &mut writer, params, &tsv);
+                                }
                             }
                         }
                     }) {
@@ -3892,6 +3958,7 @@ mod tests {
             socket_path: PathBuf::from("/tmp/zacrs-test.sock"),
             fuzzy: Some(FuzzyMatcher::new()),
             candidate_cache: super::CandidateCache::default(),
+            pending_cache: super::PendingCacheQueue::default(),
             active_popups: super::ActivePopupCache::default(),
             abbreviation_sessions: HashMap::new(),
             workers: Vec::new(),
@@ -7157,7 +7224,7 @@ mod tests {
                 "beta\t\tcommand",
             )]);
 
-        // Filesystem-only non-matching prefix cancels (code 2).
+        // Filesystem-only non-matching prefix cancels (code 1).
         let mut out = Vec::new();
         assert!(
             server
@@ -8046,5 +8113,76 @@ mod tests {
 
         let received = reader_thread.join().unwrap();
         assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn pending_cache_queue_applies_valid_worker_stores_and_drops_invalidated_ones() {
+        let mut server = test_server();
+        let (seq_a, tx_a) = server.pending_cache.reserve_store();
+        let (seq_b, tx_b) = server.pending_cache.reserve_store();
+        assert!(seq_b > seq_a);
+
+        // Sending before invalidation is applied when drained.
+        tx_a.send(super::PendingCacheStore {
+            seq: seq_a,
+            context_key: "ctx_a".into(),
+            entry: super::CacheStoreEntry {
+                session_id: String::new(),
+                session_epoch: 0,
+                source_prefix: "gi".into(),
+                candidates: Arc::from(vec![crate::candidate::Candidate::parse_line("git\t\tcmd")]),
+                filesystem: Arc::default(),
+                reuse_hash: 1,
+                reuse_scope: super::ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
+        })
+        .unwrap();
+        let hit = server
+            .lookup_legacy_cache("ctx_a", "gi")
+            .expect("worker store should be drained into candidate_cache");
+        assert_eq!(hit.candidates[0].text, "git");
+
+        // Invalidation drops late worker stores reserved before the invalidation.
+        server.invalidate_snapshots(Some("ctx_b"), None);
+        tx_b.send(super::PendingCacheStore {
+            seq: seq_b,
+            context_key: "ctx_b".into(),
+            entry: super::CacheStoreEntry {
+                session_id: String::new(),
+                session_epoch: 0,
+                source_prefix: "gi".into(),
+                candidates: Arc::from(vec![crate::candidate::Candidate::parse_line(
+                    "stale\t\tcmd",
+                )]),
+                filesystem: Arc::default(),
+                reuse_hash: 2,
+                reuse_scope: super::ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
+        })
+        .unwrap();
+        assert!(server.lookup_legacy_cache("ctx_b", "gi").is_none());
+
+        // A worker store reserved after invalidation is accepted (tests >= boundary).
+        let (seq_c, tx_c) = server.pending_cache.reserve_store();
+        tx_c.send(super::PendingCacheStore {
+            seq: seq_c,
+            context_key: "ctx_c".into(),
+            entry: super::CacheStoreEntry {
+                session_id: String::new(),
+                session_epoch: 0,
+                source_prefix: "gi".into(),
+                candidates: Arc::from(vec![crate::candidate::Candidate::parse_line(
+                    "fresh\t\tcmd",
+                )]),
+                filesystem: Arc::default(),
+                reuse_hash: 3,
+                reuse_scope: super::ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
+        })
+        .unwrap();
+        let fresh = server
+            .lookup_legacy_cache("ctx_c", "gi")
+            .expect("post-invalidation worker store should be accepted");
+        assert_eq!(fresh.candidates[0].text, "fresh");
     }
 }

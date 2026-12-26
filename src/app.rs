@@ -246,27 +246,26 @@ impl CompletionSet {
         command_context: Option<&str>,
     ) -> Self {
         let collected_files = !files.is_empty();
-        let has_abbrs = config
+        let abbr_count = config
             .abbreviations
             .iter()
-            .any(|abbr| abbr.is_available_at(command_position, command_context));
-        let candidates = if !has_abbrs && files.is_empty() {
+            .filter(|abbr| abbr.is_available_at(command_position, command_context))
+            .count();
+        let candidates = if abbr_count == 0 && files.is_empty() {
             CandidateStorage::Shared(native)
-        } else if !has_abbrs && native.is_empty() {
+        } else if abbr_count == 0 && native.is_empty() {
             CandidateStorage::Shared(files)
         } else {
-            let mut merged = Vec::with_capacity(files.len() + native.len());
+            let mut merged = Vec::with_capacity(files.len() + native.len() + abbr_count);
             merged.extend_from_slice(&files);
             merged.extend_from_slice(&native);
-            if has_abbrs {
-                merged.extend(
-                    config
-                        .abbreviations
-                        .iter()
-                        .filter(|abbr| abbr.is_available_at(command_position, command_context))
-                        .map(Candidate::from),
-                );
-            }
+            merged.extend(
+                config
+                    .abbreviations
+                    .iter()
+                    .filter(|abbr| abbr.is_available_at(command_position, command_context))
+                    .map(Candidate::from),
+            );
             CandidateStorage::Owned(merged)
         };
         Self {
