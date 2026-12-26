@@ -182,6 +182,7 @@ struct RenderParams {
     command_context: Option<String>,
 }
 
+#[derive(Default)]
 struct CompleteParams {
     filesystem: Arc<[Candidate]>,
     prefix: String,
@@ -2640,27 +2641,20 @@ impl DaemonServer {
     /// Uses pre-parsed candidates, creates `App`, filters, caps viewport, and calls `select_first()`.
     /// Returns `None` if an early exit was needed (empty candidates, no matches, etc.),
     /// in which case a terminal `DONE` response has already been sent.
-    #[allow(clippy::too_many_arguments)]
     fn setup_session_parsed<W: Write>(
         &mut self,
         writer: &mut W,
-        prefix: String,
-        cursor_row: u16,
-        cursor_col: u16,
-        term_cols: u16,
-        term_rows: u16,
+        params: &CompleteParams,
         parsed_candidates: Arc<[Candidate]>,
-        command_position: bool,
-        command_context: Option<&str>,
-        filesystem: Arc<[Candidate]>,
     ) -> Option<App> {
-        let native_candidates_present = !filesystem.is_empty() || !parsed_candidates.is_empty();
+        let native_candidates_present =
+            !params.filesystem.is_empty() || !parsed_candidates.is_empty();
         let set = CompletionSet::from_shared(
             &self.config,
-            filesystem,
+            Arc::clone(&params.filesystem),
             parsed_candidates,
-            command_position,
-            command_context,
+            params.command_position,
+            params.command_context.as_deref(),
         );
 
         if set.is_empty() {
@@ -2669,7 +2663,14 @@ impl DaemonServer {
         }
 
         let fuzzy = self.fuzzy.take().unwrap_or_default();
-        let mut app = set.into_app(prefix, cursor_row, cursor_col, term_cols, term_rows, fuzzy);
+        let mut app = set.into_app(
+            params.prefix.clone(),
+            params.cursor_row,
+            params.cursor_col,
+            params.term_cols,
+            params.term_rows,
+            fuzzy,
+        );
 
         if app.filtered_indices().is_empty() {
             self.fuzzy = Some(app.take_fuzzy());
@@ -2690,36 +2691,6 @@ impl DaemonServer {
         Some(app)
     }
 
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn setup_session<W: Write>(
-        &mut self,
-        writer: &mut W,
-        prefix: String,
-        cursor_row: u16,
-        cursor_col: u16,
-        term_cols: u16,
-        term_rows: u16,
-        tsv: &str,
-        command_position: bool,
-        command_context: Option<&str>,
-        filesystem: Arc<[Candidate]>,
-    ) -> Option<App> {
-        let parsed: Arc<[Candidate]> = Arc::from(Candidate::parse_lines_dedup(tsv));
-        self.setup_session_parsed(
-            writer,
-            prefix,
-            cursor_row,
-            cursor_col,
-            term_cols,
-            term_rows,
-            parsed,
-            command_position,
-            command_context,
-            filesystem,
-        )
-    }
-
     fn handle_complete<R: BufRead, W: Write>(
         &mut self,
         reader: &mut R,
@@ -2738,37 +2709,20 @@ impl DaemonServer {
         params: CompleteParams,
         parsed_candidates: Arc<[Candidate]>,
     ) {
-        let CompleteParams {
-            filesystem,
-            prefix,
-            cursor_row,
-            cursor_col,
-            term_cols,
-            term_rows,
-            prev_popup_row,
-            prev_popup_height,
-            command_position,
-            command_context,
-            accept_single,
-            reuse_popup,
-            shift_tab_sequence,
-        } = params;
-
-        let mut app = match self.setup_session_parsed(
-            writer,
-            prefix,
-            cursor_row,
-            cursor_col,
-            term_cols,
-            term_rows,
-            parsed_candidates,
-            command_position,
-            command_context.as_deref(),
-            filesystem,
-        ) {
+        let mut app = match self.setup_session_parsed(writer, &params, parsed_candidates) {
             Some(v) => v,
             None => return,
         };
+
+        let CompleteParams {
+            prev_popup_row,
+            prev_popup_height,
+            command_position,
+            accept_single,
+            reuse_popup,
+            shift_tab_sequence,
+            ..
+        } = params;
 
         let initial_common_prefix = (self.config.auto_insert_unambiguous
             && !app
@@ -4162,17 +4116,20 @@ mod tests {
         }
         let mut output = Vec::new();
         let app = server
-            .setup_session(
+            .setup_session_parsed(
                 &mut output,
-                "gs".into(),
-                5,
-                2,
-                80,
-                24,
-                "gs\t\tcommand\n",
-                true,
-                None,
-                Arc::default(),
+                &CompleteParams {
+                    prefix: "gs".into(),
+                    cursor_row: 5,
+                    cursor_col: 2,
+                    term_cols: 80,
+                    term_rows: 24,
+                    command_position: true,
+                    ..CompleteParams::default()
+                },
+                Arc::from(crate::candidate::Candidate::parse_lines_dedup(
+                    "gs\t\tcommand\n",
+                )),
             )
             .unwrap();
         assert_eq!(app.selected_candidate().unwrap().kind, "command");
@@ -7224,22 +7181,22 @@ mod tests {
                 "beta\t\tcommand",
             )]);
 
+        let base_params = |filesystem: Arc<[crate::candidate::Candidate]>| CompleteParams {
+            filesystem,
+            prefix: "zzz".into(),
+            cursor_row: 2,
+            cursor_col: 4,
+            term_cols: 80,
+            term_rows: 24,
+            command_position: true,
+            ..CompleteParams::default()
+        };
+
         // Filesystem-only non-matching prefix cancels (code 1).
         let mut out = Vec::new();
         assert!(
             server
-                .setup_session_parsed(
-                    &mut out,
-                    "zzz".into(),
-                    2,
-                    4,
-                    80,
-                    24,
-                    Arc::default(),
-                    true,
-                    None,
-                    file_only,
-                )
+                .setup_session_parsed(&mut out, &base_params(file_only), Arc::default())
                 .is_none()
         );
         assert!(
@@ -7251,18 +7208,7 @@ mod tests {
         let mut out = Vec::new();
         assert!(
             server
-                .setup_session_parsed(
-                    &mut out,
-                    "zzz".into(),
-                    2,
-                    4,
-                    80,
-                    24,
-                    native_only,
-                    true,
-                    None,
-                    Arc::default(),
-                )
+                .setup_session_parsed(&mut out, &base_params(Arc::default()), native_only)
                 .is_none()
         );
         assert!(
@@ -7274,18 +7220,7 @@ mod tests {
         let mut out = Vec::new();
         assert!(
             server
-                .setup_session_parsed(
-                    &mut out,
-                    "zzz".into(),
-                    2,
-                    4,
-                    80,
-                    24,
-                    Arc::default(),
-                    true,
-                    None,
-                    Arc::default(),
-                )
+                .setup_session_parsed(&mut out, &base_params(Arc::default()), Arc::default())
                 .is_none()
         );
         assert!(
