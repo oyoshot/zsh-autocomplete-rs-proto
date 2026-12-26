@@ -5,14 +5,18 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::app::{App, CompletionSet};
+use crate::cache::{
+    ActivePopupCache, CacheStoreEntry, CandidateCache, CandidateCacheHit, ReuseScope,
+    estimate_payload_bytes,
+};
 use crate::candidate::Candidate;
 use crate::config::{Config, ConfigReloader, KeyBindings, SuffixConfig, Theme, config_path};
-use crate::fuzzy::{FuzzyMatcher, OvershootQuery};
-use crate::handoff::compute_reuse_token;
+use crate::fuzzy::FuzzyMatcher;
+use crate::handoff::{Fnv1aHasher, compute_reuse_token_with_hash, stable_hash_text};
 use crate::input::{self, Action};
 use crate::protocol::{
     self, Request, Response, TextClearRequest, TextCompleteRequest, TextCompleteResult,
@@ -178,6 +182,7 @@ struct RenderParams {
     command_context: Option<String>,
 }
 
+#[derive(Default)]
 struct CompleteParams {
     filesystem: Arc<[Candidate]>,
     prefix: String,
@@ -194,14 +199,13 @@ struct CompleteParams {
     shift_tab_sequence: Option<Vec<u8>>,
 }
 
-/// Maximum number of candidate-set cache entries retained across connections.
-/// When this limit is reached the oldest entry is evicted to bound memory use.
 /// Largest candidate set, in TSV bytes, that any path offers in a popup.
 /// A larger set gets no popup and Tab is left to the shell's own completion,
 /// so a popup that is drawn can always be selected from.
 pub const MAX_CANDIDATE_BYTES: usize = 1_048_576;
-const CANDIDATE_CACHE_MAX_ENTRIES: usize = 8;
-const ACTIVE_POPUP_MAX_ENTRIES: usize = 16;
+#[cfg(test)]
+const CANDIDATE_CACHE_MAX_ENTRIES: usize = crate::cache::DEFAULT_CACHE_MAX_ENTRIES_PER_SESSION;
+const LEGACY_SESSION_ID: &str = "";
 
 const MAX_HEADER_BYTES: usize = 128 * 1024;
 const MAX_LENGTH_LINE_BYTES: usize = 64;
@@ -852,18 +856,73 @@ impl PendingConn {
     }
 }
 
-#[derive(Clone)]
-struct CandidateCacheEntry {
-    filesystem: Arc<[Candidate]>,
-    source_prefix: String,
-    tsv: String,
+fn stable_hash_candidates(candidates: &[Candidate]) -> u64 {
+    let mut hasher = Fnv1aHasher::default();
+    for candidate in candidates {
+        hasher.write(candidate.text.as_bytes());
+        hasher.write(b"\t");
+        hasher.write(candidate.description.as_bytes());
+        hasher.write(b"\t");
+        hasher.write(candidate.kind.as_bytes());
+        hasher.write(b"\t");
+        hasher.write(&candidate.source_group.index.to_le_bytes());
+        hasher.write(&[
+            u8::from(candidate.source_group.keep_order),
+            u8::from(candidate.source_group.numeric),
+            u8::from(candidate.source_group.reverse),
+            b'\n',
+        ]);
+    }
+    hasher.finish()
 }
 
-#[derive(Clone)]
-struct ActivePopupEntry {
-    filesystem: Arc<[Candidate]>,
-    prefix: String,
-    tsv: String,
+struct PendingCacheStore {
+    seq: u64,
+    context_key: String,
+    entry: CacheStoreEntry,
+}
+
+#[derive(Default)]
+struct PendingCacheQueue {
+    next_seq: u64,
+    min_valid_seq: u64,
+    channel: Option<(
+        mpsc::Sender<PendingCacheStore>,
+        mpsc::Receiver<PendingCacheStore>,
+    )>,
+}
+
+impl PendingCacheQueue {
+    fn reserve_store(&mut self) -> (u64, mpsc::Sender<PendingCacheStore>) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let (tx, _) = self.channel.get_or_insert_with(mpsc::channel);
+        (self.next_seq, tx.clone())
+    }
+
+    fn drain_into(&mut self, cache: &mut CandidateCache) {
+        let Some((_, rx)) = self.channel.as_ref() else {
+            return;
+        };
+        while let Ok(pending) = rx.try_recv() {
+            if pending.seq >= self.min_valid_seq {
+                cache.store(&pending.context_key, pending.entry);
+            }
+        }
+    }
+
+    fn invalidate_pending(&mut self, cache: &mut CandidateCache) {
+        self.drain_into(cache);
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.min_valid_seq = self.next_seq;
+    }
+}
+
+enum CompleteInput {
+    Parsed(Arc<[Candidate]>),
+    RawTsv {
+        tsv: String,
+        cache_store: Option<(u64, String, mpsc::Sender<PendingCacheStore>)>,
+    },
 }
 
 struct DaemonServer {
@@ -873,15 +932,9 @@ struct DaemonServer {
     config_reloader: Option<ConfigReloader>,
     socket_path: PathBuf,
     fuzzy: Option<FuzzyMatcher>,
-    /// Candidate-set cache keyed by `context_key` supplied by the shell.
-    /// Each entry also records the prefix used to gather it so cache-only
-    /// reuse can reject lookups that would broaden a compsys-prefiltered set.
-    candidate_cache: HashMap<String, CandidateCacheEntry>,
-    /// Insertion-order tracking for LRU eviction.
-    candidate_cache_order: Vec<String>,
-    /// Most recent auto-popup payload per shell session.
-    active_popups: HashMap<String, ActivePopupEntry>,
-    active_popup_order: Vec<String>,
+    candidate_cache: CandidateCache,
+    pending_cache: PendingCacheQueue,
+    active_popups: ActivePopupCache,
     abbreviation_sessions: HashMap<String, crate::abbreviation::EditingSession>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
@@ -898,10 +951,9 @@ impl DaemonServer {
             config_reloader: config_path().map(ConfigReloader::new),
             socket_path,
             fuzzy: Some(FuzzyMatcher::new()),
-            candidate_cache: HashMap::new(),
-            candidate_cache_order: Vec::new(),
-            active_popups: HashMap::new(),
-            active_popup_order: Vec::new(),
+            candidate_cache: CandidateCache::default(),
+            pending_cache: PendingCacheQueue::default(),
+            active_popups: ActivePopupCache::default(),
             abbreviation_sessions: HashMap::new(),
             workers: Vec::new(),
         };
@@ -942,10 +994,9 @@ pub fn run_stdio_complete<R: BufRead, W: Write>(
         config_reloader: None,
         socket_path: PathBuf::new(),
         fuzzy: Some(FuzzyMatcher::new()),
-        candidate_cache: HashMap::new(),
-        candidate_cache_order: Vec::new(),
-        active_popups: HashMap::new(),
-        active_popup_order: Vec::new(),
+        candidate_cache: CandidateCache::default(),
+        pending_cache: PendingCacheQueue::default(),
+        active_popups: ActivePopupCache::default(),
         abbreviation_sessions: HashMap::new(),
         workers: Vec::new(),
     };
@@ -1018,76 +1069,63 @@ pub fn status() -> bool {
 
 impl DaemonServer {
     fn invalidate_snapshots(&mut self, context_key: Option<&str>, popup_key: Option<&str>) {
+        self.pending_cache
+            .invalidate_pending(&mut self.candidate_cache);
         if let Some(key) = context_key {
-            self.candidate_cache.remove(key);
-            self.candidate_cache_order.retain(|k| k != key);
+            self.candidate_cache.remove(LEGACY_SESSION_ID, key);
         }
         if let Some(key) = popup_key {
             self.active_popups.remove(key);
-            self.active_popup_order.retain(|k| k != key);
         }
     }
 
-    fn touch_cached_key(&mut self, context_key: &str) {
-        if self.candidate_cache.contains_key(context_key) {
-            self.candidate_cache_order.retain(|k| k != context_key);
-            self.candidate_cache_order.push(context_key.to_string());
-        }
+    fn lookup_legacy_cache(
+        &mut self,
+        context_key: &str,
+        current_prefix: &str,
+    ) -> Option<CandidateCacheHit> {
+        self.pending_cache.drain_into(&mut self.candidate_cache);
+        self.candidate_cache
+            .lookup(context_key, LEGACY_SESSION_ID, current_prefix, 0)
     }
 
-    fn touch_active_popup_key(&mut self, popup_key: &str) {
-        if self.active_popups.contains_key(popup_key) {
-            self.active_popup_order.retain(|k| k != popup_key);
-            self.active_popup_order.push(popup_key.to_string());
-        }
+    /// Rescues candidates when the user typed past a name (`README.mdx` for `README.md`).
+    fn overshoot_rescue_candidates(
+        &mut self,
+        context_key: &str,
+        current_prefix: &str,
+    ) -> Arc<[Candidate]> {
+        self.pending_cache.drain_into(&mut self.candidate_cache);
+        let rescued = self.candidate_cache.overshoot_rescue(
+            context_key,
+            LEGACY_SESSION_ID,
+            current_prefix,
+            0,
+        );
+        debug!(context_key, rescued = rescued.len(), "overshoot rescue");
+        Arc::from(rescued)
     }
 
-    /// Look up a cached TSV payload by `context_key`.
-    /// Returns `Some(tsv)` only when `current_prefix` exactly matches the
-    /// cached `source_prefix`; otherwise the lookup is treated as a miss
-    /// because the cached set may already be narrowed by compsys.
+    #[cfg(test)]
     fn get_cached_tsv(&mut self, context_key: &str, current_prefix: &str) -> Option<String> {
-        let entry = self.candidate_cache.get(context_key)?.clone();
-        if current_prefix != entry.source_prefix {
-            return None;
+        let hit = self.lookup_legacy_cache(context_key, current_prefix)?;
+        let mut out = String::new();
+        for c in hit.candidates.iter() {
+            out.push_str(&c.text);
+            if !c.description.is_empty() || !c.kind.is_empty() {
+                out.push('\t');
+                out.push_str(&c.description);
+                if !c.kind.is_empty() {
+                    out.push('\t');
+                    out.push_str(&c.kind);
+                }
+            }
+            out.push('\n');
         }
-        self.touch_cached_key(context_key);
-        Some(entry.tsv)
+        Some(out)
     }
 
-    /// Candidates for a fresh gather that returned nothing because the user
-    /// typed past a name (`README.mdx` for `README.md`). Compsys filters by the
-    /// current prefix, so the names exist only in the set cached for a shorter
-    /// prefix in the same context. Only names that the prefix extends are
-    /// returned. The fresh gather confirmed none of them, so callers must not
-    /// apply one without the user choosing it.
-    fn overshoot_rescue_tsv(&self, context_key: &str, current_prefix: &str) -> Option<String> {
-        let entry = self.candidate_cache.get(context_key)?;
-        if entry.source_prefix.len() >= current_prefix.len()
-            || !current_prefix.starts_with(&entry.source_prefix)
-        {
-            return None;
-        }
-        let overshoot = OvershootQuery::new(current_prefix, false);
-        let tsv = entry
-            .tsv
-            .lines()
-            .filter(|line| {
-                let text = line.split('\t').next().unwrap_or_default();
-                overshoot.score(text).is_some()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if tsv.is_empty() {
-            return None;
-        }
-        debug!(context_key, "overshoot rescue from cached candidates");
-        Some(tsv)
-    }
-
-    /// Store `tsv` in the candidate cache under `context_key`.
-    /// Evicts the oldest entry when `CANDIDATE_CACHE_MAX_ENTRIES` is exceeded.
-    /// Re-inserting an existing key moves it to the most-recent position.
+    #[cfg(test)]
     fn store_cached_tsv(
         &mut self,
         context_key: &str,
@@ -1095,32 +1133,23 @@ impl DaemonServer {
         tsv: String,
         filesystem: Arc<[Candidate]>,
     ) {
-        let entry = CandidateCacheEntry {
-            source_prefix,
-            tsv,
-            filesystem,
-        };
-        if self.candidate_cache.contains_key(context_key) {
-            self.candidate_cache.insert(context_key.to_string(), entry);
-            self.touch_cached_key(context_key);
-            return;
-        }
-        if self.candidate_cache_order.len() >= CANDIDATE_CACHE_MAX_ENTRIES
-            && let Some(oldest) = self.candidate_cache_order.first().cloned()
-        {
-            self.candidate_cache.remove(&oldest);
-            self.candidate_cache_order.remove(0);
-        }
-        self.candidate_cache_order.push(context_key.to_string());
-        self.candidate_cache.insert(context_key.to_string(), entry);
+        let reuse_hash = stable_hash_text(&tsv);
+        let parsed: Arc<[Candidate]> = Arc::from(Candidate::parse_lines_dedup(&tsv));
+        self.candidate_cache.store(
+            context_key,
+            CacheStoreEntry {
+                session_id: LEGACY_SESSION_ID.to_string(),
+                session_epoch: 0,
+                source_prefix,
+                candidates: parsed,
+                filesystem,
+                reuse_hash,
+                reuse_scope: ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
+        );
     }
 
-    fn get_active_popup(&mut self, popup_key: &str) -> Option<ActivePopupEntry> {
-        let entry = self.active_popups.get(popup_key)?.clone();
-        self.touch_active_popup_key(popup_key);
-        Some(entry)
-    }
-
+    #[cfg(test)]
     fn store_active_popup(
         &mut self,
         popup_key: &str,
@@ -1128,24 +1157,9 @@ impl DaemonServer {
         tsv: String,
         filesystem: Arc<[Candidate]>,
     ) {
-        let entry = ActivePopupEntry {
-            prefix,
-            tsv,
-            filesystem,
-        };
-        if self.active_popups.contains_key(popup_key) {
-            self.active_popups.insert(popup_key.to_string(), entry);
-            self.touch_active_popup_key(popup_key);
-            return;
-        }
-        if self.active_popup_order.len() >= ACTIVE_POPUP_MAX_ENTRIES
-            && let Some(oldest) = self.active_popup_order.first().cloned()
-        {
-            self.active_popups.remove(&oldest);
-            self.active_popup_order.remove(0);
-        }
-        self.active_popup_order.push(popup_key.to_string());
-        self.active_popups.insert(popup_key.to_string(), entry);
+        let parsed: Arc<[Candidate]> = Arc::from(Candidate::parse_lines_dedup(&tsv));
+        self.active_popups
+            .store(popup_key, prefix, parsed, filesystem);
     }
 
     fn maybe_reload_config(&mut self) {
@@ -1943,136 +1957,67 @@ impl DaemonServer {
                 if filesystem && tsv_opt.is_none() && !file_candidates.is_empty() {
                     tsv_opt = Some(String::new());
                 }
-                // An explicit empty candidate set can still be completed from
-                // configured abbreviations. Do not conflate it with a cache-only
-                // request, which also has no TSV lines but leaves this flag unset.
-                if tsv_opt.is_none() && candidates_present {
-                    let rescued = context_key
-                        .as_deref()
-                        .and_then(|key| self.overshoot_rescue_tsv(key, &prefix))
-                        .unwrap_or_default();
-                    let response = self.handle_render(
-                        RenderParams {
-                            filesystem: file_candidates.clone(),
-                            prefix: prefix.clone(),
-                            cursor_row,
-                            cursor_col,
-                            term_cols,
-                            term_rows,
-                            selected,
-                            command_position,
-                            command_context: command_context.clone(),
-                        },
-                        rescued.as_bytes(),
-                    );
-                    match response {
-                        Response::Success {
-                            tty_bytes,
-                            metadata,
-                        } => {
-                            if let Some(ref key) = popup_key {
-                                self.store_active_popup(
-                                    key,
-                                    prefix,
-                                    rescued,
-                                    file_candidates.clone(),
-                                );
-                            }
-                            let meta = metadata.unwrap_or_default();
-                            let _ = protocol::write_text_ok(writer, &meta, tty_bytes.len());
-                            let _ = writer.write_all(&tty_bytes);
-                            let _ = writer.flush();
-                        }
-                        Response::Empty => {
-                            let _ = writeln!(writer, "EMPTY");
-                        }
-                        Response::Error(msg) => {
-                            let _ = writeln!(writer, "ERROR {}", msg);
-                        }
+                // Resolve candidate snapshot from overshoot rescue, cache hit, or fresh TSV.
+                let (parsed_candidates, reuse_hash, cached_payload_bytes, cache_status): (
+                    Arc<[Candidate]>,
+                    u64,
+                    Option<usize>,
+                    &'static str,
+                ) = match tsv_opt {
+                    None if candidates_present => {
+                        let rescued = context_key
+                            .as_deref()
+                            .map(|key| self.overshoot_rescue_candidates(key, &prefix))
+                            .unwrap_or_default();
+                        let reuse_hash = stable_hash_candidates(&rescued);
+                        (rescued, reuse_hash, None, "rescue")
                     }
-                    return RequestOutcome::Respond;
-                }
-
-                // Cache-only request: TSV absent, context_key present.
-                if tsv_opt.is_none() {
-                    if let Some(ref key) = context_key {
-                        if let Some(cached_tsv) = self.get_cached_tsv(key, &prefix) {
-                            file_candidates = self.candidate_cache[key].filesystem.clone();
-                            let _span = info_span!(
-                                "render",
-                                protocol = "text",
-                                prefix_len = prefix.len(),
-                                cursor_row,
-                                cursor_col,
-                                term_cols,
-                                term_rows,
-                                ?selected,
-                                cache = "hit",
-                                payload_bytes = cached_tsv.len()
-                            )
-                            .entered();
-                            let response = self.handle_render(
-                                RenderParams {
-                                    filesystem: file_candidates.clone(),
-                                    prefix: prefix.clone(),
-                                    cursor_row,
-                                    cursor_col,
-                                    term_cols,
-                                    term_rows,
-                                    selected,
-                                    command_position,
-                                    command_context: command_context.clone(),
-                                },
-                                cached_tsv.as_bytes(),
-                            );
-                            match response {
-                                Response::Success {
-                                    tty_bytes,
-                                    metadata,
-                                } => {
-                                    if let Some(ref key) = popup_key {
-                                        self.store_active_popup(
-                                            key,
-                                            prefix,
-                                            cached_tsv.clone(),
-                                            file_candidates.clone(),
-                                        );
-                                    }
-                                    let meta = metadata.unwrap_or_default();
-                                    let _ = protocol::write_text_ok(writer, &meta, tty_bytes.len());
-                                    let _ = writer.write_all(&tty_bytes);
-                                    let _ = writer.flush();
-                                }
-                                Response::Empty => {
-                                    let _ = writeln!(writer, "EMPTY");
-                                }
-                                Response::Error(msg) => {
-                                    let _ = writeln!(writer, "ERROR {}", msg);
-                                }
-                            }
-                        } else {
+                    None => {
+                        let Some(ref key) = context_key else {
+                            // No candidates and no context_key: nothing to render.
+                            let _ = writeln!(writer, "EMPTY");
+                            let _ = writer.flush();
+                            return RequestOutcome::Respond;
+                        };
+                        let Some(hit) = self.lookup_legacy_cache(key, &prefix) else {
                             debug!(context_key = key.as_str(), "render cache miss");
                             let _ = writeln!(writer, "CACHE_MISS");
                             let _ = writer.flush();
-                        }
-                    } else {
-                        // No candidates and no context_key: nothing to render.
-                        let _ = writeln!(writer, "EMPTY");
-                        let _ = writer.flush();
+                            return RequestOutcome::Respond;
+                        };
+                        file_candidates = hit.filesystem;
+                        (
+                            hit.candidates,
+                            hit.reuse_hash,
+                            Some(hit.payload_bytes),
+                            "hit",
+                        )
                     }
-                    return RequestOutcome::Respond;
-                }
-
-                let tsv = tsv_opt.unwrap();
-                // Update cache when context_key is provided with fresh TSV.
-                if let Some(ref key) = context_key {
-                    self.store_cached_tsv(
-                        key,
-                        prefix.clone(),
-                        tsv.clone(),
-                        file_candidates.clone(),
-                    );
-                }
+                    Some(tsv) => {
+                        let reuse_hash = stable_hash_text(&tsv);
+                        let parsed: Arc<[Candidate]> =
+                            Arc::from(Candidate::parse_lines_dedup(&tsv));
+                        let stored_bytes = context_key.as_deref().map(|key| {
+                            self.pending_cache
+                                .invalidate_pending(&mut self.candidate_cache);
+                            self.candidate_cache.store(
+                                key,
+                                CacheStoreEntry {
+                                    session_id: LEGACY_SESSION_ID.to_string(),
+                                    session_epoch: 0,
+                                    source_prefix: prefix.clone(),
+                                    candidates: Arc::clone(&parsed),
+                                    filesystem: Arc::clone(&file_candidates),
+                                    reuse_hash,
+                                    reuse_scope: ReuseScope::ExactSnapshotOnly {
+                                        external_dir: None,
+                                    },
+                                },
+                            )
+                        });
+                        (parsed, reuse_hash, stored_bytes, "miss")
+                    }
+                };
 
                 let _span = info_span!(
                     "render",
@@ -2083,13 +2028,13 @@ impl DaemonServer {
                     term_cols,
                     term_rows,
                     ?selected,
-                    cache = "miss",
-                    payload_bytes = tsv.len()
+                    cache = cache_status,
+                    candidates = parsed_candidates.len()
                 )
                 .entered();
-                let response = self.handle_render(
+                let response = self.handle_render_parsed(
                     RenderParams {
-                        filesystem: file_candidates.clone(),
+                        filesystem: Arc::clone(&file_candidates),
                         prefix: prefix.clone(),
                         cursor_row,
                         cursor_col,
@@ -2099,7 +2044,8 @@ impl DaemonServer {
                         command_position,
                         command_context,
                     },
-                    tsv.as_bytes(),
+                    Arc::clone(&parsed_candidates),
+                    reuse_hash,
                 );
 
                 match response {
@@ -2108,7 +2054,16 @@ impl DaemonServer {
                         metadata,
                     } => {
                         if let Some(ref key) = popup_key {
-                            self.store_active_popup(key, prefix, tsv, file_candidates.clone());
+                            let payload_bytes = cached_payload_bytes.unwrap_or_else(|| {
+                                estimate_payload_bytes(&parsed_candidates, &file_candidates)
+                            });
+                            self.active_popups.store_with_payload_bytes(
+                                key,
+                                prefix,
+                                parsed_candidates,
+                                file_candidates,
+                                payload_bytes,
+                            );
                         }
                         let meta = metadata.unwrap_or_default();
                         let _ = protocol::write_text_ok(writer, &meta, tty_bytes.len());
@@ -2182,74 +2137,69 @@ impl DaemonServer {
                 if filesystem && tsv_opt.is_none() && !file_candidates.is_empty() {
                     tsv_opt = Some(String::new());
                 }
-                // Cache-only request: resolve TSV from cache or report miss.
-                let tsv = match tsv_opt {
+                // Cache-only request: resolve pre-parsed candidates from cache or report miss.
+                // Uncached fresh TSV without a context_key stays raw so parsing runs in the worker.
+                let complete_input = match tsv_opt {
                     None => {
                         if candidates_present {
-                            context_key
-                                .as_deref()
-                                .and_then(|key| self.overshoot_rescue_tsv(key, &prefix))
-                                .unwrap_or_default()
-                        } else {
-                            if context_key.is_none() {
-                                if let Some(ref key) = popup_key {
-                                    match self.get_active_popup(key) {
-                                        Some(active_popup) => {
-                                            debug!(
-                                                popup_key = key.as_str(),
-                                                "complete popup cache hit"
-                                            );
-                                            file_candidates = active_popup.filesystem;
-                                            prefix = active_popup.prefix;
-                                            active_popup.tsv
-                                        }
-                                        None => {
-                                            debug!(
-                                                popup_key = key.as_str(),
-                                                "complete popup cache miss"
-                                            );
-                                            let _ = writeln!(writer, "CACHE_MISS");
-                                            let _ = writer.flush();
-                                            return RequestOutcome::Respond;
-                                        }
-                                    }
-                                } else {
-                                    let _ = write_apply_result(
-                                        writer,
-                                        &ApplyResult::cancel(String::new()),
-                                    );
-                                    return RequestOutcome::Respond;
-                                }
-                            } else {
-                                // context_key is Some here (we checked is_none() above)
-                                let key = context_key.as_deref().unwrap();
-                                match self.get_cached_tsv(key, &prefix) {
-                                    Some(cached) => {
-                                        file_candidates =
-                                            self.candidate_cache[key].filesystem.clone();
-                                        debug!(context_key = key, "complete cache hit");
-                                        cached
+                            CompleteInput::Parsed(
+                                context_key
+                                    .as_deref()
+                                    .map(|key| self.overshoot_rescue_candidates(key, &prefix))
+                                    .unwrap_or_default(),
+                            )
+                        } else if context_key.is_none() {
+                            if let Some(ref key) = popup_key {
+                                match self.active_popups.get(key) {
+                                    Some(active_popup) => {
+                                        debug!(
+                                            popup_key = key.as_str(),
+                                            "complete popup cache hit"
+                                        );
+                                        file_candidates = active_popup.filesystem;
+                                        prefix = active_popup.prefix;
+                                        CompleteInput::Parsed(active_popup.candidates)
                                     }
                                     None => {
-                                        debug!(context_key = key, "complete cache miss");
+                                        debug!(
+                                            popup_key = key.as_str(),
+                                            "complete popup cache miss"
+                                        );
                                         let _ = writeln!(writer, "CACHE_MISS");
                                         let _ = writer.flush();
                                         return RequestOutcome::Respond;
                                     }
                                 }
+                            } else {
+                                let _ =
+                                    write_apply_result(writer, &ApplyResult::cancel(String::new()));
+                                return RequestOutcome::Respond;
+                            }
+                        } else {
+                            let key = context_key.as_deref().unwrap();
+                            match self.lookup_legacy_cache(key, &prefix) {
+                                Some(hit) => {
+                                    file_candidates = hit.filesystem;
+                                    debug!(context_key = key, "complete cache hit");
+                                    CompleteInput::Parsed(hit.candidates)
+                                }
+                                None => {
+                                    debug!(context_key = key, "complete cache miss");
+                                    let _ = writeln!(writer, "CACHE_MISS");
+                                    let _ = writer.flush();
+                                    return RequestOutcome::Respond;
+                                }
                             }
                         }
                     }
                     Some(tsv) => {
-                        if let Some(ref key) = context_key {
-                            self.store_cached_tsv(
-                                key,
-                                prefix.clone(),
-                                tsv.clone(),
-                                file_candidates.clone(),
-                            );
-                        }
-                        tsv
+                        // Parse fresh TSV inside the `zacrs-complete` worker thread so
+                        // large payloads never stall the single-threaded daemon poll loop.
+                        let cache_store = context_key.map(|key| {
+                            let (seq, tx) = self.pending_cache.reserve_store();
+                            (seq, key, tx)
+                        });
+                        CompleteInput::RawTsv { tsv, cache_store }
                     }
                 };
 
@@ -2268,8 +2218,7 @@ impl DaemonServer {
                     cursor_col,
                     term_cols,
                     term_rows,
-                    reuse_popup = reuse_token.is_some(),
-                    payload_bytes = tsv.len()
+                    reuse_popup = reuse_token.is_some()
                 )
                 .entered();
 
@@ -2302,15 +2251,14 @@ impl DaemonServer {
                     config_reloader: None,
                     socket_path: self.socket_path.clone(),
                     fuzzy: None,
-                    candidate_cache: HashMap::new(),
-                    candidate_cache_order: Vec::new(),
-                    active_popups: HashMap::new(),
-                    active_popup_order: Vec::new(),
+                    candidate_cache: CandidateCache::default(),
+                    pending_cache: PendingCacheQueue::default(),
+                    active_popups: ActivePopupCache::default(),
                     abbreviation_sessions: HashMap::new(),
                     workers: Vec::new(),
                 };
                 let params = CompleteParams {
-                    filesystem: file_candidates.clone(),
+                    filesystem: file_candidates,
                     prefix,
                     cursor_row,
                     cursor_col,
@@ -2331,7 +2279,46 @@ impl DaemonServer {
                         let mut reader =
                             BufReader::new(io::Cursor::new(buffered).chain(&session_stream));
                         let mut writer = &session_stream;
-                        session.handle_complete(&mut reader, &mut writer, params, &tsv);
+                        match complete_input {
+                            CompleteInput::Parsed(parsed) => {
+                                session.handle_complete_parsed(
+                                    &mut reader,
+                                    &mut writer,
+                                    params,
+                                    parsed,
+                                );
+                            }
+                            CompleteInput::RawTsv { tsv, cache_store } => {
+                                if let Some((seq, context_key, tx)) = cache_store {
+                                    let reuse_hash = stable_hash_text(&tsv);
+                                    let parsed: Arc<[Candidate]> =
+                                        Arc::from(Candidate::parse_lines_dedup(&tsv));
+                                    let _ = tx.send(PendingCacheStore {
+                                        seq,
+                                        context_key,
+                                        entry: CacheStoreEntry {
+                                            session_id: LEGACY_SESSION_ID.to_string(),
+                                            session_epoch: 0,
+                                            source_prefix: params.prefix.clone(),
+                                            candidates: Arc::clone(&parsed),
+                                            filesystem: Arc::clone(&params.filesystem),
+                                            reuse_hash,
+                                            reuse_scope: ReuseScope::ExactSnapshotOnly {
+                                                external_dir: None,
+                                            },
+                                        },
+                                    });
+                                    session.handle_complete_parsed(
+                                        &mut reader,
+                                        &mut writer,
+                                        params,
+                                        parsed,
+                                    );
+                                } else {
+                                    session.handle_complete(&mut reader, &mut writer, params, &tsv);
+                                }
+                            }
+                        }
                     }) {
                     Ok(worker) => {
                         self.workers.push(worker);
@@ -2539,6 +2526,23 @@ impl DaemonServer {
     }
 
     fn handle_render(&mut self, params: RenderParams, candidates_tsv: &[u8]) -> Response {
+        let tsv_str = match std::str::from_utf8(candidates_tsv) {
+            Ok(s) => s,
+            Err(e) => {
+                error!(error = %e, "invalid UTF-8 render payload");
+                return Response::Error(format!("invalid UTF-8: {}", e));
+            }
+        };
+        let parsed: Arc<[Candidate]> = Arc::from(Candidate::parse_lines_dedup(tsv_str));
+        self.handle_render_parsed(params, parsed, stable_hash_text(tsv_str))
+    }
+
+    fn handle_render_parsed(
+        &mut self,
+        params: RenderParams,
+        parsed_candidates: Arc<[Candidate]>,
+        candidates_hash: u64,
+    ) -> Response {
         let RenderParams {
             filesystem,
             prefix,
@@ -2550,18 +2554,11 @@ impl DaemonServer {
             command_position,
             command_context,
         } = params;
-        let tsv_str = match std::str::from_utf8(candidates_tsv) {
-            Ok(s) => s,
-            Err(e) => {
-                error!(error = %e, "invalid UTF-8 render payload");
-                return Response::Error(format!("invalid UTF-8: {}", e));
-            }
-        };
 
-        let set = CompletionSet::with_files(
+        let set = CompletionSet::from_shared(
             &self.config,
-            filesystem.to_vec(),
-            tsv_str,
+            filesystem,
+            parsed_candidates,
             command_position,
             command_context.as_deref(),
         );
@@ -2601,7 +2598,8 @@ impl DaemonServer {
 
         match result {
             Ok((mut tty_bytes, popup)) => {
-                let reuse_token = compute_reuse_token(&app.prefix, tsv_str, &app, &popup);
+                let reuse_token =
+                    compute_reuse_token_with_hash(&app.prefix, candidates_hash, &app, &popup);
                 self.fuzzy = Some(app.take_fuzzy());
                 if !scroll_bytes.is_empty() {
                     let mut combined = scroll_bytes;
@@ -2640,31 +2638,23 @@ impl DaemonServer {
 
     /// Common session initialization for popup sessions.
     ///
-    /// Parses candidates, creates `App`, filters, caps viewport, and calls `select_first()`.
+    /// Uses pre-parsed candidates, creates `App`, filters, caps viewport, and calls `select_first()`.
     /// Returns `None` if an early exit was needed (empty candidates, no matches, etc.),
     /// in which case a terminal `DONE` response has already been sent.
-    #[allow(clippy::too_many_arguments)]
-    fn setup_session<W: Write>(
+    fn setup_session_parsed<W: Write>(
         &mut self,
         writer: &mut W,
-        prefix: String,
-        cursor_row: u16,
-        cursor_col: u16,
-        term_cols: u16,
-        term_rows: u16,
-        tsv: &str,
-        command_position: bool,
-        command_context: Option<&str>,
-        filesystem: Arc<[Candidate]>,
+        params: &CompleteParams,
+        parsed_candidates: Arc<[Candidate]>,
     ) -> Option<App> {
         let native_candidates_present =
-            !filesystem.is_empty() || tsv.lines().any(|line| !line.is_empty());
-        let set = CompletionSet::with_files(
+            !params.filesystem.is_empty() || !parsed_candidates.is_empty();
+        let set = CompletionSet::from_shared(
             &self.config,
-            filesystem.to_vec(),
-            tsv,
-            command_position,
-            command_context,
+            Arc::clone(&params.filesystem),
+            parsed_candidates,
+            params.command_position,
+            params.command_context.as_deref(),
         );
 
         if set.is_empty() {
@@ -2673,7 +2663,14 @@ impl DaemonServer {
         }
 
         let fuzzy = self.fuzzy.take().unwrap_or_default();
-        let mut app = set.into_app(prefix, cursor_row, cursor_col, term_cols, term_rows, fuzzy);
+        let mut app = set.into_app(
+            params.prefix.clone(),
+            params.cursor_row,
+            params.cursor_col,
+            params.term_cols,
+            params.term_rows,
+            fuzzy,
+        );
 
         if app.filtered_indices().is_empty() {
             self.fuzzy = Some(app.take_fuzzy());
@@ -2701,37 +2698,31 @@ impl DaemonServer {
         params: CompleteParams,
         tsv: &str,
     ) {
-        let CompleteParams {
-            filesystem,
-            prefix,
-            cursor_row,
-            cursor_col,
-            term_cols,
-            term_rows,
-            prev_popup_row,
-            prev_popup_height,
-            command_position,
-            command_context,
-            accept_single,
-            reuse_popup,
-            shift_tab_sequence,
-        } = params;
+        let parsed: Arc<[Candidate]> = Arc::from(Candidate::parse_lines_dedup(tsv));
+        self.handle_complete_parsed(reader, writer, params, parsed);
+    }
 
-        let mut app = match self.setup_session(
-            writer,
-            prefix,
-            cursor_row,
-            cursor_col,
-            term_cols,
-            term_rows,
-            tsv,
-            command_position,
-            command_context.as_deref(),
-            filesystem,
-        ) {
+    fn handle_complete_parsed<R: BufRead, W: Write>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+        params: CompleteParams,
+        parsed_candidates: Arc<[Candidate]>,
+    ) {
+        let mut app = match self.setup_session_parsed(writer, &params, parsed_candidates) {
             Some(v) => v,
             None => return,
         };
+
+        let CompleteParams {
+            prev_popup_row,
+            prev_popup_height,
+            command_position,
+            accept_single,
+            reuse_popup,
+            shift_tab_sequence,
+            ..
+        } = params;
 
         let initial_common_prefix = (self.config.auto_insert_unambiguous
             && !app
@@ -3654,7 +3645,7 @@ mod tests {
                 String::from_utf8_lossy(&output)
             );
             assert_eq!(
-                server.candidate_cache[key].filesystem[0]
+                server.candidate_cache.get_raw("", key).unwrap().filesystem[0]
                     .literal_path
                     .as_deref(),
                 Some(std::path::Path::new(expected))
@@ -3711,12 +3702,12 @@ mod tests {
         server.store_cached_tsv("other", "f".into(), String::new(), Arc::default());
         server.store_active_popup("other", "f".into(), String::new(), Arc::default());
         server.invalidate_snapshots(Some("retry"), Some("retry"));
-        assert!(!server.candidate_cache.contains_key("retry"));
+        assert!(!server.candidate_cache.contains_key("", "retry"));
         assert!(!server.active_popups.contains_key("retry"));
         server.store_cached_tsv("retry", "fo".into(), String::new(), Arc::default());
         server.store_active_popup("retry", "fo".into(), String::new(), Arc::default());
-        assert_eq!(server.candidate_cache_order, ["other", "retry"]);
-        assert_eq!(server.active_popup_order, ["other", "retry"]);
+        assert_eq!(server.candidate_cache.order_keys(), ["other", "retry"]);
+        assert_eq!(server.active_popups.order_keys(), ["other", "retry"]);
     }
 
     #[test]
@@ -3920,10 +3911,9 @@ mod tests {
             config_reloader: None,
             socket_path: PathBuf::from("/tmp/zacrs-test.sock"),
             fuzzy: Some(FuzzyMatcher::new()),
-            candidate_cache: HashMap::new(),
-            candidate_cache_order: Vec::new(),
-            active_popups: HashMap::new(),
-            active_popup_order: Vec::new(),
+            candidate_cache: super::CandidateCache::default(),
+            pending_cache: super::PendingCacheQueue::default(),
+            active_popups: super::ActivePopupCache::default(),
             abbreviation_sessions: HashMap::new(),
             workers: Vec::new(),
         }
@@ -4126,17 +4116,20 @@ mod tests {
         }
         let mut output = Vec::new();
         let app = server
-            .setup_session(
+            .setup_session_parsed(
                 &mut output,
-                "gs".into(),
-                5,
-                2,
-                80,
-                24,
-                "gs\t\tcommand\n",
-                true,
-                None,
-                Arc::default(),
+                &CompleteParams {
+                    prefix: "gs".into(),
+                    cursor_row: 5,
+                    cursor_col: 2,
+                    term_cols: 80,
+                    term_rows: 24,
+                    command_position: true,
+                    ..CompleteParams::default()
+                },
+                Arc::from(crate::candidate::Candidate::parse_lines_dedup(
+                    "gs\t\tcommand\n",
+                )),
             )
             .unwrap();
         assert_eq!(app.selected_candidate().unwrap().kind, "command");
@@ -6366,10 +6359,10 @@ mod tests {
         // The fresh gather did not confirm these, so the cache must not revive them.
         assert!(!tty.contains("README.mdx.bak"), "tty was: {tty:?}");
         assert!(!tty.contains("Rakefile"), "tty was: {tty:?}");
-        assert_eq!(
-            server.get_active_popup("popup-1").unwrap().tsv,
-            "README.md\t\tfile"
-        );
+        let rescued_popup = server.active_popups.get("popup-1").unwrap();
+        assert_eq!(rescued_popup.candidates.len(), 1);
+        assert_eq!(rescued_popup.candidates[0].text, "README.md");
+        assert_eq!(rescued_popup.candidates[0].kind, "file");
     }
 
     #[test]
@@ -6808,10 +6801,13 @@ mod tests {
             Arc::default(),
         );
 
-        let entry = server.get_active_popup("popup-1").unwrap();
+        let entry = server.active_popups.get("popup-1").unwrap();
 
         assert_eq!(entry.prefix, "git");
-        assert_eq!(entry.tsv, "git\tcommand\tcommand\n");
+        assert_eq!(entry.candidates.len(), 1);
+        assert_eq!(entry.candidates[0].text, "git");
+        assert_eq!(entry.candidates[0].description, "command");
+        assert_eq!(entry.candidates[0].kind, "command");
     }
 
     #[test]
@@ -6994,11 +6990,11 @@ mod tests {
             super::CANDIDATE_CACHE_MAX_ENTRIES
         );
         assert!(
-            !server.candidate_cache.contains_key("pid0:git%20"),
+            !server.candidate_cache.contains_key("", "pid0:git%20"),
             "oldest cache entry should have been evicted"
         );
         assert!(
-            server.candidate_cache.contains_key("new_key:git%20"),
+            server.candidate_cache.contains_key("", "new_key:git%20"),
             "newly inserted entry should be present"
         );
     }
@@ -7029,11 +7025,11 @@ mod tests {
         );
 
         assert!(
-            server.candidate_cache.contains_key("pid0:git%20"),
+            server.candidate_cache.contains_key("", "pid0:git%20"),
             "reinserted key should not be evicted"
         );
         assert!(
-            !server.candidate_cache.contains_key("pid1:git%20"),
+            !server.candidate_cache.contains_key("", "pid1:git%20"),
             "oldest untouched key should be evicted after pid0 is refreshed"
         );
         assert_eq!(
@@ -7066,12 +7062,170 @@ mod tests {
         );
 
         assert!(
-            server.candidate_cache.contains_key("pid0:git%20"),
+            server.candidate_cache.contains_key("", "pid0:git%20"),
             "recently read key should not be evicted"
         );
         assert!(
-            !server.candidate_cache.contains_key("pid1:git%20"),
+            !server.candidate_cache.contains_key("", "pid1:git%20"),
             "oldest untouched key should be evicted after pid0 is read"
+        );
+    }
+
+    #[test]
+    fn stable_hash_candidates_distinguishes_fields_and_source_group() {
+        assert_eq!(
+            super::stable_hash_candidates(&[]),
+            crate::handoff::stable_hash_text("")
+        );
+
+        let base = crate::candidate::Candidate::parse_line("alpha\tdesc\tfile\t1\t");
+        let h_base = super::stable_hash_candidates(std::slice::from_ref(&base));
+
+        let mut diff_text = base.clone();
+        diff_text.text = "beta".into();
+        assert_ne!(
+            super::stable_hash_candidates(std::slice::from_ref(&diff_text)),
+            h_base
+        );
+
+        let mut diff_desc = base.clone();
+        diff_desc.description = "other".into();
+        assert_ne!(
+            super::stable_hash_candidates(std::slice::from_ref(&diff_desc)),
+            h_base
+        );
+
+        let mut diff_kind = base.clone();
+        diff_kind.kind = "cmd".into();
+        assert_ne!(
+            super::stable_hash_candidates(std::slice::from_ref(&diff_kind)),
+            h_base
+        );
+
+        let mut diff_group = base.clone();
+        diff_group.source_group.index = 2;
+        assert_ne!(
+            super::stable_hash_candidates(std::slice::from_ref(&diff_group)),
+            h_base
+        );
+
+        let mut keep = base.clone();
+        keep.source_group.keep_order = true;
+        let h_keep = super::stable_hash_candidates(std::slice::from_ref(&keep));
+        assert_ne!(h_keep, h_base);
+
+        let mut numeric = base.clone();
+        numeric.source_group.numeric = true;
+        let h_num = super::stable_hash_candidates(std::slice::from_ref(&numeric));
+        assert_ne!(h_num, h_base);
+        assert_ne!(h_num, h_keep);
+
+        let mut reverse = base.clone();
+        reverse.source_group.reverse = true;
+        let h_rev = super::stable_hash_candidates(std::slice::from_ref(&reverse));
+        assert_ne!(h_rev, h_base);
+        assert_ne!(h_rev, h_keep);
+        assert_ne!(h_rev, h_num);
+
+        let mut both = numeric.clone();
+        both.source_group.reverse = true;
+        let h_both = super::stable_hash_candidates(std::slice::from_ref(&both));
+        assert_ne!(h_both, h_num);
+        assert_ne!(h_both, h_rev);
+    }
+
+    #[test]
+    fn run_stdio_complete_accepts_single_match() {
+        let mut reader = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        super::run_stdio_complete(
+            &mut reader,
+            &mut out,
+            "gi".into(),
+            2,
+            3,
+            80,
+            24,
+            true,
+            None,
+            true,
+            None,
+            None,
+            None,
+            "git\tcommand\tcommand\n",
+            Vec::new(),
+        );
+        let reply = String::from_utf8(out).unwrap();
+        assert!(reply.starts_with("DONE 0 "), "got: {reply:?}");
+    }
+
+    #[test]
+    fn setup_session_parsed_distinguishes_cancel_from_no_candidates() {
+        let mut server = test_server();
+        server
+            .config
+            .abbreviations
+            .push(crate::config::Abbreviation {
+                trigger: "gs".into(),
+                expansion: "git status".into(),
+                description: String::new(),
+                when: crate::config::AbbreviationWhen::default(),
+            });
+
+        let file_only: Arc<[crate::candidate::Candidate]> =
+            Arc::from(vec![crate::candidate::Candidate::parse_line(
+                "alpha\t\tfile",
+            )]);
+        let native_only: Arc<[crate::candidate::Candidate]> =
+            Arc::from(vec![crate::candidate::Candidate::parse_line(
+                "beta\t\tcommand",
+            )]);
+
+        let base_params = |filesystem: Arc<[crate::candidate::Candidate]>| CompleteParams {
+            filesystem,
+            prefix: "zzz".into(),
+            cursor_row: 2,
+            cursor_col: 4,
+            term_cols: 80,
+            term_rows: 24,
+            command_position: true,
+            ..CompleteParams::default()
+        };
+
+        // Filesystem-only non-matching prefix cancels (code 1).
+        let mut out = Vec::new();
+        assert!(
+            server
+                .setup_session_parsed(&mut out, &base_params(file_only), Arc::default())
+                .is_none()
+        );
+        assert!(
+            String::from_utf8(out).unwrap().starts_with("DONE 1 "),
+            "filesystem candidates present should cancel"
+        );
+
+        // Native-only non-matching prefix cancels (code 1).
+        let mut out = Vec::new();
+        assert!(
+            server
+                .setup_session_parsed(&mut out, &base_params(Arc::default()), native_only)
+                .is_none()
+        );
+        assert!(
+            String::from_utf8(out).unwrap().starts_with("DONE 1 "),
+            "native candidates present should cancel"
+        );
+
+        // Abbreviations-only non-matching prefix reports no_candidates (code 4).
+        let mut out = Vec::new();
+        assert!(
+            server
+                .setup_session_parsed(&mut out, &base_params(Arc::default()), Arc::default())
+                .is_none()
+        );
+        assert!(
+            String::from_utf8(out).unwrap().starts_with("DONE 4 "),
+            "no native/file candidates should report no_candidates"
         );
     }
 
@@ -7894,5 +8048,76 @@ mod tests {
 
         let received = reader_thread.join().unwrap();
         assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn pending_cache_queue_applies_valid_worker_stores_and_drops_invalidated_ones() {
+        let mut server = test_server();
+        let (seq_a, tx_a) = server.pending_cache.reserve_store();
+        let (seq_b, tx_b) = server.pending_cache.reserve_store();
+        assert!(seq_b > seq_a);
+
+        // Sending before invalidation is applied when drained.
+        tx_a.send(super::PendingCacheStore {
+            seq: seq_a,
+            context_key: "ctx_a".into(),
+            entry: super::CacheStoreEntry {
+                session_id: String::new(),
+                session_epoch: 0,
+                source_prefix: "gi".into(),
+                candidates: Arc::from(vec![crate::candidate::Candidate::parse_line("git\t\tcmd")]),
+                filesystem: Arc::default(),
+                reuse_hash: 1,
+                reuse_scope: super::ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
+        })
+        .unwrap();
+        let hit = server
+            .lookup_legacy_cache("ctx_a", "gi")
+            .expect("worker store should be drained into candidate_cache");
+        assert_eq!(hit.candidates[0].text, "git");
+
+        // Invalidation drops late worker stores reserved before the invalidation.
+        server.invalidate_snapshots(Some("ctx_b"), None);
+        tx_b.send(super::PendingCacheStore {
+            seq: seq_b,
+            context_key: "ctx_b".into(),
+            entry: super::CacheStoreEntry {
+                session_id: String::new(),
+                session_epoch: 0,
+                source_prefix: "gi".into(),
+                candidates: Arc::from(vec![crate::candidate::Candidate::parse_line(
+                    "stale\t\tcmd",
+                )]),
+                filesystem: Arc::default(),
+                reuse_hash: 2,
+                reuse_scope: super::ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
+        })
+        .unwrap();
+        assert!(server.lookup_legacy_cache("ctx_b", "gi").is_none());
+
+        // A worker store reserved after invalidation is accepted (tests >= boundary).
+        let (seq_c, tx_c) = server.pending_cache.reserve_store();
+        tx_c.send(super::PendingCacheStore {
+            seq: seq_c,
+            context_key: "ctx_c".into(),
+            entry: super::CacheStoreEntry {
+                session_id: String::new(),
+                session_epoch: 0,
+                source_prefix: "gi".into(),
+                candidates: Arc::from(vec![crate::candidate::Candidate::parse_line(
+                    "fresh\t\tcmd",
+                )]),
+                filesystem: Arc::default(),
+                reuse_hash: 3,
+                reuse_scope: super::ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
+        })
+        .unwrap();
+        let fresh = server
+            .lookup_legacy_cache("ctx_c", "gi")
+            .expect("post-invalidation worker store should be accepted");
+        assert_eq!(fresh.candidates[0].text, "fresh");
     }
 }
