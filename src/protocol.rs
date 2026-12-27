@@ -1,5 +1,12 @@
+use crate::candidate::{Candidate, SourceGroup};
+use crate::domain::{
+    CommandPosition, ContextSupport, DialogueAction, EncodedSpan, EngineInstruction,
+    FallbackSymbol, InsertionPayload, LexicalFacts, OffsetEncoding, PayloadSpelling, QuoteState,
+    SpanError, SpanNormalizer, TokenTopology,
+};
 use crate::filesystem::{FilesystemOptions, FilesystemQuery};
 use std::io::{self, BufRead, Read, Write};
+use std::sync::Arc;
 
 // Command bytes
 const CMD_RENDER: u8 = 0x01;
@@ -94,11 +101,48 @@ pub struct TextClearRequest {
     pub cursor_row: u16,
 }
 
+/// Stage 1 (`ask`) request header: Engine-led dialogue entry point.
+/// Body consists of length-framed `Snapshot` (7 fields) + `LexicalFacts` (9 fields).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextAskRequest {
+    pub session_id: String,
+    pub seq: u64,
+    pub session_epoch: u64,
+    pub action: DialogueAction,
+    pub encoding: OffsetEncoding,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+    pub term_cols: u16,
+    pub term_rows: u16,
+    pub accept_single: bool,
+    pub filesystem_options: FilesystemOptions,
+}
+
+/// Stage 2 (`supply`) request header after adapter finishes native completion.
+/// Body consists of length-framed `post_snapshot` (7 fields) +
+/// `cand_count * WIRE_CANDIDATE_FIELDS` + `fallback_count * 2` fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextSupplyRequest {
+    pub session_id: String,
+    pub seq: u64,
+    pub cand_count: usize,
+    pub fallback_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextRequest {
     Render(TextRenderRequest),
     Complete(TextCompleteRequest),
     Clear(TextClearRequest),
+    Ask(TextAskRequest),
+    Supply(TextSupplyRequest),
+    Cancel {
+        session_id: String,
+        seq: u64,
+    },
+    SessionClose {
+        session_id: String,
+    },
     Ping,
     ShellPing,
     Abbreviation {
@@ -573,7 +617,9 @@ impl TextRequest {
         let expanded;
         let (mut filesystem, mut snapshot) = (false, false);
         let line = match line.split_once(' ') {
-            Some((verb, rest)) if verb.contains(['-', '+']) => {
+            Some((verb, rest))
+                if verb.ends_with(SNAPSHOT_VERB_SUFFIX) || verb.ends_with("-files") =>
+            {
                 let verb = match verb.strip_suffix(SNAPSHOT_VERB_SUFFIX) {
                     Some(verb) => {
                         snapshot = true;
@@ -720,6 +766,87 @@ impl TextRequest {
                 popup_height: parse_u16_token(popup_height)?,
                 cursor_row: parse_u16_token(cursor_row)?,
             })),
+            [
+                "ask",
+                session_id,
+                seq,
+                cursor_row,
+                cursor_col,
+                term_cols,
+                term_rows,
+                rest @ ..,
+            ] => {
+                if !is_valid_session_id(session_id) {
+                    return None;
+                }
+                let seq = seq.parse::<u64>().ok()?;
+                let mut session_epoch = 0u64;
+                let mut action = DialogueAction::Popup;
+                let mut encoding = OffsetEncoding::Utf8Bytes;
+                let mut accept_single = false;
+                for token in rest {
+                    if let Some(v) = token.strip_prefix("epoch=") {
+                        session_epoch = v.parse().ok()?;
+                    } else if let Some(v) = token.strip_prefix("action=") {
+                        action = DialogueAction::parse_wire(v)?;
+                    } else if let Some(v) = token.strip_prefix("encoding=") {
+                        encoding = OffsetEncoding::parse_wire(v)?;
+                    } else if let Some(v) = token.strip_prefix("accept_single=") {
+                        accept_single = match v {
+                            "1" => true,
+                            "0" => false,
+                            _ => return None,
+                        };
+                    }
+                }
+                Some(Self::Ask(TextAskRequest {
+                    session_id: (*session_id).to_string(),
+                    seq,
+                    session_epoch,
+                    action,
+                    encoding,
+                    cursor_row: parse_u16_token(cursor_row)?,
+                    cursor_col: parse_u16_token(cursor_col)?,
+                    term_cols: parse_u16_token(term_cols)?,
+                    term_rows: parse_u16_token(term_rows)?,
+                    accept_single,
+                    filesystem_options: filesystem_options_from_header(rest),
+                }))
+            }
+            ["supply", session_id, seq, cand_count, fallback_count, ..] => {
+                if !is_valid_session_id(session_id) {
+                    return None;
+                }
+                let seq = seq.parse::<u64>().ok()?;
+                let cand_count = cand_count.parse::<usize>().ok()?;
+                let fallback_count = fallback_count.parse::<usize>().ok()?;
+                if cand_count > MAX_SUPPLY_CANDIDATES || fallback_count > MAX_SUPPLY_CANDIDATES {
+                    return None;
+                }
+                Some(Self::Supply(TextSupplyRequest {
+                    session_id: (*session_id).to_string(),
+                    seq,
+                    cand_count,
+                    fallback_count,
+                }))
+            }
+            ["cancel", session_id, seq, ..] => {
+                if !is_valid_session_id(session_id) {
+                    return None;
+                }
+                Some(Self::Cancel {
+                    session_id: (*session_id).to_string(),
+                    seq: seq.parse().ok()?,
+                })
+            }
+            ["session-close", session_id, ..] => {
+                if !is_valid_session_id(session_id) {
+                    return None;
+                }
+                Some(Self::SessionClose {
+                    session_id: (*session_id).to_string(),
+                })
+            }
             ["ping"] => Some(Self::Ping),
             ["shutdown"] => Some(Self::Shutdown),
             _ => None,
@@ -757,6 +884,25 @@ impl TextSessionRequest {
     }
 }
 
+fn push_filesystem_option_tokens(line: &mut String, options: FilesystemOptions) {
+    for (enabled, flag) in [
+        (options.ignore_case, " filesystem_ignore_case=1"),
+        (
+            options.ignore_parent_case,
+            " filesystem_ignore_parent_case=1",
+        ),
+        (options.include_hidden, " filesystem_include_hidden=1"),
+        (
+            options.absolute_insertion,
+            " filesystem_absolute_insertion=1",
+        ),
+    ] {
+        if enabled {
+            line.push_str(flag);
+        }
+    }
+}
+
 impl TextCompleteRequest {
     pub fn header_line(&self) -> String {
         let mut line = format!(
@@ -777,28 +923,7 @@ impl TextCompleteRequest {
             self.term_rows
         );
         if self.filesystem {
-            for (enabled, flag) in [
-                (
-                    self.filesystem_options.ignore_case,
-                    " filesystem_ignore_case=1",
-                ),
-                (
-                    self.filesystem_options.ignore_parent_case,
-                    " filesystem_ignore_parent_case=1",
-                ),
-                (
-                    self.filesystem_options.include_hidden,
-                    " filesystem_include_hidden=1",
-                ),
-                (
-                    self.filesystem_options.absolute_insertion,
-                    " filesystem_absolute_insertion=1",
-                ),
-            ] {
-                if enabled {
-                    line.push_str(flag);
-                }
-            }
+            push_filesystem_option_tokens(&mut line, self.filesystem_options);
         }
         if self.literal_paths {
             line.push_str(" literal_paths=1");
@@ -1235,18 +1360,10 @@ impl Snapshot {
     pub fn read_from(reader: &mut impl BufRead) -> io::Result<Self> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
         let mut fields: [Vec<u8>; Self::FIELDS] = Default::default();
+        let mut len_buf = Vec::new();
         for field in &mut fields {
-            let mut length = String::new();
-            reader.read_line(&mut length)?;
-            // Exactly what `write_to` writes: a frame has one spelling.
-            let canonical = length.strip_suffix('\n').filter(|digits| {
-                !digits.is_empty()
-                    && digits.bytes().all(|byte| byte.is_ascii_digit())
-                    && (digits.len() == 1 || !digits.starts_with('0'))
-            });
-            let length: usize = canonical
-                .and_then(|digits| digits.parse().ok())
-                .ok_or_else(|| invalid("invalid snapshot field length"))?;
+            let length = read_canonical_len_line(reader, &mut len_buf)
+                .ok_or_else(|| invalid("invalid snapshot field length"))??;
             if length > Self::MAX_FIELD_BYTES {
                 return Err(invalid("snapshot field too long"));
             }
@@ -1349,6 +1466,827 @@ pub fn read_filesystem_query(
         ));
     }
     Ok(query)
+}
+
+pub const LEXICAL_FIELDS: usize = 9;
+pub const WIRE_CANDIDATE_FIELDS: usize = 8;
+pub const MAX_SUPPLY_CANDIDATES: usize = 16_384;
+pub const MAX_DIALOGUE_BODY_BYTES: usize = 1_048_576;
+const MAX_LENGTH_LINE_BYTES: u64 = 32;
+// 2 * MAX_PAYLOAD_SIZE + 4 KiB
+const MAX_DIALOGUE_REPLY_HEADER_BYTES: u64 = 4_198_400;
+
+/// Session IDs appear as a whitespace-delimited header token, so they must be
+/// non-empty, bounded, and strictly printable ASCII without whitespace or
+/// control characters.
+pub fn is_valid_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Parse a canonical decimal length line (`0\n` or `[1-9][0-9]*\n`, no sign/CR/padding).
+pub(crate) fn parse_canonical_len(line: &[u8]) -> Option<usize> {
+    let digits = line.strip_suffix(b"\n")?;
+    if digits.is_empty()
+        || !digits.iter().all(u8::is_ascii_digit)
+        || (digits.len() > 1 && digits[0] == b'0')
+    {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+fn write_length_field(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    writeln!(writer, "{}", bytes.len())?;
+    writer.write_all(bytes)?;
+    writer.write_all(b"\n")
+}
+
+fn read_canonical_len_line(
+    reader: &mut impl BufRead,
+    len_buf: &mut Vec<u8>,
+) -> Option<io::Result<usize>> {
+    len_buf.clear();
+    if let Err(err) = reader
+        .by_ref()
+        .take(MAX_LENGTH_LINE_BYTES)
+        .read_until(b'\n', len_buf)
+    {
+        return Some(Err(err));
+    }
+    parse_canonical_len(len_buf).map(Ok)
+}
+
+fn read_length_utf8_into<'a>(
+    reader: &mut impl BufRead,
+    remaining_bytes: &mut usize,
+    len_buf: &mut Vec<u8>,
+    field_buf: &'a mut Vec<u8>,
+) -> io::Result<&'a str> {
+    let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let len = read_canonical_len_line(reader, len_buf)
+        .ok_or_else(|| invalid("invalid framed field length"))??;
+    let framed_bytes = len_buf.len().saturating_add(len).saturating_add(1);
+    *remaining_bytes = remaining_bytes
+        .checked_sub(framed_bytes)
+        .ok_or_else(|| invalid("dialogue payload too large"))?;
+    field_buf.resize(len, 0);
+    reader.read_exact(field_buf)?;
+    let mut sep = [0u8; 1];
+    reader.read_exact(&mut sep)?;
+    if sep != *b"\n" {
+        return Err(invalid("missing framed field terminator"));
+    }
+    std::str::from_utf8(field_buf).map_err(|_| invalid("invalid utf-8 in framed field"))
+}
+
+fn read_length_utf8_field(
+    reader: &mut impl BufRead,
+    remaining_bytes: &mut usize,
+    len_buf: &mut Vec<u8>,
+) -> io::Result<String> {
+    let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let len = read_canonical_len_line(reader, len_buf)
+        .ok_or_else(|| invalid("invalid framed field length"))??;
+    let framed_bytes = len_buf.len().saturating_add(len).saturating_add(1);
+    *remaining_bytes = remaining_bytes
+        .checked_sub(framed_bytes)
+        .ok_or_else(|| invalid("dialogue payload too large"))?;
+    let mut bytes = vec![0u8; len];
+    reader.read_exact(&mut bytes)?;
+    let mut sep = [0u8; 1];
+    reader.read_exact(&mut sep)?;
+    if sep != *b"\n" {
+        return Err(invalid("missing framed field terminator"));
+    }
+    String::from_utf8(bytes).map_err(|_| invalid("invalid utf-8 in framed field"))
+}
+
+impl TextAskRequest {
+    pub fn header_line(&self) -> io::Result<String> {
+        if !is_valid_session_id(&self.session_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid session_id",
+            ));
+        }
+        let mut line = format!(
+            "ask {} {} {} {} {} {} action={} encoding={} epoch={}",
+            self.session_id,
+            self.seq,
+            self.cursor_row,
+            self.cursor_col,
+            self.term_cols,
+            self.term_rows,
+            self.action.as_wire_str(),
+            self.encoding.as_wire_str(),
+            self.session_epoch,
+        );
+        if self.accept_single {
+            line.push_str(" accept_single=1");
+        }
+        push_filesystem_option_tokens(&mut line, self.filesystem_options);
+        Ok(line)
+    }
+}
+
+impl TextSupplyRequest {
+    pub fn header_line(&self) -> io::Result<String> {
+        if !is_valid_session_id(&self.session_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid session_id",
+            ));
+        }
+        Ok(format!(
+            "supply {} {} {} {}",
+            self.session_id, self.seq, self.cand_count, self.fallback_count
+        ))
+    }
+}
+
+/// Write `LexicalFacts` as 9 length-framed UTF-8 fields in `lexical.offset_encoding`.
+pub fn write_lexical_facts(mut writer: impl Write, lexical: &LexicalFacts) -> io::Result<()> {
+    let enc = lexical.offset_encoding;
+    let cursor = enc
+        .from_utf8_byte_offset(&lexical.buffer, lexical.cursor_byte)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let (word_start, word_end) = enc
+        .denormalize_span(&lexical.buffer, lexical.word_span)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let cursor_s = cursor.to_string();
+    let start_s = word_start.to_string();
+    let end_s = word_end.to_string();
+    let cmd_ctx = lexical.command_context.as_deref().unwrap_or("");
+    for field in [
+        lexical.buffer.as_str(),
+        cursor_s.as_str(),
+        start_s.as_str(),
+        end_s.as_str(),
+        lexical.command_position.as_wire_str(),
+        cmd_ctx,
+        lexical.quote_state.as_wire_str(),
+        lexical.token_topology.as_wire_str(),
+        lexical.context_support.as_wire_str(),
+    ] {
+        write_length_field(&mut writer, field.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Read 9 length-framed fields and validate/normalize spans in `encoding`.
+pub fn read_lexical_facts(
+    reader: &mut impl BufRead,
+    encoding: OffsetEncoding,
+) -> io::Result<LexicalFacts> {
+    let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let mut budget = MAX_DIALOGUE_BODY_BYTES;
+    let mut len_buf = Vec::new();
+    let mut scratch = Vec::new();
+    let buffer = read_length_utf8_field(reader, &mut budget, &mut len_buf)?;
+    let cursor: usize = read_length_utf8_into(reader, &mut budget, &mut len_buf, &mut scratch)?
+        .parse()
+        .map_err(|_| invalid("invalid lexical cursor"))?;
+    let word_start: usize = read_length_utf8_into(reader, &mut budget, &mut len_buf, &mut scratch)?
+        .parse()
+        .map_err(|_| invalid("invalid lexical word_start"))?;
+    let word_end: usize = read_length_utf8_into(reader, &mut budget, &mut len_buf, &mut scratch)?
+        .parse()
+        .map_err(|_| invalid("invalid lexical word_end"))?;
+    let command_position = CommandPosition::parse_wire(read_length_utf8_into(
+        reader,
+        &mut budget,
+        &mut len_buf,
+        &mut scratch,
+    )?)
+    .ok_or_else(|| invalid("invalid command_position"))?;
+    let cmd_ctx = read_length_utf8_field(reader, &mut budget, &mut len_buf)?;
+    let command_context = (!cmd_ctx.is_empty()).then_some(cmd_ctx);
+    let quote_state = QuoteState::parse_wire(read_length_utf8_into(
+        reader,
+        &mut budget,
+        &mut len_buf,
+        &mut scratch,
+    )?)
+    .ok_or_else(|| invalid("invalid quote_state"))?;
+    let token_topology = TokenTopology::parse_wire(read_length_utf8_into(
+        reader,
+        &mut budget,
+        &mut len_buf,
+        &mut scratch,
+    )?)
+    .ok_or_else(|| invalid("invalid token_topology"))?;
+    let context_support = ContextSupport::parse_wire(read_length_utf8_into(
+        reader,
+        &mut budget,
+        &mut len_buf,
+        &mut scratch,
+    )?)
+    .ok_or_else(|| invalid("invalid context_support"))?;
+
+    LexicalFacts::from_encoded(
+        buffer,
+        cursor,
+        encoding,
+        word_start,
+        word_end,
+        command_position,
+        command_context,
+        quote_state,
+        token_topology,
+        context_support,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+/// Wire representation of one structured candidate in `supply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireCandidate {
+    pub text: String,
+    pub description: String,
+    pub kind: String,
+    pub group_index: u32,
+    pub group_order: String,
+    /// Optional per-candidate replacement span in the session's `OffsetEncoding`.
+    pub raw_replace_span: Option<(usize, usize)>,
+    pub prematched: bool,
+    pub payload_kind: Option<PayloadSpelling>,
+    pub suffix: String,
+}
+
+impl WireCandidate {
+    /// Convert a single wire candidate using a shared `SpanNormalizer` (amortized
+    /// O(1) span normalization after at most one O(L) pass over the edit buffer).
+    pub fn into_candidate_with(
+        self,
+        normalizer: &mut SpanNormalizer<'_>,
+        shared_query: &Arc<str>,
+    ) -> Result<Candidate, SpanError> {
+        let replace_span = match self.raw_replace_span {
+            Some((s, e)) => Some(normalizer.normalize_span(s, e)?),
+            None => None,
+        };
+        let group = SourceGroup::from_index_and_order(self.group_index, &self.group_order);
+        let extras = crate::candidate::CandidateExtras {
+            replace_span,
+            spelling: self.payload_kind,
+            explicit_suffix: (!self.suffix.is_empty()).then_some(self.suffix),
+            prematched_for_query: self.prematched.then(|| Arc::clone(shared_query)),
+        };
+        Ok(Candidate {
+            text: self.text,
+            description: self.description,
+            kind: self.kind,
+            insert_text: None,
+            cursor_offset: None,
+            literal_path: None,
+            source_group: group,
+            extras: (!extras.is_empty()).then(|| Box::new(extras)),
+        })
+    }
+
+    /// Batch-convert wire candidates into normalized domain `Candidate`s in O(L + N).
+    pub fn into_candidates(
+        candidates: Vec<Self>,
+        lexical: &LexicalFacts,
+        shared_query: &Arc<str>,
+    ) -> Result<Vec<Candidate>, SpanError> {
+        let mut normalizer = SpanNormalizer::new(&lexical.buffer, lexical.offset_encoding);
+        let mut out = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            out.push(candidate.into_candidate_with(&mut normalizer, shared_query)?);
+        }
+        Ok(out)
+    }
+}
+
+pub fn write_wire_candidates(
+    mut writer: impl Write,
+    candidates: &[WireCandidate],
+) -> io::Result<()> {
+    use std::fmt::Write as _;
+
+    let mut idx = String::new();
+    let mut span = String::new();
+    let mut flags = String::new();
+    for c in candidates {
+        idx.clear();
+        let _ = write!(&mut idx, "{}", c.group_index);
+        span.clear();
+        if let Some((s, e)) = c.raw_replace_span {
+            let _ = write!(&mut span, "{s}:{e}");
+        }
+        flags.clear();
+        if c.prematched {
+            flags.push('p');
+        }
+        match c.payload_kind {
+            Some(PayloadSpelling::Unquoted) => flags.push('u'),
+            Some(PayloadSpelling::PreQuoted) => flags.push('q'),
+            Some(PayloadSpelling::Literal) => flags.push('l'),
+            None => {}
+        }
+        for field in [
+            c.text.as_str(),
+            c.description.as_str(),
+            c.kind.as_str(),
+            idx.as_str(),
+            c.group_order.as_str(),
+            span.as_str(),
+            flags.as_str(),
+            c.suffix.as_str(),
+        ] {
+            write_length_field(&mut writer, field.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn read_wire_candidates(
+    reader: &mut impl BufRead,
+    count: usize,
+    budget: &mut usize,
+) -> io::Result<Vec<WireCandidate>> {
+    let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
+    if count > MAX_SUPPLY_CANDIDATES {
+        return Err(invalid("too many supply candidates"));
+    }
+    let mut out = Vec::new();
+    let mut len_buf = Vec::new();
+    let mut scratch = Vec::new();
+    for _ in 0..count {
+        let text = read_length_utf8_field(reader, budget, &mut len_buf)?;
+        let description = read_length_utf8_field(reader, budget, &mut len_buf)?;
+        let kind = read_length_utf8_field(reader, budget, &mut len_buf)?;
+        let group_idx_str = read_length_utf8_into(reader, budget, &mut len_buf, &mut scratch)?;
+        let group_index = if group_idx_str.is_empty() {
+            0
+        } else {
+            group_idx_str
+                .parse::<u32>()
+                .map_err(|_| invalid("invalid candidate group_index"))?
+        };
+        let group_order = read_length_utf8_field(reader, budget, &mut len_buf)?;
+        let span_str = read_length_utf8_into(reader, budget, &mut len_buf, &mut scratch)?;
+        let raw_replace_span = if span_str.is_empty() {
+            None
+        } else {
+            let (s, e) = span_str
+                .split_once(':')
+                .ok_or_else(|| invalid("invalid candidate replace_span"))?;
+            let s: usize = s
+                .parse()
+                .map_err(|_| invalid("invalid replace_span start"))?;
+            let e: usize = e.parse().map_err(|_| invalid("invalid replace_span end"))?;
+            Some((s, e))
+        };
+        let flags = read_length_utf8_into(reader, budget, &mut len_buf, &mut scratch)?;
+        let mut prematched = false;
+        let mut payload_kind = None;
+        for flag in flags.bytes() {
+            let spelling = match flag {
+                b'p' => {
+                    prematched = true;
+                    continue;
+                }
+                b'u' => PayloadSpelling::Unquoted,
+                b'q' => PayloadSpelling::PreQuoted,
+                b'l' => PayloadSpelling::Literal,
+                _ => continue,
+            };
+            if payload_kind.is_some() {
+                return Err(invalid("conflicting candidate payload_kind flags"));
+            }
+            payload_kind = Some(spelling);
+        }
+        let suffix = read_length_utf8_field(reader, budget, &mut len_buf)?;
+        out.push(WireCandidate {
+            text,
+            description,
+            kind,
+            group_index,
+            group_order,
+            raw_replace_span,
+            prematched,
+            payload_kind,
+            suffix,
+        });
+    }
+    Ok(out)
+}
+
+pub fn write_fallback_symbols(
+    mut writer: impl Write,
+    symbols: &[FallbackSymbol],
+) -> io::Result<()> {
+    for sym in symbols {
+        write_length_field(&mut writer, sym.name.as_bytes())?;
+        write_length_field(&mut writer, sym.kind.as_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn read_fallback_symbols(
+    reader: &mut impl BufRead,
+    count: usize,
+    budget: &mut usize,
+) -> io::Result<Vec<FallbackSymbol>> {
+    if count > MAX_SUPPLY_CANDIDATES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many fallback symbols",
+        ));
+    }
+    let mut out = Vec::new();
+    let mut len_buf = Vec::new();
+    for _ in 0..count {
+        let name = read_length_utf8_field(reader, budget, &mut len_buf)?;
+        let kind = read_length_utf8_field(reader, budget, &mut len_buf)?;
+        out.push(FallbackSymbol { name, kind });
+    }
+    Ok(out)
+}
+
+fn format_gather_line(seq: u64, fallback_cmd_prefix: Option<&str>) -> String {
+    match fallback_cmd_prefix {
+        Some(prefix) => format!(
+            "GATHER seq={seq} fallback_cmd_hex={}",
+            encode_hex_bytes(prefix.as_bytes())
+        ),
+        None => format!("GATHER seq={seq}"),
+    }
+}
+
+fn encode_edit_line(
+    span: EncodedSpan,
+    payload: &InsertionPayload,
+    chain: bool,
+    execute: bool,
+) -> io::Result<String> {
+    use std::fmt::Write as _;
+
+    let encoded_cursor_offset = match payload {
+        InsertionPayload::LiteralWithCursor {
+            text,
+            cursor_offset: Some(scalar),
+        } => Some(
+            span.encoding
+                .from_scalar_offset(text, *scalar)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid EDIT cursor_offset")
+                })?,
+        ),
+        _ => None,
+    };
+    let (kind, text, suffix) = match payload {
+        InsertionPayload::UnquotedLiteral { text, suffix } => {
+            ("unquoted", text.as_str(), suffix.as_str())
+        }
+        InsertionPayload::PreQuotedNative { text } => ("prequoted", text.as_str(), ""),
+        InsertionPayload::LiteralWithCursor { text, .. } => ("literal", text.as_str(), ""),
+    };
+    let mut line = format!(
+        "EDIT start={} end={} encoding={} payload={kind} chain={} execute={}",
+        span.start,
+        span.end,
+        span.encoding.as_wire_str(),
+        u8::from(chain),
+        u8::from(execute),
+    );
+    if let Some(offset) = encoded_cursor_offset {
+        let _ = write!(&mut line, " cursor_offset={offset}");
+    }
+    let _ = write!(
+        &mut line,
+        " text_hex={} suffix_hex={}",
+        encode_hex_bytes(text.as_bytes()),
+        encode_hex_bytes(suffix.as_bytes()),
+    );
+    Ok(line)
+}
+
+fn validate_single_line(text: &str, field: &str) -> io::Result<()> {
+    if text.contains(['\r', '\n']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{field} must not contain newlines"),
+        ));
+    }
+    Ok(())
+}
+
+/// Encode one of the finite six `EngineInstruction` responses on the wire.
+/// For `Edit`, `span` is already encoded in the adapter's `OffsetEncoding`, and
+/// any scalar `cursor_offset` is converted into the same `OffsetEncoding`.
+pub fn write_engine_instruction(
+    mut writer: impl Write,
+    instruction: &EngineInstruction,
+) -> io::Result<()> {
+    match instruction {
+        EngineInstruction::Draw {
+            tty_bytes,
+            metadata,
+        } => {
+            validate_single_line(metadata, "metadata")?;
+            write_text_ok(&mut writer, metadata, tty_bytes.len())?;
+            writer.write_all(tty_bytes)?;
+            writer.flush()
+        }
+        EngineInstruction::Clear => {
+            writeln!(writer, "CLEAR")?;
+            writer.flush()
+        }
+        EngineInstruction::Nothing => {
+            writeln!(writer, "NOTHING")?;
+            writer.flush()
+        }
+        EngineInstruction::UseNative => {
+            writeln!(writer, "USE_NATIVE")?;
+            writer.flush()
+        }
+        EngineInstruction::Gather {
+            seq,
+            fallback_cmd_prefix,
+        } => {
+            writeln!(
+                writer,
+                "{}",
+                format_gather_line(*seq, fallback_cmd_prefix.as_deref())
+            )?;
+            writer.flush()
+        }
+        EngineInstruction::Edit {
+            span,
+            payload,
+            chain,
+            execute,
+        } => {
+            let line = encode_edit_line(*span, payload, *chain, *execute)?;
+            writeln!(writer, "{line}")?;
+            writer.flush()
+        }
+    }
+}
+
+/// Decoded wire response from an `ask` or `supply` request.
+///
+/// `Edit.payload` follows the domain invariant: any `LiteralWithCursor.cursor_offset`
+/// is normalized to Unicode scalars and validated against `text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireDialogueReply {
+    Draw {
+        metadata: String,
+        tty_bytes: Vec<u8>,
+    },
+    Clear,
+    Nothing,
+    UseNative,
+    Gather {
+        seq: u64,
+        fallback_cmd_prefix: Option<String>,
+    },
+    Edit {
+        span: EncodedSpan,
+        payload: InsertionPayload,
+        chain: bool,
+        execute: bool,
+    },
+    Error(String),
+}
+
+impl WireDialogueReply {
+    /// Format the single-line wire/CLI representation of this reply.
+    pub fn format_header_line(&self) -> io::Result<String> {
+        match self {
+            Self::Draw {
+                metadata,
+                tty_bytes,
+            } => {
+                validate_single_line(metadata, "metadata")?;
+                if metadata.is_empty() {
+                    Ok(format!("OK tty_len={}", tty_bytes.len()))
+                } else {
+                    Ok(format!("OK {metadata} tty_len={}", tty_bytes.len()))
+                }
+            }
+            Self::Clear => Ok("CLEAR".to_string()),
+            Self::Nothing => Ok("NOTHING".to_string()),
+            Self::UseNative => Ok("USE_NATIVE".to_string()),
+            Self::Gather {
+                seq,
+                fallback_cmd_prefix,
+            } => Ok(format_gather_line(*seq, fallback_cmd_prefix.as_deref())),
+            Self::Edit {
+                span,
+                payload,
+                chain,
+                execute,
+            } => encode_edit_line(*span, payload, *chain, *execute),
+            Self::Error(msg) => {
+                validate_single_line(msg, "error message")?;
+                Ok(format!("ERROR {msg}"))
+            }
+        }
+    }
+}
+
+fn parse_wire_bool(value: &str, field: &str) -> io::Result<bool> {
+    match value {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid {field} flag"),
+        )),
+    }
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, field: &str) -> io::Result<()> {
+    if slot.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("duplicate {field}"),
+        ));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+pub fn read_dialogue_reply(reader: &mut impl BufRead) -> io::Result<WireDialogueReply> {
+    let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take(MAX_DIALOGUE_REPLY_HEADER_BYTES)
+        .read_line(&mut line)?;
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty reply"));
+    }
+    if !line.ends_with('\n') {
+        if n as u64 == MAX_DIALOGUE_REPLY_HEADER_BYTES {
+            return Err(invalid("dialogue reply header too long"));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated reply line",
+        ));
+    }
+    let header = trim_line_end(&line);
+    let (verb, rest) = header.split_once(' ').unwrap_or((header, ""));
+    match verb {
+        "CLEAR" => Ok(WireDialogueReply::Clear),
+        "NOTHING" => Ok(WireDialogueReply::Nothing),
+        "USE_NATIVE" => Ok(WireDialogueReply::UseNative),
+        "ERROR" => Ok(WireDialogueReply::Error(rest.to_string())),
+        "OK" => {
+            let mut tty_len = None;
+            let mut meta_tokens = Vec::new();
+            for tok in rest.split_whitespace() {
+                if let Some(v) = tok.strip_prefix("tty_len=") {
+                    let parsed = v
+                        .parse::<usize>()
+                        .map_err(|_| invalid("invalid tty_len in OK"))?;
+                    set_once(&mut tty_len, parsed, "tty_len")?;
+                } else {
+                    meta_tokens.push(tok);
+                }
+            }
+            let tty_len = tty_len.ok_or_else(|| invalid("missing tty_len in OK"))?;
+            if tty_len > MAX_PAYLOAD_SIZE {
+                return Err(invalid("tty_len too large"));
+            }
+            let mut tty_bytes = Vec::new();
+            let read = reader
+                .by_ref()
+                .take(tty_len as u64)
+                .read_to_end(&mut tty_bytes)?;
+            if read != tty_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated tty payload",
+                ));
+            }
+            Ok(WireDialogueReply::Draw {
+                metadata: meta_tokens.join(" "),
+                tty_bytes,
+            })
+        }
+        "GATHER" => {
+            let mut seq = None;
+            let mut fallback_cmd_prefix = None;
+            for tok in rest.split_whitespace() {
+                if let Some(v) = tok.strip_prefix("seq=") {
+                    let parsed = v.parse().map_err(|_| invalid("invalid seq in GATHER"))?;
+                    set_once(&mut seq, parsed, "seq")?;
+                } else if let Some(v) = tok.strip_prefix("fallback_cmd_hex=") {
+                    let parsed = decode_text_hex(v, "fallback_cmd_hex")?;
+                    set_once(&mut fallback_cmd_prefix, parsed, "fallback_cmd_hex")?;
+                }
+            }
+            Ok(WireDialogueReply::Gather {
+                seq: seq.ok_or_else(|| invalid("missing seq in GATHER"))?,
+                fallback_cmd_prefix,
+            })
+        }
+        "EDIT" => {
+            let mut start = None;
+            let mut end = None;
+            let mut encoding = None;
+            let mut payload_kind = None;
+            let mut chain = None;
+            let mut execute = None;
+            let mut raw_cursor_offset = None;
+            let mut text = None;
+            let mut suffix = None;
+            for tok in rest.split_whitespace() {
+                if let Some(v) = tok.strip_prefix("start=") {
+                    let parsed = v.parse().map_err(|_| invalid("invalid start in EDIT"))?;
+                    set_once(&mut start, parsed, "start")?;
+                } else if let Some(v) = tok.strip_prefix("end=") {
+                    let parsed = v.parse().map_err(|_| invalid("invalid end in EDIT"))?;
+                    set_once(&mut end, parsed, "end")?;
+                } else if let Some(v) = tok.strip_prefix("encoding=") {
+                    let parsed = OffsetEncoding::parse_wire(v)
+                        .ok_or_else(|| invalid("invalid EDIT encoding"))?;
+                    set_once(&mut encoding, parsed, "encoding")?;
+                } else if let Some(v) = tok.strip_prefix("payload=") {
+                    set_once(&mut payload_kind, v, "payload")?;
+                } else if let Some(v) = tok.strip_prefix("chain=") {
+                    set_once(&mut chain, parse_wire_bool(v, "chain")?, "chain")?;
+                } else if let Some(v) = tok.strip_prefix("execute=") {
+                    set_once(&mut execute, parse_wire_bool(v, "execute")?, "execute")?;
+                } else if let Some(v) = tok.strip_prefix("cursor_offset=") {
+                    let parsed = v
+                        .parse()
+                        .map_err(|_| invalid("invalid cursor_offset in EDIT"))?;
+                    set_once(&mut raw_cursor_offset, parsed, "cursor_offset")?;
+                } else if let Some(v) = tok.strip_prefix("text_hex=") {
+                    set_once(&mut text, decode_text_hex(v, "text_hex")?, "text_hex")?;
+                } else if let Some(v) = tok.strip_prefix("suffix_hex=") {
+                    set_once(&mut suffix, decode_text_hex(v, "suffix_hex")?, "suffix_hex")?;
+                }
+            }
+            let start = start.ok_or_else(|| invalid("missing start in EDIT"))?;
+            let end = end.ok_or_else(|| invalid("missing end in EDIT"))?;
+            if start > end {
+                return Err(invalid("inverted span in EDIT"));
+            }
+            let text = text.ok_or_else(|| invalid("missing text_hex in EDIT"))?;
+            let encoding = encoding.ok_or_else(|| invalid("missing encoding in EDIT"))?;
+            let suffix = suffix.unwrap_or_default();
+            let payload = match payload_kind {
+                Some("unquoted") => {
+                    if raw_cursor_offset.is_some() {
+                        return Err(invalid("cursor_offset only valid for literal payload"));
+                    }
+                    InsertionPayload::UnquotedLiteral { text, suffix }
+                }
+                Some("prequoted") => {
+                    if raw_cursor_offset.is_some() || !suffix.is_empty() {
+                        return Err(invalid(
+                            "prequoted payload cannot carry suffix or cursor_offset",
+                        ));
+                    }
+                    InsertionPayload::PreQuotedNative { text }
+                }
+                Some("literal") => {
+                    if !suffix.is_empty() {
+                        return Err(invalid("literal payload cannot carry suffix"));
+                    }
+                    let cursor_offset = match raw_cursor_offset {
+                        Some(encoded_off) => {
+                            let byte_off = encoding
+                                .to_utf8_byte_offset(&text, encoded_off)
+                                .map_err(|_| invalid("invalid EDIT cursor_offset boundary"))?;
+                            Some(
+                                OffsetEncoding::UnicodeScalars
+                                    .from_utf8_byte_offset(&text, byte_off)
+                                    .map_err(|_| invalid("invalid EDIT cursor_offset scalar"))?,
+                            )
+                        }
+                        None => None,
+                    };
+                    InsertionPayload::LiteralWithCursor {
+                        text,
+                        cursor_offset,
+                    }
+                }
+                _ => return Err(invalid("invalid payload in EDIT")),
+            };
+            Ok(WireDialogueReply::Edit {
+                span: EncodedSpan {
+                    start,
+                    end,
+                    encoding,
+                },
+                payload,
+                chain: chain.unwrap_or(false),
+                execute: execute.unwrap_or(false),
+            })
+        }
+        _ => Err(invalid("unknown dialogue reply")),
+    }
 }
 
 #[cfg(test)]
@@ -2412,6 +3350,670 @@ mod tests {
             make_snap(Snapshot::MAX_KEYED_FIELD_BYTES + 2)
                 .cache_key()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn dialogue_protocol_validates_session_ids_and_ignores_unknown_tail_tokens() {
+        assert!(!is_valid_session_id(""));
+        assert!(!is_valid_session_id("sess 1"));
+        assert!(!is_valid_session_id("sess\nshutdown"));
+        assert!(!is_valid_session_id("sess\r"));
+        assert!(!is_valid_session_id(&"a".repeat(129)));
+        assert!(is_valid_session_id(&"a".repeat(128)));
+        assert!(is_valid_session_id("fish-12345"));
+
+        // Rule 6: unknown trailing tokens on ask, supply, cancel, and session-close are ignored.
+        assert_eq!(
+            TextRequest::parse_header("ask s1 1 2 3 80 24 future_flag=1 accept_single=0"),
+            Some(TextRequest::Ask(TextAskRequest {
+                session_id: "s1".into(),
+                seq: 1,
+                session_epoch: 0,
+                action: DialogueAction::Popup,
+                encoding: OffsetEncoding::Utf8Bytes,
+                cursor_row: 2,
+                cursor_col: 3,
+                term_cols: 80,
+                term_rows: 24,
+                accept_single: false,
+                filesystem_options: FilesystemOptions::default(),
+            }))
+        );
+        assert_eq!(
+            TextRequest::parse_header("ask s1 1 2 3 80 24 accept_single=1 accept_single=0"),
+            Some(TextRequest::Ask(TextAskRequest {
+                session_id: "s1".into(),
+                seq: 1,
+                session_epoch: 0,
+                action: DialogueAction::Popup,
+                encoding: OffsetEncoding::Utf8Bytes,
+                cursor_row: 2,
+                cursor_col: 3,
+                term_cols: 80,
+                term_rows: 24,
+                accept_single: false,
+                filesystem_options: FilesystemOptions::default(),
+            }))
+        );
+        assert_eq!(
+            TextRequest::parse_header("ask s1 1 2 3 80 24 accept_single=bad"),
+            None
+        );
+        assert_eq!(
+            TextRequest::parse_header("ask s1 1 2 3 80 24 action=bad"),
+            None
+        );
+        assert_eq!(
+            TextRequest::parse_header("ask s1 1 2 3 80 24 encoding=bad"),
+            None
+        );
+        assert_eq!(
+            TextRequest::parse_header("ask s1 1 2 3 80 24 epoch=bad"),
+            None
+        );
+        assert_eq!(
+            TextRequest::parse_header("supply s1 42 1 2 extra=1"),
+            Some(TextRequest::Supply(TextSupplyRequest {
+                session_id: "s1".into(),
+                seq: 42,
+                cand_count: 1,
+                fallback_count: 2,
+            }))
+        );
+        assert_eq!(
+            TextRequest::parse_header("cancel s1 42 future_flag=1"),
+            Some(TextRequest::Cancel {
+                session_id: "s1".into(),
+                seq: 42,
+            })
+        );
+        assert_eq!(
+            TextRequest::parse_header("session-close s1 extra=1"),
+            Some(TextRequest::SessionClose {
+                session_id: "s1".into(),
+            })
+        );
+        assert_eq!(TextRequest::parse_header("cancel bad\x01id 1"), None);
+        assert_eq!(TextRequest::parse_header("session-close bad\x01id"), None);
+        // Structured verb suffixes are only valid on render/complete, never on dialogue verbs.
+        assert_eq!(TextRequest::parse_header("ask-files s1 1 0 0 80 24"), None);
+        assert_eq!(
+            TextRequest::parse_header("ask+snapshot s1 1 0 0 80 24"),
+            None
+        );
+
+        // Header serializers reject invalid session IDs to prevent newline injection.
+        let bad_ask = TextAskRequest {
+            session_id: "s1\nshutdown".into(),
+            seq: 1,
+            session_epoch: 0,
+            action: DialogueAction::Popup,
+            encoding: OffsetEncoding::Utf8Bytes,
+            cursor_row: 0,
+            cursor_col: 0,
+            term_cols: 80,
+            term_rows: 24,
+            accept_single: false,
+            filesystem_options: FilesystemOptions::default(),
+        };
+        assert_eq!(
+            bad_ask.header_line().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let bad_supply = TextSupplyRequest {
+            session_id: "s1\nshutdown".into(),
+            seq: 1,
+            cand_count: 0,
+            fallback_count: 0,
+        };
+        assert_eq!(
+            bad_supply.header_line().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn write_engine_instruction_round_trips_all_six_variants_and_multibyte_cursor_offsets() {
+        // "echo 🦀a" -> scalar offset 6 ("echo 🦀") is 9 UTF-8 bytes, 6 scalars, 7 UTF-16 units.
+        for (encoding, expected_wire_offset) in [
+            (OffsetEncoding::Utf8Bytes, "cursor_offset=9"),
+            (OffsetEncoding::UnicodeScalars, "cursor_offset=6"),
+            (OffsetEncoding::Utf16CodeUnits, "cursor_offset=7"),
+        ] {
+            let instr = EngineInstruction::Edit {
+                span: EncodedSpan {
+                    start: 0,
+                    end: 2,
+                    encoding,
+                },
+                payload: InsertionPayload::LiteralWithCursor {
+                    text: "echo 🦀a".into(),
+                    cursor_offset: Some(6),
+                },
+                chain: false,
+                execute: false,
+            };
+            let mut out = Vec::new();
+            write_engine_instruction(&mut out, &instr).unwrap();
+            let line = String::from_utf8(out.clone()).unwrap();
+            assert!(line.contains(expected_wire_offset), "got: {line}");
+            // Round-trip restores the domain scalar cursor_offset == Some(6).
+            assert_eq!(
+                read_dialogue_reply(&mut out.as_slice()).unwrap(),
+                WireDialogueReply::Edit {
+                    span: EncodedSpan {
+                        start: 0,
+                        end: 2,
+                        encoding,
+                    },
+                    payload: InsertionPayload::LiteralWithCursor {
+                        text: "echo 🦀a".into(),
+                        cursor_offset: Some(6),
+                    },
+                    chain: false,
+                    execute: false,
+                }
+            );
+        }
+
+        // Out-of-bounds scalar cursor_offset and newline in Draw metadata are rejected.
+        let bad_cursor = EngineInstruction::Edit {
+            span: EncodedSpan {
+                start: 0,
+                end: 2,
+                encoding: OffsetEncoding::Utf8Bytes,
+            },
+            payload: InsertionPayload::LiteralWithCursor {
+                text: "hi".into(),
+                cursor_offset: Some(99),
+            },
+            chain: false,
+            execute: false,
+        };
+        assert!(write_engine_instruction(&mut Vec::new(), &bad_cursor).is_err());
+
+        let bad_meta = EngineInstruction::Draw {
+            tty_bytes: Vec::new(),
+            metadata: "popup_row=1\nCLEAR".into(),
+        };
+        assert_eq!(
+            write_engine_instruction(&mut Vec::new(), &bad_meta)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Round-trip all six EngineInstruction variants through read_dialogue_reply.
+        let cases = [
+            (
+                EngineInstruction::Draw {
+                    tty_bytes: b"xyz".to_vec(),
+                    metadata: "popup_row=3".into(),
+                },
+                WireDialogueReply::Draw {
+                    metadata: "popup_row=3".into(),
+                    tty_bytes: b"xyz".to_vec(),
+                },
+            ),
+            (EngineInstruction::Clear, WireDialogueReply::Clear),
+            (EngineInstruction::Nothing, WireDialogueReply::Nothing),
+            (EngineInstruction::UseNative, WireDialogueReply::UseNative),
+            (
+                EngineInstruction::Gather {
+                    seq: 9,
+                    fallback_cmd_prefix: Some("g".into()),
+                },
+                WireDialogueReply::Gather {
+                    seq: 9,
+                    fallback_cmd_prefix: Some("g".into()),
+                },
+            ),
+            (
+                EngineInstruction::Edit {
+                    span: EncodedSpan {
+                        start: 2,
+                        end: 2,
+                        encoding: OffsetEncoding::UnicodeScalars,
+                    },
+                    payload: InsertionPayload::UnquotedLiteral {
+                        text: "hello".into(),
+                        suffix: " ".into(),
+                    },
+                    chain: true,
+                    execute: false,
+                },
+                WireDialogueReply::Edit {
+                    span: EncodedSpan {
+                        start: 2,
+                        end: 2,
+                        encoding: OffsetEncoding::UnicodeScalars,
+                    },
+                    payload: InsertionPayload::UnquotedLiteral {
+                        text: "hello".into(),
+                        suffix: " ".into(),
+                    },
+                    chain: true,
+                    execute: false,
+                },
+            ),
+        ];
+        for (instr, expected) in cases {
+            let mut buf = Vec::new();
+            write_engine_instruction(&mut buf, &instr).unwrap();
+            assert_eq!(read_dialogue_reply(&mut buf.as_slice()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn dialogue_headers_and_framed_payloads_round_trip_and_enforce_bounds() {
+        let ask = TextAskRequest {
+            session_id: "sess-1".into(),
+            seq: 7,
+            session_epoch: 3,
+            action: DialogueAction::Tab,
+            encoding: OffsetEncoding::Utf16CodeUnits,
+            cursor_row: 4,
+            cursor_col: 9,
+            term_cols: 120,
+            term_rows: 40,
+            accept_single: true,
+            filesystem_options: FilesystemOptions {
+                ignore_case: true,
+                ignore_parent_case: false,
+                include_hidden: true,
+                absolute_insertion: false,
+            },
+        };
+        assert_eq!(
+            TextRequest::parse_header(&ask.header_line().unwrap()),
+            Some(TextRequest::Ask(ask.clone()))
+        );
+        let mut ask_no_single = ask;
+        ask_no_single.accept_single = false;
+        let line_no_single = ask_no_single.header_line().unwrap();
+        assert!(!line_no_single.contains("accept_single=1"));
+        assert_eq!(
+            TextRequest::parse_header(&line_no_single),
+            Some(TextRequest::Ask(ask_no_single))
+        );
+        assert_eq!(
+            TextRequest::parse_header("ask bad\x01id 1 0 0 80 24 action=tab encoding=utf8 epoch=1"),
+            None
+        );
+
+        let supply_ok = TextSupplyRequest {
+            session_id: "sess-1".into(),
+            seq: 7,
+            cand_count: MAX_SUPPLY_CANDIDATES,
+            fallback_count: MAX_SUPPLY_CANDIDATES,
+        };
+        assert_eq!(
+            TextRequest::parse_header(&supply_ok.header_line().unwrap()),
+            Some(TextRequest::Supply(supply_ok))
+        );
+        assert_eq!(
+            TextRequest::parse_header(&format!("supply sess-1 7 {} 0", MAX_SUPPLY_CANDIDATES + 1)),
+            None
+        );
+        assert_eq!(
+            TextRequest::parse_header(&format!("supply sess-1 7 0 {}", MAX_SUPPLY_CANDIDATES + 1)),
+            None
+        );
+        assert_eq!(TextRequest::parse_header("supply bad\x01id 7 1 0"), None);
+
+        // LexicalFacts length-framed round-trip with and without command_context.
+        let lex = LexicalFacts::from_encoded(
+            "echo 🦀 st".into(),
+            10,
+            OffsetEncoding::Utf16CodeUnits,
+            8,
+            10,
+            CommandPosition::Argument,
+            Some("echo".into()),
+            QuoteState::Unquoted,
+            TokenTopology::BareWord,
+            ContextSupport::Verified,
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        write_lexical_facts(&mut buf, &lex).unwrap();
+        let decoded_lex =
+            read_lexical_facts(&mut buf.as_slice(), OffsetEncoding::Utf16CodeUnits).unwrap();
+        assert_eq!(decoded_lex, lex);
+
+        let lex_no_ctx = LexicalFacts::from_encoded(
+            "git".into(),
+            3,
+            OffsetEncoding::Utf8Bytes,
+            0,
+            3,
+            CommandPosition::CommandWord,
+            None,
+            QuoteState::Unquoted,
+            TokenTopology::BareWord,
+            ContextSupport::Verified,
+        )
+        .unwrap();
+        let mut buf_no_ctx = Vec::new();
+        write_lexical_facts(&mut buf_no_ctx, &lex_no_ctx).unwrap();
+        assert_eq!(
+            read_lexical_facts(&mut buf_no_ctx.as_slice(), OffsetEncoding::Utf8Bytes).unwrap(),
+            lex_no_ctx
+        );
+
+        // Missing trailing newline, invalid UTF-8, oversized length line, and budget exhaustion.
+        let mut len_buf = Vec::new();
+        let mut rem = 100;
+        assert!(read_length_utf8_field(&mut &b"3\nabc!"[..], &mut rem, &mut len_buf).is_err());
+        let mut rem_utf8 = 100;
+        assert!(
+            read_length_utf8_field(&mut &b"2\n\xff\xfe\n"[..], &mut rem_utf8, &mut len_buf)
+                .is_err()
+        );
+        let mut huge_len = vec![b'9'; 64];
+        huge_len.push(b'\n');
+        let mut rem2 = 100;
+        assert!(read_length_utf8_field(&mut huge_len.as_slice(), &mut rem2, &mut len_buf).is_err());
+        // Budget enforces total framed bytes (including empty fields "0\n\n" = 3 bytes).
+        let mut tight_budget = 5;
+        assert_eq!(
+            read_length_utf8_field(&mut &b"0\n\n"[..], &mut tight_budget, &mut len_buf).unwrap(),
+            ""
+        );
+        assert_eq!(tight_budget, 2);
+        assert!(
+            read_length_utf8_field(&mut &b"0\n\n"[..], &mut tight_budget, &mut len_buf).is_err()
+        );
+
+        // WireCandidate round-trip + batch into_candidates (UTF-16 spans) + count cap.
+        let wc_rich = WireCandidate {
+            text: "status".into(),
+            description: "show tree".into(),
+            kind: "command".into(),
+            group_index: 2,
+            group_order: "keep".into(),
+            raw_replace_span: Some((8, 10)),
+            prematched: true,
+            payload_kind: Some(PayloadSpelling::Unquoted),
+            suffix: " ".into(),
+        };
+        let wc_prequoted = WireCandidate {
+            text: "stash".into(),
+            description: String::new(),
+            kind: String::new(),
+            group_index: 0,
+            group_order: String::new(),
+            raw_replace_span: None,
+            prematched: false,
+            payload_kind: Some(PayloadSpelling::PreQuoted),
+            suffix: String::new(),
+        };
+        let wc_literal = WireCandidate {
+            text: "abbr".into(),
+            description: String::new(),
+            kind: String::new(),
+            group_index: 0,
+            group_order: String::new(),
+            raw_replace_span: None,
+            prematched: false,
+            payload_kind: Some(PayloadSpelling::Literal),
+            suffix: String::new(),
+        };
+        let wc_plain = WireCandidate {
+            text: "plain".into(),
+            description: String::new(),
+            kind: String::new(),
+            group_index: 0,
+            group_order: String::new(),
+            raw_replace_span: None,
+            prematched: false,
+            payload_kind: None,
+            suffix: String::new(),
+        };
+        let all_wc = vec![
+            wc_rich.clone(),
+            wc_prequoted.clone(),
+            wc_literal.clone(),
+            wc_plain.clone(),
+        ];
+        let mut cbuf = Vec::new();
+        write_wire_candidates(&mut cbuf, &all_wc).unwrap();
+        let mut cbudget = MAX_DIALOGUE_BODY_BYTES;
+        let read_cands = read_wire_candidates(&mut cbuf.as_slice(), 4, &mut cbudget).unwrap();
+        assert_eq!(read_cands, all_wc);
+        assert!(
+            read_wire_candidates(&mut &b""[..], MAX_SUPPLY_CANDIDATES + 1, &mut cbudget).is_err()
+        );
+        let err_at_max =
+            read_wire_candidates(&mut &b""[..], MAX_SUPPLY_CANDIDATES, &mut cbudget).unwrap_err();
+        assert!(!err_at_max.to_string().contains("too many"));
+
+        // Empty group_index defaults to 0; unknown extension flags are ignored;
+        // conflicting spelling flags and malformed spans/group indices are rejected.
+        let empty_idx_frame = b"1\na\n0\n\n0\n\n0\n\n0\n\n0\n\n2\npZ\n0\n\n";
+        let mut eb = MAX_DIALOGUE_BODY_BYTES;
+        let parsed_empty_idx =
+            read_wire_candidates(&mut empty_idx_frame.as_slice(), 1, &mut eb).unwrap();
+        assert_eq!(parsed_empty_idx[0].group_index, 0);
+        assert!(parsed_empty_idx[0].prematched);
+        assert_eq!(parsed_empty_idx[0].payload_kind, None);
+
+        let conflicting_flags = b"1\na\n0\n\n0\n\n0\n\n0\n\n0\n\n2\nuq\n0\n\n";
+        let mut cb = MAX_DIALOGUE_BODY_BYTES;
+        assert!(read_wire_candidates(&mut conflicting_flags.as_slice(), 1, &mut cb).is_err());
+
+        let bad_span_frame = b"1\na\n0\n\n0\n\n0\n\n0\n\n3\n1-2\n0\n\n0\n\n";
+        let mut bb = MAX_DIALOGUE_BODY_BYTES;
+        assert!(read_wire_candidates(&mut bad_span_frame.as_slice(), 1, &mut bb).is_err());
+
+        let bad_group_frame = b"1\na\n0\n\n0\n\n3\nabc\n0\n\n0\n\n0\n\n0\n\n";
+        let mut gb = MAX_DIALOGUE_BODY_BYTES;
+        assert!(read_wire_candidates(&mut bad_group_frame.as_slice(), 1, &mut gb).is_err());
+
+        let shared_q: Arc<str> = Arc::from("st");
+        let converted = WireCandidate::into_candidates(read_cands, &lex, &shared_q).unwrap();
+        assert_eq!(converted.len(), 4);
+        assert_eq!(
+            converted[0].replace_span(),
+            Some(crate::domain::EditSpan { start: 10, end: 12 })
+        );
+        assert_eq!(converted[0].source_group.index, 2);
+        assert!(converted[0].source_group.keep_order);
+        assert_eq!(converted[0].prematched_for_query(), Some("st"));
+        assert_eq!(
+            converted[0].extras.as_deref().and_then(|e| e.spelling),
+            Some(PayloadSpelling::Unquoted)
+        );
+        assert_eq!(
+            converted[0]
+                .extras
+                .as_deref()
+                .and_then(|e| e.explicit_suffix.as_deref()),
+            Some(" ")
+        );
+        assert_eq!(
+            converted[1].extras.as_deref().and_then(|e| e.spelling),
+            Some(PayloadSpelling::PreQuoted)
+        );
+        assert_eq!(
+            converted[2].extras.as_deref().and_then(|e| e.spelling),
+            Some(PayloadSpelling::Literal)
+        );
+        assert!(converted[3].extras.is_none());
+
+        // Invalid UTF-16 surrogate-splitting span in WireCandidate is rejected.
+        let mut bad_wc = wc_rich;
+        bad_wc.raw_replace_span = Some((5, 6));
+        assert!(matches!(
+            WireCandidate::into_candidates(vec![bad_wc], &lex, &shared_q),
+            Err(SpanError::SurrogateBoundary { offset: 6 })
+        ));
+
+        // FallbackSymbol round-trip + count cap.
+        let syms = vec![FallbackSymbol {
+            name: "git".into(),
+            kind: "command".into(),
+        }];
+        let mut sbuf = Vec::new();
+        write_fallback_symbols(&mut sbuf, &syms).unwrap();
+        let mut sbudget = MAX_DIALOGUE_BODY_BYTES;
+        assert_eq!(
+            read_fallback_symbols(&mut sbuf.as_slice(), 1, &mut sbudget).unwrap(),
+            syms
+        );
+        assert!(
+            read_fallback_symbols(&mut &b""[..], MAX_SUPPLY_CANDIDATES + 1, &mut sbudget).is_err()
+        );
+        let sym_err_at_max =
+            read_fallback_symbols(&mut &b""[..], MAX_SUPPLY_CANDIDATES, &mut sbudget).unwrap_err();
+        assert!(!sym_err_at_max.to_string().contains("too many"));
+    }
+
+    #[test]
+    fn wire_dialogue_reply_round_trips_and_rejects_malformed_frames() {
+        let replies = vec![
+            WireDialogueReply::Clear,
+            WireDialogueReply::Nothing,
+            WireDialogueReply::UseNative,
+            WireDialogueReply::Error("boom".into()),
+            WireDialogueReply::Gather {
+                seq: 3,
+                fallback_cmd_prefix: None,
+            },
+            WireDialogueReply::Gather {
+                seq: 4,
+                fallback_cmd_prefix: Some("g".into()),
+            },
+            WireDialogueReply::Draw {
+                metadata: String::new(),
+                tty_bytes: b"abc".to_vec(),
+            },
+            WireDialogueReply::Draw {
+                metadata: "popup_row=3".into(),
+                tty_bytes: b"xyz".to_vec(),
+            },
+            WireDialogueReply::Edit {
+                span: EncodedSpan {
+                    start: 1,
+                    end: 4,
+                    encoding: OffsetEncoding::UnicodeScalars,
+                },
+                payload: InsertionPayload::UnquotedLiteral {
+                    text: "hello".into(),
+                    suffix: " ".into(),
+                },
+                chain: true,
+                execute: false,
+            },
+            WireDialogueReply::Edit {
+                span: EncodedSpan {
+                    start: 0,
+                    end: 2,
+                    encoding: OffsetEncoding::Utf8Bytes,
+                },
+                payload: InsertionPayload::PreQuotedNative {
+                    text: "'hi'".into(),
+                },
+                chain: false,
+                execute: true,
+            },
+            WireDialogueReply::Edit {
+                span: EncodedSpan {
+                    start: 0,
+                    end: 0,
+                    encoding: OffsetEncoding::Utf16CodeUnits,
+                },
+                payload: InsertionPayload::LiteralWithCursor {
+                    text: "🦀ab".into(),
+                    cursor_offset: Some(1),
+                },
+                chain: false,
+                execute: false,
+            },
+        ];
+        for reply in replies {
+            let mut wire = format!("{}\n", reply.format_header_line().unwrap()).into_bytes();
+            if let WireDialogueReply::Draw { ref tty_bytes, .. } = reply {
+                wire.extend_from_slice(tty_bytes);
+            }
+            assert_eq!(read_dialogue_reply(&mut wire.as_slice()).unwrap(), reply);
+        }
+
+        // Rule 6: unknown trailing tokens on CLEAR/NOTHING/USE_NATIVE and bare ERROR are accepted.
+        assert_eq!(
+            read_dialogue_reply(&mut &b"CLEAR reason=stale\n"[..]).unwrap(),
+            WireDialogueReply::Clear
+        );
+        assert_eq!(
+            read_dialogue_reply(&mut &b"NOTHING extra=1\n"[..]).unwrap(),
+            WireDialogueReply::Nothing
+        );
+        assert_eq!(
+            read_dialogue_reply(&mut &b"USE_NATIVE extra=1\n"[..]).unwrap(),
+            WireDialogueReply::UseNative
+        );
+        assert_eq!(
+            read_dialogue_reply(&mut &b"ERROR\n"[..]).unwrap(),
+            WireDialogueReply::Error(String::new())
+        );
+
+        // Newline injection in Draw metadata or Error message is rejected by format_header_line.
+        assert!(
+            WireDialogueReply::Error("bad\nCLEAR".into())
+                .format_header_line()
+                .is_err()
+        );
+        assert!(
+            WireDialogueReply::Draw {
+                metadata: "row=1\rCLEAR".into(),
+                tty_bytes: Vec::new(),
+            }
+            .format_header_line()
+            .is_err()
+        );
+
+        for bad in [
+            b"".as_slice(),
+            b"CLEAR",
+            b"UNKNOWN\n",
+            b"OK tty_len=abc\n",
+            b"OK tty_len=1 tty_len=1\n",
+            b"OK popup_row=1\n",
+            b"GATHER\n",
+            b"GATHER seq=abc\n",
+            b"GATHER seq=1 seq=2\n",
+            b"EDIT start=5 end=2 encoding=utf8 payload=prequoted chain=0 execute=0 text_hex=61\n",
+            b"EDIT start=0 end=2 encoding=utf8 payload=prequoted chain=2 execute=0 text_hex=61\n",
+            b"EDIT start=0 end=2 encoding=utf8 payload=prequoted chain=0 execute=0 execute=1 text_hex=61\n",
+            b"EDIT start=0 end=2 encoding=utf8 payload=prequoted chain=0 execute=0 text_hex=61 suffix_hex=20\n",
+            b"EDIT start=0 end=2 encoding=utf8 payload=unquoted chain=0 execute=0 cursor_offset=1 text_hex=61\n",
+            b"EDIT start=0 end=2 encoding=utf8 payload=literal chain=0 execute=0 cursor_offset=bad text_hex=61\n",
+            b"EDIT start=0 end=2 encoding=utf8 payload=literal chain=0 execute=0 text_hex=61 suffix_hex=20\n",
+            // UTF-16 offset 1 splits 🦀 (f09f9680 -> f09fa680 = 🦀)
+            b"EDIT start=0 end=2 encoding=utf16 payload=literal chain=0 execute=0 cursor_offset=1 text_hex=f09fa680\n",
+        ] {
+            assert!(
+                read_dialogue_reply(&mut &bad[..]).is_err(),
+                "should reject: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let oversized_ok = format!("OK tty_len={}\n", MAX_PAYLOAD_SIZE + 1);
+        assert!(read_dialogue_reply(&mut oversized_ok.as_bytes()).is_err());
+        let exact_max_ok = format!("OK tty_len={MAX_PAYLOAD_SIZE}\n");
+        let max_err = read_dialogue_reply(&mut exact_max_ok.as_bytes()).unwrap_err();
+        assert_eq!(max_err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            read_dialogue_reply(&mut &b"CLEAR"[..]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let oversized_header = vec![b'a'; MAX_DIALOGUE_REPLY_HEADER_BYTES as usize];
+        assert_eq!(
+            read_dialogue_reply(&mut oversized_header.as_slice())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
         );
     }
 }
