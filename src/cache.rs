@@ -152,6 +152,16 @@ impl<T> LruSlab<T> {
         self.slots.get(slot)?.as_ref().map(|n| &n.value)
     }
 
+    pub(crate) fn get_mut(&mut self, slot: usize) -> Option<&mut T> {
+        self.slots.get_mut(slot)?.as_mut().map(|n| &mut n.value)
+    }
+
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.slots
+            .iter_mut()
+            .filter_map(|slot| slot.as_mut().map(|n| &mut n.value))
+    }
+
     fn unlink(&mut self, slot: usize) {
         let (prev, next) = {
             let Some(node) = self.slots[slot].as_mut() else {
@@ -295,6 +305,7 @@ impl CandidateCacheEntry {
         let overshoot = OvershootQuery::new(current_prefix, false);
         self.candidates
             .iter()
+            .chain(self.filesystem.iter())
             .filter(|c| overshoot.score(&c.text).is_some())
             .cloned()
             .collect()
@@ -1365,5 +1376,25 @@ mod tests {
             },
         );
         assert!(!tight.contains_key("s", "k"));
+    }
+
+    #[test]
+    fn overshoot_rescue_includes_filesystem_candidates() {
+        let mut cache = CandidateCache::new(8, 4, 1024 * 1024);
+        cache.store(
+            "ctx-fs",
+            CacheStoreEntry {
+                session_id: "sess".into(),
+                session_epoch: 1,
+                source_prefix: "re".into(),
+                candidates: Arc::default(),
+                filesystem: Arc::from(vec![cand("readme.md")]),
+                reuse_hash: 7,
+                reuse_scope: ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
+        );
+        let rescued = cache.overshoot_rescue("ctx-fs", "sess", "readme.mdx", 1);
+        assert_eq!(rescued.len(), 1);
+        assert_eq!(rescued[0].text, "readme.md");
     }
 }
