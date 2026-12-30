@@ -151,9 +151,8 @@ The contract says who decides. It does not yet give numbers or rules for:
 
 - **Latency.** No target for key-to-popup time, such as a 95th or 99th
   percentile. The round-trip budget above bounds the count, not the duration.
-- **Memory.** The daemon keeps 8 candidate sets, 16 popups and 128 abbreviation
-  sessions, each set at most 1 MiB. There is no stated total and no per-shell
-  share.
+- **Memory.** The daemon keeps up to 64 candidate sets (32 per session, 32 MiB
+  total), 16 popups and 128 abbreviation sessions, each set at most 1 MiB.
 - **Cancellation.** What happens to a request, or a slow gather, once the
   snapshot has moved on. Rule 8 makes a late answer harmless; it does not stop
   the work.

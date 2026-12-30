@@ -16,8 +16,8 @@ use crate::candidate::Candidate;
 use crate::filesystem::DirStamp;
 use crate::fuzzy::OvershootQuery;
 
-pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 32;
-pub const DEFAULT_CACHE_MAX_ENTRIES_PER_SESSION: usize = 8;
+pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 64;
+pub const DEFAULT_CACHE_MAX_ENTRIES_PER_SESSION: usize = 32;
 /// Sized so a single worst-case `MAX_CANDIDATE_BYTES` (1 MiB) TSV payload of
 /// short unique candidates (~100k rows) still fits in cache alongside siblings.
 pub const DEFAULT_CACHE_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
@@ -312,10 +312,18 @@ impl CandidateCacheEntry {
     }
 }
 
+type SessionContexts = HashMap<Arc<str>, HashMap<String, usize>>;
+
 /// Bounded, session-isolated O(1) LRU cache storing pre-parsed `Arc<[Candidate]>`.
+///
+/// Entries are indexed by `(session_id, context_key, source_prefix)` so typing
+/// forward does not overwrite earlier prefixes at the same word position: erasing
+/// back with Backspace hits the exact-prefix snapshot without re-running native
+/// completion, while `overshoot_rescue` still inspects shorter prefixes stored
+/// under the same `context_key`.
 #[derive(Debug)]
 pub struct CandidateCache {
-    by_session: HashMap<Arc<str>, HashMap<Arc<str>, usize>>,
+    by_session: HashMap<Arc<str>, SessionContexts>,
     lru: LruSlab<CandidateCacheEntry>,
     max_entries: usize,
     max_entries_per_session: usize,
@@ -357,13 +365,20 @@ impl CandidateCache {
 
     #[cfg(test)]
     pub fn contains_key(&self, session_id: &str, context_key: &str) -> bool {
-        self.find_slot(session_id, context_key).is_some()
+        self.by_session
+            .get(session_id)
+            .and_then(|contexts| contexts.get(context_key))
+            .is_some_and(|prefixes| !prefixes.is_empty())
     }
 
     #[cfg(test)]
     pub fn get_raw(&self, session_id: &str, context_key: &str) -> Option<&CandidateCacheEntry> {
-        let slot = self.find_slot(session_id, context_key)?;
-        self.lru.get(slot)
+        let prefixes = self.by_session.get(session_id)?.get(context_key)?;
+        self.lru
+            .iter_slots()
+            .filter(|(slot, _)| prefixes.values().any(|s| s == slot))
+            .last()
+            .map(|(_, entry)| entry)
     }
 
     #[cfg(test)]
@@ -374,8 +389,12 @@ impl CandidateCache {
             .collect()
     }
 
-    fn find_slot(&self, session_id: &str, context_key: &str) -> Option<usize> {
-        self.by_session.get(session_id)?.get(context_key).copied()
+    fn find_slot(&self, session_id: &str, context_key: &str, prefix: &str) -> Option<usize> {
+        self.by_session
+            .get(session_id)?
+            .get(context_key)?
+            .get(prefix)
+            .copied()
     }
 
     fn remove_slot(&mut self, slot: usize) {
@@ -383,52 +402,90 @@ impl CandidateCache {
             return;
         };
         self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
-        if let Some(bucket) = self.by_session.get_mut(removed.session_id.as_ref()) {
-            bucket.remove(removed.context_key.as_ref());
-            if bucket.is_empty() {
+        if let Some(contexts) = self.by_session.get_mut(removed.session_id.as_ref()) {
+            if let Some(prefixes) = contexts.get_mut(removed.context_key.as_ref()) {
+                prefixes.remove(removed.source_prefix.as_str());
+                if prefixes.is_empty() {
+                    contexts.remove(removed.context_key.as_ref());
+                }
+            }
+            if contexts.is_empty() {
                 self.by_session.remove(removed.session_id.as_ref());
             }
         }
     }
 
+    fn remove_prefix(&mut self, session_id: &str, context_key: &str, prefix: &str) {
+        if let Some(slot) = self.find_slot(session_id, context_key, prefix) {
+            self.remove_slot(slot);
+        }
+    }
+
     pub fn remove(&mut self, session_id: &str, context_key: &str) {
-        if let Some(slot) = self.find_slot(session_id, context_key) {
+        let slots: Vec<usize> = self
+            .by_session
+            .get(session_id)
+            .and_then(|contexts| contexts.get(context_key))
+            .map(|prefixes| prefixes.values().copied().collect())
+            .unwrap_or_default();
+        for slot in slots {
             self.remove_slot(slot);
         }
     }
 
     pub fn invalidate_session(&mut self, session_id: &str) {
-        let Some(bucket) = self.by_session.remove(session_id) else {
+        let Some(contexts) = self.by_session.remove(session_id) else {
             return;
         };
-        for slot in bucket.into_values() {
-            if let Some(removed) = self.lru.remove(slot) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
+        for prefixes in contexts.into_values() {
+            for slot in prefixes.into_values() {
+                if let Some(removed) = self.lru.remove(slot) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
+                }
             }
         }
     }
 
     fn session_entry_count(&self, session_id: &str) -> usize {
-        self.by_session.get(session_id).map_or(0, HashMap::len)
+        self.by_session
+            .get(session_id)
+            .map_or(0, |contexts| contexts.values().map(HashMap::len).sum())
     }
 
     pub fn store(&mut self, context_key: &str, input: CacheStoreEntry) -> usize {
-        if let Some(slot) = self.find_slot(&input.session_id, context_key)
-            && self
-                .lru
-                .get(slot)
-                .is_some_and(|existing| existing.session_epoch > input.session_epoch)
+        if let Some(prefixes) = self
+            .by_session
+            .get(input.session_id.as_str())
+            .and_then(|contexts| contexts.get(context_key))
         {
-            debug!(
-                context_key,
-                incoming_epoch = input.session_epoch,
-                "skipping stale candidate cache store from older session epoch"
-            );
-            return 0;
+            if prefixes.values().any(|&slot| {
+                self.lru
+                    .get(slot)
+                    .is_some_and(|existing| existing.session_epoch > input.session_epoch)
+            }) {
+                debug!(
+                    context_key,
+                    incoming_epoch = input.session_epoch,
+                    "skipping stale candidate cache store from older session epoch"
+                );
+                return 0;
+            }
+            let stale_slots: Vec<usize> = prefixes
+                .values()
+                .copied()
+                .filter(|&slot| {
+                    self.lru
+                        .get(slot)
+                        .is_some_and(|existing| existing.session_epoch < input.session_epoch)
+                })
+                .collect();
+            for slot in stale_slots {
+                self.remove_slot(slot);
+            }
         }
         let payload_bytes = estimate_payload_bytes(&input.candidates, &input.filesystem);
         if matches!(input.reuse_scope, ReuseScope::Never) {
-            self.remove(&input.session_id, context_key);
+            self.remove_prefix(&input.session_id, context_key, &input.source_prefix);
             return payload_bytes;
         }
         let scope_bytes = match &input.reuse_scope {
@@ -449,10 +506,10 @@ impl CandidateCache {
                 max_total_bytes = self.max_total_bytes,
                 "skipping candidate cache store: entry exceeds byte budget"
             );
-            self.remove(&input.session_id, context_key);
+            self.remove_prefix(&input.session_id, context_key, &input.source_prefix);
             return payload_bytes;
         }
-        self.remove(&input.session_id, context_key);
+        self.remove_prefix(&input.session_id, context_key, &input.source_prefix);
 
         let session_count = self.session_entry_count(&input.session_id);
         if session_count >= self.max_entries_per_session {
@@ -496,6 +553,7 @@ impl CandidateCache {
 
         let key_arc: Arc<str> = Arc::from(context_key);
         let session_arc: Arc<str> = Arc::from(input.session_id.as_str());
+        let prefix_key = input.source_prefix.clone();
         let entry = CandidateCacheEntry {
             context_key: Arc::clone(&key_arc),
             session_id: Arc::clone(&session_arc),
@@ -513,7 +571,9 @@ impl CandidateCache {
         self.by_session
             .entry(session_arc)
             .or_default()
-            .insert(key_arc, slot);
+            .entry(key_arc)
+            .or_default()
+            .insert(prefix_key, slot);
         payload_bytes
     }
 
@@ -526,7 +586,7 @@ impl CandidateCache {
         current_prefix: &str,
         session_epoch: u64,
     ) -> Option<CandidateCacheHit> {
-        let slot = self.find_slot(session_id, context_key)?;
+        let slot = self.find_slot(session_id, context_key, current_prefix)?;
         let (reuse_check, hit) = {
             let entry = self.lru.get(slot)?;
             match entry.session_epoch.cmp(&session_epoch) {
@@ -559,7 +619,7 @@ impl CandidateCache {
         }
     }
 
-    /// Inspect an entry for overshoot rescue (typing past a candidate name).
+    /// Inspect entries at `context_key` for overshoot rescue (typing past a candidate name).
     /// Enforces session identity, session epoch, and external directory freshness.
     ///
     /// Unlike `lookup`, overshoot rescue intentionally reads an entry under a
@@ -574,16 +634,31 @@ impl CandidateCache {
         current_prefix: &str,
         session_epoch: u64,
     ) -> Vec<Candidate> {
-        let Some(slot) = self.find_slot(session_id, context_key) else {
+        let Some(prefixes) = self
+            .by_session
+            .get(session_id)
+            .and_then(|contexts| contexts.get(context_key))
+        else {
             return Vec::new();
         };
-        let Some(entry) = self.lru.get(slot) else {
-            return Vec::new();
-        };
-        if entry.session_epoch != session_epoch || !entry.reuse_scope.is_externally_fresh() {
-            return Vec::new();
+        let mut eligible: Vec<&CandidateCacheEntry> = prefixes
+            .values()
+            .filter_map(|&slot| self.lru.get(slot))
+            .filter(|entry| {
+                entry.session_epoch == session_epoch
+                    && current_prefix != entry.source_prefix
+                    && current_prefix.starts_with(&entry.source_prefix)
+                    && entry.reuse_scope.is_externally_fresh()
+            })
+            .collect();
+        eligible.sort_unstable_by_key(|a| std::cmp::Reverse(a.source_prefix.len()));
+        for entry in eligible {
+            let rescued = entry.overshoot_rescue(current_prefix);
+            if !rescued.is_empty() {
+                return rescued;
+            }
         }
-        entry.overshoot_rescue(current_prefix)
+        Vec::new()
     }
 }
 
@@ -1396,5 +1471,96 @@ mod tests {
         let rescued = cache.overshoot_rescue("ctx-fs", "sess", "readme.mdx", 1);
         assert_eq!(rescued.len(), 1);
         assert_eq!(rescued[0].text, "readme.md");
+    }
+
+    #[test]
+    fn multiple_prefixes_under_same_context_key_survive_for_backspace_and_overshoot() {
+        let mut cache = CandidateCache::new(16, 8, 1024 * 1024);
+        let c_empty: Arc<[Candidate]> = Arc::from(vec![cand("status"), cand("stash"), cand("add")]);
+        let c_s: Arc<[Candidate]> = Arc::from(vec![cand("status"), cand("stash")]);
+        let c_st: Arc<[Candidate]> = Arc::from(vec![cand("status"), cand("stash")]);
+        let c_sta: Arc<[Candidate]> = Arc::from(vec![cand("status")]);
+
+        for (prefix, cands) in [
+            ("", c_empty.clone()),
+            ("s", c_s.clone()),
+            ("st", c_st.clone()),
+            ("sta", c_sta.clone()),
+        ] {
+            store_exact(
+                &mut cache,
+                "git-arg",
+                "sess",
+                prefix,
+                cands,
+                Arc::default(),
+                None,
+            );
+        }
+        assert_eq!(cache.len(), 4);
+
+        assert!(Arc::ptr_eq(
+            &cache.lookup("git-arg", "sess", "st", 1).unwrap().candidates,
+            &c_st
+        ));
+        assert!(Arc::ptr_eq(
+            &cache.lookup("git-arg", "sess", "s", 1).unwrap().candidates,
+            &c_s
+        ));
+        assert!(Arc::ptr_eq(
+            &cache.lookup("git-arg", "sess", "", 1).unwrap().candidates,
+            &c_empty
+        ));
+        assert!(cache.lookup("git-arg", "sess", "stat", 1).is_none());
+        assert!(cache.lookup("git-arg", "sess", "x", 1).is_none());
+
+        let rescued = cache.overshoot_rescue("git-arg", "sess", "statusx", 1);
+        assert_eq!(rescued.len(), 1);
+        assert_eq!(rescued[0].text, "status");
+
+        cache.store(
+            "git-arg",
+            CacheStoreEntry {
+                session_id: "sess".into(),
+                session_epoch: 2,
+                source_prefix: "a".into(),
+                candidates: Arc::from(vec![cand("add")]),
+                filesystem: Arc::default(),
+                reuse_hash: 99,
+                reuse_scope: ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(cache.lookup("git-arg", "sess", "st", 1).is_none());
+        assert!(cache.lookup("git-arg", "sess", "a", 2).is_some());
+        assert_eq!(
+            cache.store(
+                "git-arg",
+                CacheStoreEntry {
+                    session_id: "sess".into(),
+                    session_epoch: 1,
+                    source_prefix: "s".into(),
+                    candidates: c_s,
+                    filesystem: Arc::default(),
+                    reuse_hash: 1,
+                    reuse_scope: ReuseScope::ExactSnapshotOnly { external_dir: None },
+                },
+            ),
+            0
+        );
+        assert_eq!(cache.len(), 1);
+
+        store_exact(
+            &mut cache,
+            "other-arg",
+            "sess",
+            "x",
+            Arc::from(vec![cand("x")]),
+            Arc::default(),
+            None,
+        );
+        cache.remove("sess", "git-arg");
+        assert!(!cache.contains_key("sess", "git-arg"));
+        assert!(cache.contains_key("sess", "other-arg"));
     }
 }
