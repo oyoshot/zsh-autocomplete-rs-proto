@@ -1310,10 +1310,7 @@ _zacrs_auto_popup() {
     _zacrs_should_render_candidates "$candidates_str" "$LBUFFER" "$prefix" \
         || { _zacrs_clear_popup; return }
 
-    local -a cands
-    cands=( ${(f)candidates_str} )
-    cands=( ${cands:#} )
-    if [[ -n "$candidates_str" && ${#cands[@]} -eq 0 ]]; then
+    if [[ -n "$candidates_str" && "$candidates_str" == $'\n'* && "$candidates_str" != *[^$'\n']* ]]; then
         _zacrs_clear_popup
         return
     fi
