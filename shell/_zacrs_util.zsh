@@ -4,27 +4,32 @@
 # Sets: cursor_row, cursor_col
 # Returns 1 if the terminal did not reply; the position is then a fallback.
 _zacrs_get_cursor_pos() {
-    local _buf="" _byte="" _found=0
+    local _buf="" _byte="" _found=0 _tty_fd=""
     # The match below sets all six. Keep them out of the user's shell.
     local MATCH MBEGIN MEND
     local -a match mbegin mend
     typeset -g _zacrs_cursor_stale=""
-    echo -ne '\e[6n' > /dev/tty
-    # Read byte-by-byte until the full DSR pattern \e[row;colR is found.
-    # Unlike `read -d R`, this is not confused by buffered keystrokes
-    # that happen to contain 'R' or '['.  Bytes preceding the ESC are
-    # saved in _zacrs_cursor_stale so callers can re-inject them.
-    while IFS='' read -t 1 -rs -k 1 _byte < /dev/tty; do
-        _buf+="$_byte"
-        if [[ "$_buf" =~ $'\e\\[([0-9]+);([0-9]+)R$' ]]; then
-            cursor_row=$(( match[1] - 1 ))
-            cursor_col=$(( match[2] - 1 ))
-            _found=1
-            break
-        fi
-        # Safety: give up after 256 bytes (normal response is < 20)
-        (( ${#_buf} > 256 )) && break
-    done
+    if exec {_tty_fd}<>/dev/tty 2>/dev/null; then
+        {
+            print -rn -u $_tty_fd -- $'\e[6n'
+            # Read byte-by-byte until the full DSR pattern \e[row;colR is found.
+            # Unlike `read -d R`, this is not confused by buffered keystrokes
+            # that happen to contain 'R' or '['.  Bytes preceding the ESC are
+            # saved in _zacrs_cursor_stale so callers can re-inject them.
+            while IFS='' read -t 1 -rs -k 1 -u $_tty_fd _byte; do
+                _buf+="$_byte"
+                if [[ "$_byte" == R && "$_buf" =~ $'\e\\[([0-9]+);([0-9]+)R$' ]]; then
+                    cursor_row=$(( match[1] - 1 ))
+                    cursor_col=$(( match[2] - 1 ))
+                    _found=1
+                    break
+                fi
+                (( ${#_buf} > 256 )) && break
+            done
+        } always {
+            exec {_tty_fd}<&-
+        }
+    fi
 
     # Expose all bytes before the DSR response (including ESC sequences
     # such as arrow keys) so callers can re-inject them.
