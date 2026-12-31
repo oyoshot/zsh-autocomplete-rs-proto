@@ -1310,7 +1310,7 @@ _zacrs_auto_popup() {
     _zacrs_should_render_candidates "$candidates_str" "$LBUFFER" "$prefix" \
         || { _zacrs_clear_popup; return }
 
-    if [[ -n "$candidates_str" && "$candidates_str" == $'\n'* && "$candidates_str" != *[^$'\n']* ]]; then
+    if [[ "$candidates_str" == $'\n'* && "$candidates_str" != *[^$'\n']* ]]; then
         _zacrs_clear_popup
         return
     fi

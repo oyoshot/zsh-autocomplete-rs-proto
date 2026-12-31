@@ -4,19 +4,19 @@
 # Sets: cursor_row, cursor_col
 # Returns 1 if the terminal did not reply; the position is then a fallback.
 _zacrs_get_cursor_pos() {
-    local _buf="" _byte="" _found=0 _tty_fd=""
+    local _buf="" _byte="" _found=0
     # The match below sets all six. Keep them out of the user's shell.
     local MATCH MBEGIN MEND
     local -a match mbegin mend
     typeset -g _zacrs_cursor_stale=""
-    if exec {_tty_fd}<>/dev/tty 2>/dev/null; then
+    {
         {
-            print -rn -u $_tty_fd -- $'\e[6n'
+            print -rn -- $'\e[6n' >&0
             # Read byte-by-byte until the full DSR pattern \e[row;colR is found.
             # Unlike `read -d R`, this is not confused by buffered keystrokes
             # that happen to contain 'R' or '['.  Bytes preceding the ESC are
             # saved in _zacrs_cursor_stale so callers can re-inject them.
-            while IFS='' read -t 1 -rs -k 1 -u $_tty_fd _byte; do
+            while IFS='' read -t 1 -rs -k 1 _byte; do
                 _buf+="$_byte"
                 if [[ "$_byte" == R && "$_buf" =~ $'\e\\[([0-9]+);([0-9]+)R$' ]]; then
                     cursor_row=$(( match[1] - 1 ))
@@ -26,10 +26,8 @@ _zacrs_get_cursor_pos() {
                 fi
                 (( ${#_buf} > 256 )) && break
             done
-        } always {
-            exec {_tty_fd}<&-
-        }
-    fi
+        } <> /dev/tty
+    } 2>/dev/null
 
     # Expose all bytes before the DSR response (including ESC sequences
     # such as arrow keys) so callers can re-inject them.
