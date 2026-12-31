@@ -7013,7 +7013,7 @@ mod tests {
 
         server.store_cached_tsv(
             "pid0:git%20",
-            "git0-new".to_string(),
+            "git0".to_string(),
             "git0-new\tcommand\tcommand\n".to_string(),
             Arc::default(),
         );
@@ -7033,7 +7033,7 @@ mod tests {
             "oldest untouched key should be evicted after pid0 is refreshed"
         );
         assert_eq!(
-            server.get_cached_tsv("pid0:git%20", "git0-new"),
+            server.get_cached_tsv("pid0:git%20", "git0"),
             Some("git0-new\tcommand\tcommand\n".to_string())
         );
     }

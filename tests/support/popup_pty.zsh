@@ -68,6 +68,26 @@ wait_output() {
     done
     fail "waiting for $what"
 }
+plain_output() {
+    setopt local_options extended_glob
+    REPLY="${pty_output//$'\e'(\[[0-9;?]#[[:alpha:]]|[78])/}"
+}
+# wait_plain <what> <text>...: like wait_output, ignoring terminal escapes.
+wait_plain() {
+    local what="$1" attempt text missing
+    shift
+    for attempt in {1..300}; do
+        drain_pty
+        plain_output
+        missing=0
+        for text in "$@"; do
+            [[ "$REPLY" == *"$text"* ]] || missing=1
+        done
+        (( missing )) || return 0
+        sleep 0.01
+    done
+    fail "waiting for $what"
+}
 # Wait until the terminal has answered a query, with `dsr_typeahead` first.
 wait_reply() {
     local attempt
