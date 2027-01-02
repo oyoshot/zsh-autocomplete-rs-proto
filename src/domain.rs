@@ -184,6 +184,102 @@ impl OffsetEncoding {
             encoding: self,
         })
     }
+
+    /// Convert a Unicode scalar offset within `text` into this encoding's units.
+    pub fn from_scalar_offset(self, text: &str, scalar_offset: usize) -> Option<usize> {
+        let byte_offset = Self::UnicodeScalars
+            .to_utf8_byte_offset(text, scalar_offset)
+            .ok()?;
+        self.from_utf8_byte_offset(text, byte_offset).ok()
+    }
+}
+
+#[derive(Debug)]
+enum NormalizerState {
+    Identity,
+    Scalar(Option<Vec<usize>>),
+    Utf16(Option<Vec<usize>>),
+}
+
+/// Amortizes `OffsetEncoding::normalize_span` across many candidate spans on
+/// the same edit buffer: zero allocation for `Utf8Bytes`, pure-ASCII buffers,
+/// or unused tables, and O(1) per span after a single lazy O(L) table build
+/// for non-ASCII scalar/UTF-16 buffers.
+#[derive(Debug)]
+pub struct SpanNormalizer<'a> {
+    text: &'a str,
+    state: NormalizerState,
+}
+
+impl<'a> SpanNormalizer<'a> {
+    pub fn new(text: &'a str, encoding: OffsetEncoding) -> Self {
+        let state = if encoding == OffsetEncoding::Utf8Bytes || text.is_ascii() {
+            NormalizerState::Identity
+        } else if encoding == OffsetEncoding::UnicodeScalars {
+            NormalizerState::Scalar(None)
+        } else {
+            NormalizerState::Utf16(None)
+        };
+        Self { text, state }
+    }
+
+    pub fn normalize_span(&mut self, start: usize, end: usize) -> Result<EditSpan, SpanError> {
+        if start > end {
+            return Err(SpanError::Inverted { start, end });
+        }
+        match &mut self.state {
+            NormalizerState::Identity => {
+                OffsetEncoding::Utf8Bytes.normalize_span(self.text, start, end)
+            }
+            NormalizerState::Scalar(map_opt) => {
+                let map = map_opt.get_or_insert_with(|| {
+                    self.text
+                        .char_indices()
+                        .map(|(byte_idx, _)| byte_idx)
+                        .chain(std::iter::once(self.text.len()))
+                        .collect()
+                });
+                let limit = map.len() - 1;
+                let byte_start = *map.get(start).ok_or(SpanError::OutOfBounds {
+                    offset: start,
+                    limit,
+                })?;
+                let byte_end = *map
+                    .get(end)
+                    .ok_or(SpanError::OutOfBounds { offset: end, limit })?;
+                Ok(EditSpan {
+                    start: byte_start,
+                    end: byte_end,
+                })
+            }
+            NormalizerState::Utf16(map_opt) => {
+                // `usize::MAX` marks the trailing half of a UTF-16 surrogate pair.
+                let map = map_opt.get_or_insert_with(|| {
+                    let mut out = Vec::new();
+                    for (byte_idx, ch) in self.text.char_indices() {
+                        out.push(byte_idx);
+                        if ch.len_utf16() == 2 {
+                            out.push(usize::MAX);
+                        }
+                    }
+                    out.push(self.text.len());
+                    out
+                });
+                let limit = map.len() - 1;
+                let lookup = |offset: usize| match map.get(offset).copied() {
+                    Some(usize::MAX) => Err(SpanError::SurrogateBoundary { offset }),
+                    Some(byte_idx) => Ok(byte_idx),
+                    None => Err(SpanError::OutOfBounds { offset, limit }),
+                };
+                let byte_start = lookup(start)?;
+                let byte_end = lookup(end)?;
+                Ok(EditSpan {
+                    start: byte_start,
+                    end: byte_end,
+                })
+            }
+        }
+    }
 }
 
 /// Normalized UTF-8 byte span `[start, end)` within the edit buffer.
@@ -602,6 +698,43 @@ mod tests {
                 encoding: OffsetEncoding::Utf16CodeUnits,
             }
         );
+
+        // from_scalar_offset converts scalar index 6 ("echo 🦀") across all encodings.
+        assert_eq!(
+            OffsetEncoding::Utf8Bytes.from_scalar_offset(buf, 6),
+            Some(9)
+        );
+        assert_eq!(
+            OffsetEncoding::UnicodeScalars.from_scalar_offset(buf, 6),
+            Some(6)
+        );
+        assert_eq!(
+            OffsetEncoding::Utf16CodeUnits.from_scalar_offset(buf, 6),
+            Some(7)
+        );
+        assert_eq!(OffsetEncoding::Utf8Bytes.from_scalar_offset(buf, 99), None);
+    }
+
+    #[test]
+    fn span_normalizer_matches_offset_encoding_across_valid_and_invalid_spans() {
+        for buf in ["git status", "a🦀日本z"] {
+            for enc in [
+                OffsetEncoding::Utf8Bytes,
+                OffsetEncoding::UnicodeScalars,
+                OffsetEncoding::Utf16CodeUnits,
+            ] {
+                let mut norm = SpanNormalizer::new(buf, enc);
+                for start in 0..=buf.len() + 1 {
+                    for end in 0..=buf.len() + 1 {
+                        assert_eq!(
+                            norm.normalize_span(start, end),
+                            enc.normalize_span(buf, start, end),
+                            "mismatch for {buf:?} {enc:?} {start}..{end}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

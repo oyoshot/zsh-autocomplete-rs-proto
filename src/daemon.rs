@@ -341,7 +341,13 @@ impl RequestFramer {
                         return FrameStatus::Malformed(MalformedKind::Header);
                     };
                     match TextRequest::parse_header(line.trim_end()) {
-                        None => return FrameStatus::Malformed(MalformedKind::Header),
+                        None
+                        | Some(
+                            TextRequest::Ask(_)
+                            | TextRequest::Supply(_)
+                            | TextRequest::Cancel { .. }
+                            | TextRequest::SessionClose { .. },
+                        ) => return FrameStatus::Malformed(MalformedKind::Header),
                         Some(
                             req @ (TextRequest::Ping
                             | TextRequest::ShellPing
@@ -2415,6 +2421,14 @@ impl DaemonServer {
                 let _ = writeln!(writer, "OK");
                 let _ = writer.flush();
                 RequestOutcome::Shutdown
+            }
+            TextRequest::Ask(_)
+            | TextRequest::Supply(_)
+            | TextRequest::Cancel { .. }
+            | TextRequest::SessionClose { .. } => {
+                let _ = writeln!(writer, "ERROR unsupported dialogue request");
+                let _ = writer.flush();
+                RequestOutcome::Respond
             }
         }
     }
@@ -7309,9 +7323,8 @@ mod tests {
             if let Some(handle) = self.serve_thread.take() {
                 if let Ok(mut shutdown) = UnixStream::connect(&self.sock_path) {
                     let _ = shutdown.set_read_timeout(Some(std::time::Duration::from_secs(1)));
-                    let _ = shutdown.write_all(b"shutdown\n");
-                    let mut reply = String::new();
-                    let _ = BufReader::new(shutdown).read_line(&mut reply);
+                    let _ = shutdown.write_all(&crate::protocol::Request::Shutdown.serialize());
+                    let _ = crate::protocol::Response::deserialize(&mut shutdown);
                 }
                 let _ = handle.join();
             }
@@ -8119,5 +8132,40 @@ mod tests {
             .lookup_legacy_cache("ctx_c", "gi")
             .expect("post-invalidation worker store should be accepted");
         assert_eq!(fresh.candidates[0].text, "fresh");
+    }
+
+    #[test]
+    fn unimplemented_dialogue_verbs_are_rejected_by_framer_and_handler() {
+        for line in [
+            "ask s1 1 0 0 80 24\n",
+            "supply s1 1 0 0\n",
+            "cancel s1 1\n",
+            "session-close s1\n",
+        ] {
+            let mut framer = super::RequestFramer::new();
+            assert_eq!(
+                framer.advance(line.as_bytes()),
+                super::FrameStatus::Malformed(super::MalformedKind::Header)
+            );
+        }
+
+        let mut server = test_server();
+        for line in [
+            "ask s1 1 0 0 80 24\n",
+            "supply s1 1 0 0\n",
+            "cancel s1 1\n",
+            "session-close s1\n",
+        ] {
+            let (mut client, peer) = UnixStream::pair().unwrap();
+            client.write_all(line.as_bytes()).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut reader = std::io::BufReader::new(&peer);
+            assert!(!server.handle_text_connection(&mut reader, &peer));
+            drop(reader);
+            drop(peer);
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            assert_eq!(reply, "ERROR unsupported dialogue request\n");
+        }
     }
 }

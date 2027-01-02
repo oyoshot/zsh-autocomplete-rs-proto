@@ -67,15 +67,13 @@ pub struct SourceGroup {
 }
 
 impl SourceGroup {
-    /// Parses a group number and a comma-separated order: `keep`, or any of
-    /// `numeric` and `reverse`. Unknown orders are ignored.
-    pub(crate) fn parse(index: Option<&str>, order: Option<&str>) -> Self {
+    pub(crate) fn from_index_and_order(index: u32, order: &str) -> Self {
         let mut group = Self {
-            index: index.and_then(|i| i.parse().ok()).unwrap_or(0),
+            index,
             ..Self::default()
         };
-        for order in order.unwrap_or("").split(',') {
-            match order {
+        for item in order.split(',') {
+            match item {
                 "keep" => group.keep_order = true,
                 "numeric" => group.numeric = true,
                 "reverse" => group.reverse = true,
@@ -83,6 +81,15 @@ impl SourceGroup {
             }
         }
         group
+    }
+
+    /// Parses a group number and a comma-separated order: `keep`, or any of
+    /// `numeric` and `reverse`. Unknown orders are ignored.
+    pub(crate) fn parse(index: Option<&str>, order: Option<&str>) -> Self {
+        Self::from_index_and_order(
+            index.and_then(|i| i.parse().ok()).unwrap_or(0),
+            order.unwrap_or(""),
+        )
     }
 }
 
