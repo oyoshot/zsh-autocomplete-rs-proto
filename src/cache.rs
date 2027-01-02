@@ -1,5 +1,5 @@
 //! Pre-parsed `Arc<[Candidate]>` candidate cache with explicit `ReuseScope`,
-//! byte quotas, O(1) LRU tracking, and composite `(session_id, context_key)` isolation.
+//! byte quotas, O(1) LRU tracking, and composite `(session_id, context_key, source_prefix)` isolation.
 //!
 //! Legacy Zsh text-protocol requests currently pass an empty `session_id` and
 //! `session_epoch = 0` (relying on the per-PID `context_key` emitted by the
@@ -16,8 +16,8 @@ use crate::candidate::Candidate;
 use crate::filesystem::DirStamp;
 use crate::fuzzy::OvershootQuery;
 
-pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 32;
-pub const DEFAULT_CACHE_MAX_ENTRIES_PER_SESSION: usize = 8;
+pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 64;
+pub const DEFAULT_CACHE_MAX_ENTRIES_PER_SESSION: usize = 32;
 /// Sized so a single worst-case `MAX_CANDIDATE_BYTES` (1 MiB) TSV payload of
 /// short unique candidates (~100k rows) still fits in cache alongside siblings.
 pub const DEFAULT_CACHE_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
@@ -287,7 +287,7 @@ pub struct CandidateCacheEntry {
     context_key: Arc<str>,
     pub session_id: Arc<str>,
     pub session_epoch: u64,
-    pub source_prefix: String,
+    pub source_prefix: Arc<str>,
     pub candidates: Arc<[Candidate]>,
     pub filesystem: Arc<[Candidate]>,
     pub reuse_hash: u64,
@@ -297,12 +297,7 @@ pub struct CandidateCacheEntry {
 }
 
 impl CandidateCacheEntry {
-    pub fn overshoot_rescue(&self, current_prefix: &str) -> Vec<Candidate> {
-        if current_prefix == self.source_prefix || !current_prefix.starts_with(&self.source_prefix)
-        {
-            return Vec::new();
-        }
-        let overshoot = OvershootQuery::new(current_prefix, false);
+    fn overshoot_rescue_with(&self, overshoot: &OvershootQuery) -> Vec<Candidate> {
         self.candidates
             .iter()
             .chain(self.filesystem.iter())
@@ -312,10 +307,28 @@ impl CandidateCacheEntry {
     }
 }
 
+#[derive(Debug)]
+struct ContextBucket {
+    epoch: u64,
+    prefixes: HashMap<Arc<str>, usize>,
+}
+
+#[derive(Debug, Default)]
+struct SessionBucket {
+    contexts: HashMap<Arc<str>, ContextBucket>,
+    entry_count: usize,
+}
+
 /// Bounded, session-isolated O(1) LRU cache storing pre-parsed `Arc<[Candidate]>`.
+///
+/// Entries are indexed by `(session_id, context_key, source_prefix)` so typing
+/// forward does not overwrite earlier prefixes at the same word position: erasing
+/// back with Backspace hits the exact-prefix snapshot without re-running native
+/// completion, while `overshoot_rescue` still inspects shorter prefixes stored
+/// under the same `context_key`.
 #[derive(Debug)]
 pub struct CandidateCache {
-    by_session: HashMap<Arc<str>, HashMap<Arc<str>, usize>>,
+    by_session: HashMap<Arc<str>, SessionBucket>,
     lru: LruSlab<CandidateCacheEntry>,
     max_entries: usize,
     max_entries_per_session: usize,
@@ -357,13 +370,26 @@ impl CandidateCache {
 
     #[cfg(test)]
     pub fn contains_key(&self, session_id: &str, context_key: &str) -> bool {
-        self.find_slot(session_id, context_key).is_some()
+        self.by_session
+            .get(session_id)
+            .and_then(|session| session.contexts.get(context_key))
+            .is_some_and(|bucket| !bucket.prefixes.is_empty())
     }
 
     #[cfg(test)]
     pub fn get_raw(&self, session_id: &str, context_key: &str) -> Option<&CandidateCacheEntry> {
-        let slot = self.find_slot(session_id, context_key)?;
-        self.lru.get(slot)
+        let bucket = self.by_session.get(session_id)?.contexts.get(context_key)?;
+        if bucket.prefixes.len() == 1 {
+            let &slot = bucket.prefixes.values().next()?;
+            return self.lru.get(slot);
+        }
+        self.lru
+            .iter_slots()
+            .filter(|(_, entry)| {
+                entry.session_id.as_ref() == session_id && entry.context_key.as_ref() == context_key
+            })
+            .last()
+            .map(|(_, entry)| entry)
     }
 
     #[cfg(test)]
@@ -374,61 +400,109 @@ impl CandidateCache {
             .collect()
     }
 
-    fn find_slot(&self, session_id: &str, context_key: &str) -> Option<usize> {
-        self.by_session.get(session_id)?.get(context_key).copied()
+    fn find_slot(&self, session_id: &str, context_key: &str, prefix: &str) -> Option<usize> {
+        self.by_session
+            .get(session_id)?
+            .contexts
+            .get(context_key)?
+            .prefixes
+            .get(prefix)
+            .copied()
+    }
+
+    fn evict_lru_slot(&mut self, slot: usize) -> Option<CandidateCacheEntry> {
+        let removed = self.lru.remove(slot)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
+        Some(removed)
     }
 
     fn remove_slot(&mut self, slot: usize) {
-        let Some(removed) = self.lru.remove(slot) else {
+        let Some(removed) = self.evict_lru_slot(slot) else {
             return;
         };
-        self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
-        if let Some(bucket) = self.by_session.get_mut(removed.session_id.as_ref()) {
-            bucket.remove(removed.context_key.as_ref());
-            if bucket.is_empty() {
+        if let Some(session) = self.by_session.get_mut(removed.session_id.as_ref()) {
+            if let Some(bucket) = session.contexts.get_mut(removed.context_key.as_ref()) {
+                if bucket
+                    .prefixes
+                    .remove(removed.source_prefix.as_ref())
+                    .is_some()
+                {
+                    session.entry_count = session.entry_count.saturating_sub(1);
+                }
+                if bucket.prefixes.is_empty() {
+                    session.contexts.remove(removed.context_key.as_ref());
+                }
+            }
+            if session.contexts.is_empty() {
                 self.by_session.remove(removed.session_id.as_ref());
             }
         }
     }
 
-    pub fn remove(&mut self, session_id: &str, context_key: &str) {
-        if let Some(slot) = self.find_slot(session_id, context_key) {
+    fn remove_prefix(&mut self, session_id: &str, context_key: &str, prefix: &str) {
+        if let Some(slot) = self.find_slot(session_id, context_key, prefix) {
             self.remove_slot(slot);
         }
     }
 
-    pub fn invalidate_session(&mut self, session_id: &str) {
-        let Some(bucket) = self.by_session.remove(session_id) else {
+    pub fn remove(&mut self, session_id: &str, context_key: &str) {
+        let Some(session) = self.by_session.get_mut(session_id) else {
             return;
         };
-        for slot in bucket.into_values() {
-            if let Some(removed) = self.lru.remove(slot) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes);
+        let Some(bucket) = session.contexts.remove(context_key) else {
+            return;
+        };
+        session.entry_count = session.entry_count.saturating_sub(bucket.prefixes.len());
+        if session.contexts.is_empty() {
+            self.by_session.remove(session_id);
+        }
+        for slot in bucket.prefixes.into_values() {
+            self.evict_lru_slot(slot);
+        }
+    }
+
+    pub fn invalidate_session(&mut self, session_id: &str) {
+        let Some(session) = self.by_session.remove(session_id) else {
+            return;
+        };
+        for bucket in session.contexts.into_values() {
+            for slot in bucket.prefixes.into_values() {
+                self.evict_lru_slot(slot);
             }
         }
     }
 
     fn session_entry_count(&self, session_id: &str) -> usize {
-        self.by_session.get(session_id).map_or(0, HashMap::len)
+        self.by_session
+            .get(session_id)
+            .map_or(0, |session| session.entry_count)
     }
 
     pub fn store(&mut self, context_key: &str, input: CacheStoreEntry) -> usize {
-        if let Some(slot) = self.find_slot(&input.session_id, context_key)
-            && self
-                .lru
-                .get(slot)
-                .is_some_and(|existing| existing.session_epoch > input.session_epoch)
+        if let Some(existing_epoch) = self
+            .by_session
+            .get(input.session_id.as_str())
+            .and_then(|session| session.contexts.get(context_key))
+            .map(|bucket| bucket.epoch)
         {
-            debug!(
-                context_key,
-                incoming_epoch = input.session_epoch,
-                "skipping stale candidate cache store from older session epoch"
-            );
-            return 0;
+            match existing_epoch.cmp(&input.session_epoch) {
+                std::cmp::Ordering::Greater => {
+                    debug!(
+                        context_key,
+                        incoming_epoch = input.session_epoch,
+                        "skipping stale candidate cache store from older session epoch"
+                    );
+                    return 0;
+                }
+                std::cmp::Ordering::Less => {
+                    self.remove(&input.session_id, context_key);
+                }
+                std::cmp::Ordering::Equal => {}
+            }
         }
         let payload_bytes = estimate_payload_bytes(&input.candidates, &input.filesystem);
         if matches!(input.reuse_scope, ReuseScope::Never) {
-            self.remove(&input.session_id, context_key);
+            self.remove_prefix(&input.session_id, context_key, &input.source_prefix);
             return payload_bytes;
         }
         let scope_bytes = match &input.reuse_scope {
@@ -438,7 +512,7 @@ impl CandidateCache {
             _ => 0,
         };
         let retained_bytes = payload_bytes
-            .saturating_add(input.source_prefix.capacity())
+            .saturating_add(input.source_prefix.len())
             .saturating_add(input.session_id.len())
             .saturating_add(context_key.len())
             .saturating_add(scope_bytes);
@@ -449,10 +523,10 @@ impl CandidateCache {
                 max_total_bytes = self.max_total_bytes,
                 "skipping candidate cache store: entry exceeds byte budget"
             );
-            self.remove(&input.session_id, context_key);
+            self.remove_prefix(&input.session_id, context_key, &input.source_prefix);
             return payload_bytes;
         }
-        self.remove(&input.session_id, context_key);
+        self.remove_prefix(&input.session_id, context_key, &input.source_prefix);
 
         let session_count = self.session_entry_count(&input.session_id);
         if session_count >= self.max_entries_per_session {
@@ -496,11 +570,12 @@ impl CandidateCache {
 
         let key_arc: Arc<str> = Arc::from(context_key);
         let session_arc: Arc<str> = Arc::from(input.session_id.as_str());
+        let prefix_arc: Arc<str> = Arc::from(input.source_prefix.as_str());
         let entry = CandidateCacheEntry {
             context_key: Arc::clone(&key_arc),
             session_id: Arc::clone(&session_arc),
             session_epoch: input.session_epoch,
-            source_prefix: input.source_prefix,
+            source_prefix: Arc::clone(&prefix_arc),
             candidates: input.candidates,
             filesystem: input.filesystem,
             reuse_hash: input.reuse_hash,
@@ -510,10 +585,16 @@ impl CandidateCache {
         };
         let slot = self.lru.push_back(entry);
         self.total_bytes = self.total_bytes.saturating_add(retained_bytes);
-        self.by_session
-            .entry(session_arc)
-            .or_default()
-            .insert(key_arc, slot);
+        let session = self.by_session.entry(session_arc).or_default();
+        let bucket = session
+            .contexts
+            .entry(key_arc)
+            .or_insert_with(|| ContextBucket {
+                epoch: input.session_epoch,
+                prefixes: HashMap::new(),
+            });
+        bucket.prefixes.insert(prefix_arc, slot);
+        session.entry_count += 1;
         payload_bytes
     }
 
@@ -526,25 +607,31 @@ impl CandidateCache {
         current_prefix: &str,
         session_epoch: u64,
     ) -> Option<CandidateCacheHit> {
-        let slot = self.find_slot(session_id, context_key)?;
+        let (bucket_epoch, slot) = {
+            let bucket = self.by_session.get(session_id)?.contexts.get(context_key)?;
+            (bucket.epoch, bucket.prefixes.get(current_prefix).copied())
+        };
+        match bucket_epoch.cmp(&session_epoch) {
+            std::cmp::Ordering::Less => {
+                self.remove(session_id, context_key);
+                return None;
+            }
+            std::cmp::Ordering::Greater => return None,
+            std::cmp::Ordering::Equal => {}
+        }
+        let slot = slot?;
         let (reuse_check, hit) = {
             let entry = self.lru.get(slot)?;
-            match entry.session_epoch.cmp(&session_epoch) {
-                std::cmp::Ordering::Less => (ReuseCheck::StaleEvict, None),
-                std::cmp::Ordering::Greater => (ReuseCheck::Denied, None),
-                std::cmp::Ordering::Equal => {
-                    let check = entry
-                        .reuse_scope
-                        .check_reuse(&entry.source_prefix, current_prefix);
-                    let hit = (check == ReuseCheck::Permitted).then(|| CandidateCacheHit {
-                        candidates: Arc::clone(&entry.candidates),
-                        filesystem: Arc::clone(&entry.filesystem),
-                        reuse_hash: entry.reuse_hash,
-                        payload_bytes: entry.payload_bytes,
-                    });
-                    (check, hit)
-                }
-            }
+            let check = entry
+                .reuse_scope
+                .check_reuse(&entry.source_prefix, current_prefix);
+            let hit = (check == ReuseCheck::Permitted).then(|| CandidateCacheHit {
+                candidates: Arc::clone(&entry.candidates),
+                filesystem: Arc::clone(&entry.filesystem),
+                reuse_hash: entry.reuse_hash,
+                payload_bytes: entry.payload_bytes,
+            });
+            (check, hit)
         };
         match reuse_check {
             ReuseCheck::Permitted => {
@@ -559,7 +646,7 @@ impl CandidateCache {
         }
     }
 
-    /// Inspect an entry for overshoot rescue (typing past a candidate name).
+    /// Inspect entries at `context_key` for overshoot rescue (typing past a candidate name).
     /// Enforces session identity, session epoch, and external directory freshness.
     ///
     /// Unlike `lookup`, overshoot rescue intentionally reads an entry under a
@@ -574,16 +661,40 @@ impl CandidateCache {
         current_prefix: &str,
         session_epoch: u64,
     ) -> Vec<Candidate> {
-        let Some(slot) = self.find_slot(session_id, context_key) else {
+        let Some(bucket) = self
+            .by_session
+            .get(session_id)
+            .and_then(|session| session.contexts.get(context_key))
+        else {
             return Vec::new();
         };
-        let Some(entry) = self.lru.get(slot) else {
-            return Vec::new();
-        };
-        if entry.session_epoch != session_epoch || !entry.reuse_scope.is_externally_fresh() {
+        if bucket.epoch != session_epoch {
             return Vec::new();
         }
-        entry.overshoot_rescue(current_prefix)
+        let mut eligible: Vec<&CandidateCacheEntry> = bucket
+            .prefixes
+            .values()
+            .filter_map(|&slot| self.lru.get(slot))
+            .filter(|entry| {
+                entry.source_prefix.len() < current_prefix.len()
+                    && current_prefix.starts_with(entry.source_prefix.as_ref())
+            })
+            .collect();
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        eligible.sort_unstable_by_key(|a| std::cmp::Reverse(a.source_prefix.len()));
+        let overshoot = OvershootQuery::new(current_prefix, false);
+        for entry in eligible {
+            if !entry.reuse_scope.is_externally_fresh() {
+                continue;
+            }
+            let rescued = entry.overshoot_rescue_with(&overshoot);
+            if !rescued.is_empty() {
+                return rescued;
+            }
+        }
+        Vec::new()
     }
 }
 
@@ -1396,5 +1507,120 @@ mod tests {
         let rescued = cache.overshoot_rescue("ctx-fs", "sess", "readme.mdx", 1);
         assert_eq!(rescued.len(), 1);
         assert_eq!(rescued[0].text, "readme.md");
+    }
+
+    #[test]
+    fn multiple_prefixes_under_same_context_key_survive_for_backspace_and_overshoot() {
+        let mut cache = CandidateCache::new(16, 8, 1024 * 1024);
+        let c_empty: Arc<[Candidate]> = Arc::from(vec![cand("status"), cand("stash"), cand("add")]);
+        let c_s: Arc<[Candidate]> = Arc::from(vec![cand("status"), cand("stash")]);
+        let c_st: Arc<[Candidate]> = Arc::from(vec![cand("status"), cand("stash")]);
+        let c_sta: Arc<[Candidate]> = Arc::from(vec![cand("status")]);
+
+        for (prefix, cands) in [
+            ("", c_empty.clone()),
+            ("s", c_s.clone()),
+            ("st", c_st.clone()),
+            ("sta", c_sta.clone()),
+        ] {
+            store_exact(
+                &mut cache,
+                "git-arg",
+                "sess",
+                prefix,
+                cands,
+                Arc::default(),
+                None,
+            );
+        }
+        assert_eq!(cache.len(), 4);
+
+        assert!(Arc::ptr_eq(
+            &cache.lookup("git-arg", "sess", "st", 1).unwrap().candidates,
+            &c_st
+        ));
+        assert!(Arc::ptr_eq(
+            &cache.lookup("git-arg", "sess", "s", 1).unwrap().candidates,
+            &c_s
+        ));
+        assert!(Arc::ptr_eq(
+            &cache.lookup("git-arg", "sess", "", 1).unwrap().candidates,
+            &c_empty
+        ));
+        assert!(cache.lookup("git-arg", "sess", "stat", 1).is_none());
+        assert!(cache.lookup("git-arg", "sess", "x", 1).is_none());
+
+        let rescued = cache.overshoot_rescue("git-arg", "sess", "statusx", 1);
+        assert_eq!(rescued.len(), 1);
+        assert_eq!(rescued[0].text, "status");
+
+        cache.store(
+            "git-arg",
+            CacheStoreEntry {
+                session_id: "sess".into(),
+                session_epoch: 2,
+                source_prefix: "a".into(),
+                candidates: Arc::from(vec![cand("add")]),
+                filesystem: Arc::default(),
+                reuse_hash: 99,
+                reuse_scope: ReuseScope::ExactSnapshotOnly { external_dir: None },
+            },
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(cache.lookup("git-arg", "sess", "st", 1).is_none());
+        assert!(cache.lookup("git-arg", "sess", "a", 2).is_some());
+        assert_eq!(
+            cache.store(
+                "git-arg",
+                CacheStoreEntry {
+                    session_id: "sess".into(),
+                    session_epoch: 1,
+                    source_prefix: "s".into(),
+                    candidates: c_s,
+                    filesystem: Arc::default(),
+                    reuse_hash: 1,
+                    reuse_scope: ReuseScope::ExactSnapshotOnly { external_dir: None },
+                },
+            ),
+            0
+        );
+        assert_eq!(cache.len(), 1);
+
+        store_exact(
+            &mut cache,
+            "other-arg",
+            "sess",
+            "x",
+            Arc::from(vec![cand("x")]),
+            Arc::default(),
+            None,
+        );
+        cache.remove("sess", "git-arg");
+        assert!(!cache.contains_key("sess", "git-arg"));
+        assert!(cache.contains_key("sess", "other-arg"));
+        assert_eq!(cache.session_entry_count("sess"), 1);
+
+        store_exact(
+            &mut cache,
+            "ep-ctx",
+            "sess",
+            "s",
+            Arc::from(vec![cand("status")]),
+            Arc::default(),
+            None,
+        );
+        store_exact(
+            &mut cache,
+            "ep-ctx",
+            "sess",
+            "st",
+            Arc::from(vec![cand("status")]),
+            Arc::default(),
+            None,
+        );
+        assert_eq!(cache.session_entry_count("sess"), 3);
+        assert!(cache.lookup("ep-ctx", "sess", "unseen", 2).is_none());
+        assert!(!cache.contains_key("sess", "ep-ctx"));
+        assert_eq!(cache.session_entry_count("sess"), 1);
     }
 }

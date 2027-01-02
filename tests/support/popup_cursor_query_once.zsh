@@ -16,6 +16,9 @@ add-zle-hook-widget line-init _test_ready
 # plugin defer.
 _test_seen() { print -r -- "$BUFFER:$_zacrs_prev_lbuffer:$_zacrs_daemon_available" > "$HOME/seen"; }
 add-zle-hook-widget line-pre-redraw _test_seen
+_test_stderr() { print -u2 -r -- '__ZACRS_STDERR_ALIVE__'; }
+zle -N _test_stderr
+bindkey '^Y' _test_stderr
 PROMPT='> '
 RPROMPT=''
 ZSH
@@ -51,4 +54,8 @@ queries
 (( REPLY == before + 1 )) ||
     fail "a key that gathered asked for the cursor position $(( REPLY - before )) times"
 
-print -r -- 'ok: a key that gathers asks for the cursor position once'
+pty_output=''
+send_keys $'\x19'
+wait_output 'shell stderr to remain intact after cursor queries' '__ZACRS_STDERR_ALIVE__'
+
+print -r -- 'ok: a key that gathers asks for the cursor position once and keeps stderr intact'

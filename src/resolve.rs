@@ -2032,8 +2032,7 @@ mod tests {
         );
         assert_eq!(r2, EngineInstruction::UseNative);
 
-        // accept_single == false draws popup even for a single exact Tab candidate.
-        let mut no_auto = sample_ask(
+        let mut cached_no_auto = sample_ask(
             "s1",
             3,
             "/tmp",
@@ -2042,20 +2041,35 @@ mod tests {
             CommandPosition::Argument,
             DialogueAction::Tab,
         );
+        cached_no_auto.accept_single = false;
+        assert!(matches!(
+            handle_ask(&mut h.ctx(), cached_no_auto, now).0,
+            EngineInstruction::Draw { .. }
+        ));
+
+        let mut no_auto = sample_ask(
+            "s1",
+            4,
+            "/tmp",
+            "git ch",
+            (4, 6),
+            CommandPosition::Argument,
+            DialogueAction::Tab,
+        );
         no_auto.accept_single = false;
         let no_auto_snap = no_auto.snapshot.clone();
         assert!(matches!(
             handle_ask(&mut h.ctx(), no_auto, now).0,
-            EngineInstruction::Gather { seq: 3, .. }
+            EngineInstruction::Gather { seq: 4, .. }
         ));
         assert!(matches!(
             handle_supply(
                 &mut h.ctx(),
                 SupplyInput {
                     session_id: "s1".into(),
-                    seq: 3,
+                    seq: 4,
                     post_snapshot: no_auto_snap,
-                    native_candidates: vec![Candidate::parse_line("status\t\t")],
+                    native_candidates: vec![Candidate::parse_line("checkout\t\t")],
                     fallback_symbols: Vec::new(),
                 },
                 now,
@@ -2066,7 +2080,7 @@ mod tests {
         // Non-empty candidates that do not match the filter return UseNative / Clear.
         let no_match = sample_ask(
             "s1",
-            4,
+            5,
             "/tmp",
             "git zzz",
             (4, 7),
@@ -2076,14 +2090,14 @@ mod tests {
         let no_match_snap = no_match.snapshot.clone();
         assert!(matches!(
             handle_ask(&mut h.ctx(), no_match, now).0,
-            EngineInstruction::Gather { seq: 4, .. }
+            EngineInstruction::Gather { seq: 5, .. }
         ));
         assert_eq!(
             handle_supply(
                 &mut h.ctx(),
                 SupplyInput {
                     session_id: "s1".into(),
-                    seq: 4,
+                    seq: 5,
                     post_snapshot: no_match_snap,
                     native_candidates: vec![
                         Candidate::parse_line("status\t\t"),
@@ -2099,7 +2113,7 @@ mod tests {
         // Native overshoot match (not from cache) must not auto-accept on Tab.
         let raw_over = sample_ask(
             "s1",
-            5,
+            6,
             "/tmp",
             "git statusx",
             (4, 11),
@@ -2109,14 +2123,14 @@ mod tests {
         let raw_over_snap = raw_over.snapshot.clone();
         assert!(matches!(
             handle_ask(&mut h.ctx(), raw_over, now).0,
-            EngineInstruction::Gather { seq: 5, .. }
+            EngineInstruction::Gather { seq: 6, .. }
         ));
         assert!(matches!(
             handle_supply(
                 &mut h.ctx(),
                 SupplyInput {
                     session_id: "s1".into(),
-                    seq: 5,
+                    seq: 6,
                     post_snapshot: raw_over_snap,
                     native_candidates: vec![Candidate::parse_line("status\t\t")],
                     fallback_symbols: Vec::new(),

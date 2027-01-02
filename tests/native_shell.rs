@@ -547,6 +547,11 @@ fn zsh_key_that_gathers_asks_for_the_cursor_position_once() {
 }
 
 #[test]
+fn zsh_backspace_reuses_cached_exact_prefix_snapshots() {
+    run_popup_script(include_str!("support/popup_backspace_cache.zsh"), &[]);
+}
+
+#[test]
 fn zsh_collection_retries_a_lazy_completer_for_the_popup_and_for_tab() {
     for daemon in ["1", "0"] {
         run_popup_script(
